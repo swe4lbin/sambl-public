@@ -1,0 +1,32 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "The login key of the check host (`CheckHostKey`).",
+  "properties": {
+    "authorized_keys_line": {
+      "description": "The line for the host's `~/.ssh/authorized_keys` (with `restrict`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "generated": {
+      "description": "The key was made by this request.",
+      "type": "boolean"
+    },
+    "identity_file": {
+      "type": "string"
+    },
+    "public_key": {
+      "description": "The public half; `None` when the file does not exist yet.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "identity_file"
+  ],
+  "title": "CheckHostKey",
+  "type": "object"
+}

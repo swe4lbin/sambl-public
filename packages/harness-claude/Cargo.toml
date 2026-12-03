@@ -1,0 +1,13 @@
+[package]
+name = "sambl-harness-claude"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Claude Code adapter: launch/resume argv, session IDs, hooks, executable resolution."
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+sambl-natives = { path = "../natives" }

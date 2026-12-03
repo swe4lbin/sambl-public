@@ -1,0 +1,343 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "Role": {
+      "description": "A standing role of a workspace.",
+      "properties": {
+        "batch_minutes": {
+          "default": 5,
+          "description": "A role wakes at most once per this many minutes for what collected, unless a message is urgent.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "budget_tokens": {
+          "description": "Tokens a day before further wakes wait for the user.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "budget_wakes": {
+          "description": "Wakes a day before further wakes wait for the user.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "builtin": {
+          "default": false,
+          "description": "The built-in Coordinator: created by the daemon, never removed.",
+          "type": "boolean"
+        },
+        "charter": {
+          "description": "What the role owns, decides and must ask the user about. Markdown, at most [`ROLE_CHARTER_MAX`] bytes.",
+          "type": "string"
+        },
+        "created_at": {
+          "description": "Epoch milliseconds, like every daemon timestamp.",
+          "type": "string"
+        },
+        "created_by": {
+          "description": "\"user\", \"daemon\" or the creating agent's ID.",
+          "type": "string"
+        },
+        "id": {
+          "description": "`role:<slug>`, unique per workspace.",
+          "type": "string"
+        },
+        "idle_minutes": {
+          "default": 2,
+          "description": "Idle minutes after which the role's awake pane sleeps again.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "keep_awake": {
+          "description": "One live pane, always awake (ADR-008 amendment of 2026-11-15): started once the daemon serves, restarted after its agent exits, replaced by a fresh conversation at `refresh_at`, at `refresh_tokens` conversation size and after `refresh_turns` turns of unknown size, never put to sleep when idle. `None` (roles journaled before it) means on for the Coordinator and off for other roles; the journal fills it in when it reads a role.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "last_wake": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RoleWake"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The role's latest wake (`RoleWoke`); `None` until its first. Events carry none, like `state`."
+        },
+        "memory_dir": {
+          "description": "The Claude Code auto-memory folder the role shares (ADR-008 amendment part 3, option A of brief-316917): [`ROLE_MEMORY_AUTO`] (Claude Code's folder for the workspace root, the one the workspace's Claude Code orchestrators use), [`ROLE_MEMORY_OFF`] or an absolute path. A Claude Code pane starts with it as `autoMemoryDirectory`; an omp pane's brief names it. `None` (roles journaled before it) means auto for the Coordinator and off for other roles; the journal fills it in when it reads a role.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "The model its pane runs; `None` = the default (the workspace's agent and model for the Coordinator, a smaller model for other roles).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "One line, at most [`ROLE_NAME_MAX`] characters.",
+          "type": "string"
+        },
+        "refresh_at": {
+          "default": "04:00",
+          "description": "Local time `HH:MM` a keep-awake pane is refreshed each day.",
+          "type": "string"
+        },
+        "refresh_tokens": {
+          "default": 100000,
+          "description": "Conversation size in tokens (reported at a turn's end) at which a keep-awake pane is refreshed. Roles journaled before it get [`ROLE_REFRESH_TOKENS`].",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "refresh_turns": {
+          "default": 40,
+          "description": "Completed turns whose conversation size is unknown after which a keep-awake pane is refreshed: the backstop of `refresh_tokens`.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The role's synthetic run ID (`role-<slug>-<hash>`), which its pane (`pane-<run id>`), its outgoing messages and its briefs carry. Set in snapshots only, for clients; events and the journal carry none."
+        },
+        "stale_after_days": {
+          "default": 7,
+          "description": "Facts older than this many days are stale unless they set `stale:`.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RoleState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The latest saved state file; `None` until the first save. Events carry none (the state has its own `RoleStateSaved`)."
+        },
+        "subscriptions": {
+          "default": [],
+          "description": "Events that wake the role ([`ROLE_SUBSCRIPTIONS`]).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "updated_at": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "budget_tokens",
+        "budget_wakes",
+        "charter",
+        "created_at",
+        "created_by",
+        "id",
+        "name",
+        "updated_at",
+        "workspace_id"
+      ],
+      "type": "object"
+    },
+    "RoleLogEntry": {
+      "description": "One line of a role's log (`RoleShow` with `log`): a definition change or a state save, oldest first.",
+      "properties": {
+        "at": {
+          "description": "Epoch milliseconds.",
+          "type": "string"
+        },
+        "by": {
+          "description": "\"user\", \"daemon\" or an agent ID.",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "what": {
+          "description": "`created`, `edited`, `state-saved`, `decisions-archived` or `release-pushed`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "by",
+        "text",
+        "what"
+      ],
+      "type": "object"
+    },
+    "RoleState": {
+      "description": "One saved version of a role's state file.",
+      "properties": {
+        "at": {
+          "description": "Epoch milliseconds.",
+          "type": "string"
+        },
+        "body": {
+          "description": "The state file: an optional `## Rules and promises`, then `## Facts`, `## Decisions`, `## Open items`.",
+          "type": "string"
+        },
+        "by": {
+          "description": "\"user\" or the saving agent's ID.",
+          "type": "string"
+        },
+        "reverted_from": {
+          "description": "Set when this version restores an older one (`RoleRevert`).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "1 for the first save, one more for every save after.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "at",
+        "body",
+        "by",
+        "version"
+      ],
+      "type": "object"
+    },
+    "RoleWake": {
+      "description": "One wake of a role (ADR-008 section 4): a fresh conversation in the role's pane, briefed with its charter, state file and waiting messages.",
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "at": {
+          "description": "Epoch milliseconds.",
+          "type": "string"
+        },
+        "day": {
+          "description": "The local date (`YYYY-MM-DD`) of the wake and the role's wakes on that date so far, this one included: what `budget_wakes` counts. Empty and 0 in wakes journaled before them.",
+          "type": "string"
+        },
+        "day_wakes": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "messages": {
+          "description": "The messages its brief handed over, oldest first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "pane_id": {
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why a keep-awake role started ([`ROLE_WAKE_STARTED`] and the other `ROLE_WAKE_*`); `None` for a wake for messages.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rules_note": {
+          "description": "The role was told about the state file's Rules and promises section (at this wake or an earlier one), or already had it: the one-time note after the upgrade of 2026-11-21 is not given again.",
+          "type": "boolean"
+        },
+        "state_version": {
+          "default": 0,
+          "description": "The state version its brief showed (0: none saved yet). The next wake shows the user's edits after it.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "urgent": {
+          "description": "Woken at once for an urgent message rather than at the end of its batch window.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agent_id",
+        "at",
+        "pane_id"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "type": "string"
+    }
+  },
+  "description": "`RoleShow`'s answer.",
+  "properties": {
+    "decisions_archived": {
+      "description": "With `decisions`: every archived decision, oldest first, then `decisions_live`, the ones still in the state file.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "decisions_live": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "log": {
+      "description": "The role's log when asked for (`log`), else empty.",
+      "items": {
+        "$ref": "#/definitions/RoleLogEntry"
+      },
+      "type": "array"
+    },
+    "memory_folder": {
+      "description": "The Claude Code auto-memory folder the role shares (`memory_dir` resolved, absolute); `None` when off or unresolved (auto for a workspace with no plan or session yet).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "role": {
+      "$ref": "#/definitions/Role"
+    },
+    "state_body": {
+      "description": "The current state file's text: the latest version, or the empty template before the first save.",
+      "type": "string"
+    },
+    "state_file": {
+      "description": "Where the daemon writes the state file for a wake and reads it back on `role save` (absolute).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "role",
+    "state_body",
+    "state_file"
+  ],
+  "title": "RoleInfo",
+  "type": "object"
+}

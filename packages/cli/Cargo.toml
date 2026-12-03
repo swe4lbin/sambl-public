@@ -1,0 +1,23 @@
+[package]
+name = "sambl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless client over the same API as the UI. Proves the UI holds no privileged state."
+
+[[bin]]
+name = "sambl"
+path = "src/main.rs"
+
+[dependencies]
+sambl-wire = { path = "../wire" }
+sambl-journal = { path = "../journal" }
+sambl-natives = { path = "../natives" }
+sambl-harness-claude = { path = "../harness-claude" }
+serde_json = "1"
+
+[dev-dependencies]
+schemars = "0.8"
+sambl-daemon = { path = "../daemon" }
+sambl-test-fakes = { path = "../test-fakes" }

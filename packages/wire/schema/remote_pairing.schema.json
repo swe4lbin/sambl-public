@@ -1,0 +1,24 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "`RemotePairStart`: a one-time pairing code and the link a phone opens.",
+  "properties": {
+    "code": {
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "Epoch milliseconds after which the code is refused.",
+      "type": "string"
+    },
+    "url": {
+      "description": "The public URL with `?pair=<code>`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "code",
+    "expires_at",
+    "url"
+  ],
+  "title": "RemotePairing",
+  "type": "object"
+}

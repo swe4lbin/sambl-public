@@ -1,0 +1,162 @@
+/* ==========================================================================
+   Sidebar (v6, docs/mockups/v6): 244 px wide, 28 px rows, a status mark, the
+   title and one quiet number at the end: the amber needs-you count when the
+   plan needs you, else done/total. Subplans and the open plan's agents hang under a hairline.
+   Status marks are the shared StatusMark (.smark, app.css); the glyphs
+   shared with the Overview (.sfoot-ib, .ws-caret) are defined in app.css;
+   here they are only tuned.
+   ========================================================================== */
+
+/* Brand and search */
+.side .brand { padding: 10px 12px 6px; }
+.omni { display: flex; align-items: center; gap: var(--s2); width: calc(100% - 12px); height: var(--row); margin: var(--s1) 6px var(--s2); padding: 0 6px 0 8px; border-radius: var(--r-s); background: transparent; box-shadow: inset 0 0 0 1px var(--line-3); color: var(--faint); font-size: var(--text-sm); text-align: left; transition: color var(--fast) var(--ease), box-shadow var(--fast) var(--ease); }
+.omni:hover { color: var(--dim); box-shadow: inset 0 0 0 1px var(--line-4); }
+.omni:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.omni > span:first-child { flex: 1; }
+.omni .icon { width: 13px; height: 13px; }
+
+/* Section labels: a quiet 12 px label under a hairline, not shouting caps. */
+.lbl { margin: var(--s2) 6px 2px; padding: 8px 2px 0 8px; border-top: 1px solid var(--line); color: var(--faint); font-size: var(--text-sm); font-weight: 500; letter-spacing: 0; text-transform: none; }
+.side-section-head { display: flex; align-items: center; gap: 2px; margin: var(--s1) 6px 2px; padding-top: 6px; border-top: 1px solid var(--line); }
+.side-section-head .lbl { flex: 1; margin: 0; padding: 0 0 0 8px; border-top: 0; }
+.side-section-head .ws-archive { opacity: .8; }
+.side-section-head .ws-archive:disabled { opacity: .3; }
+.scroll { flex: 1; min-height: 0; overflow: auto; padding: 0 0 12px; }
+.archived-toggle { display: flex; align-items: center; gap: 6px; width: calc(100% - 12px); padding: 8px 2px 0 8px; border: 0; border-top: 1px solid var(--line); background: transparent; text-align: left; cursor: pointer; }
+.archived-toggle > span:first-child { flex: 1; }
+.archived-toggle-count { color: var(--faint); font: var(--text-sm) var(--sans); letter-spacing: 0; }
+.archived-toggle-indicator { color: var(--faint); font-size: 13px; line-height: 1; }
+.archived-toggle:hover { color: var(--dim); }
+.archived-toggle:focus-visible { outline: 1px solid var(--focus); outline-offset: 2px; }
+
+/* Workspace head: a 14 px hairline initial, the name, its caret; actions on hover. */
+.ws { position: relative; display: flex; align-items: center; gap: 8px; width: 100%; height: 26px; margin: 0; padding: 0 8px; border-radius: var(--r-s); color: var(--sec); font-size: var(--text-sm); text-align: left; transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease); }
+.ws:hover { color: var(--text); background: var(--hov-2); }
+.ws.on { color: var(--text); background: var(--sel); }
+.ws:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.ws .ic { flex: none; display: grid; place-items: center; width: 14px; height: 14px; border-radius: var(--r-xs); background: transparent; box-shadow: inset 0 0 0 1px var(--line-3); color: var(--sec); font: 500 9px/1 var(--sans); }
+.ws .ic .icon { width: 11px; height: 11px; }
+.ws .t { flex: 1; min-width: 0; overflow: hidden; color: var(--text-2); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.ws.archived { opacity: .7; }
+.ws.current .ic { color: var(--text); box-shadow: inset 0 0 0 1px var(--line-4); }
+.ws .ws-caret { font-size: 12px; }
+.ws-group { margin-top: 6px; }
+.ws-row { display: flex; align-items: center; gap: 0; margin: 0 6px; }
+.ws-row > .ws { flex: 1; min-width: 0; }
+.ws-row > .ws-rename { flex: 1; min-width: 0; margin: 1px 0; }
+
+/* Row actions: icon-only, revealed on row hover or keyboard focus inside the row. */
+.ws-archive { flex: none; display: grid; place-items: center; width: var(--btn-h-xs); height: var(--btn-h-xs); padding: 0; border-radius: var(--r-s); color: var(--faint); opacity: 0; transition: opacity var(--fast), color var(--fast), background-color var(--fast); }
+.ws-archive .icon { width: 13px; height: 13px; }
+.ws-row:hover .ws-archive, .ws-row:focus-within .ws-archive { opacity: 1; }
+.ws-archive:hover:not(:disabled) { color: var(--text); background: var(--hov-2); }
+.ws-archive:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.ws-archive:disabled { cursor: not-allowed; opacity: 0; }
+.ws-row:hover .ws-archive:disabled { opacity: .35; }
+/* Plan rows carry up to five actions, workspace heads four. With a pointer they float over the row's right
+   end on hover or keyboard focus, so the title (and a head's caret) keeps its place; on touch screens they stay in the row. */
+.row-actions { flex: none; display: flex; align-items: center; gap: 1px; }
+@media (hover: hover) {
+  .plan-row .row-actions, .ws-row .ws-actions { position: absolute; top: 2px; right: 2px; bottom: 2px; padding: 0 2px; border-radius: var(--r-s); background: var(--bg-2); box-shadow: -6px 0 6px var(--bg-2); opacity: 0; pointer-events: none; transition: opacity var(--fast) var(--ease); }
+  .plan-row:hover .row-actions, .plan-row .row-actions:focus-within, .ws-row:hover .ws-actions, .ws-row .ws-actions:focus-within { opacity: 1; pointer-events: auto; }
+}
+.plan-row .plan-core, .ws-group > .ws-row { position: relative; }
+
+/* Plans under a workspace: 28 px rows. The 12 px gutter holds a parent's caret. */
+.plans { margin: 0 6px 2px 12px; }
+.plans.sessions { margin-left: 6px; }
+.plan-row { margin: 0; }
+.plan-item { position: relative; display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; height: var(--row); padding: 0 6px; border-radius: var(--r-s); color: var(--text-2); font-size: var(--text-md); text-align: left; white-space: nowrap; transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease); }
+.plan-item:hover { color: var(--text); background: var(--hov-2); }
+.plan-item.on { color: var(--text); background: var(--sel); }
+/* A workspace's plans read a step quieter than its head and the sessions (v6); hover and the open plan light up. */
+.plans:not(.sessions) .plan-item:not(.on):not(:hover) { color: var(--sec); }
+.plan-item:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.plan-item.archived { opacity: .6; }
+.plan-item .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A plan's title box ends with its text, so a click on a short title never lands on the actions that float in
+   over the row's right end; its number keeps to the right. */
+.plan-item > .t { flex: 0 1 auto; }
+.plan-item > .plan-progress, .plan-item > .nb { margin-left: auto; }
+
+/* The status mark sits in a 12 px slot, so titles line up whatever the mark. */
+.side .plan-item > .smark { margin: 0 1px; }
+.plan-pause.on { color: var(--dim); }
+
+/* Progress: "9/10" in 11 px faint text, the slash dimmed. The bar (.plan-segs) stays in the DOM for its
+   title but is not drawn (v6 has no bar in the sidebar); a plan that needs you shows its amber count instead. */
+.plan-progress { flex: none; display: flex; align-items: center; gap: 5px; }
+.side .plan-segs { display: none; }
+.side .plan-item:has(> .nb) .plan-progress { display: none; }
+.side .plan-count { min-width: 30px; font-size: var(--text-xs); text-align: right; }
+.plan-item:hover .plan-count, .plan-item.on .plan-count { color: var(--sec); }
+.plan-count i { color: #5d5e63; font-style: normal; }
+
+/* Needs you: the count in amber, no box (the row's own mark says the rest). */
+.side .badge.nb { min-height: 0; padding: 0; box-shadow: none; color: var(--want); font: var(--text-xs) var(--sans); }
+.side .badge.nb::before { content: none; }
+.side .badge.replied { min-height: 0; padding: 0; font: var(--text-xs) var(--sans); }
+
+/* Subplans: a parent's caret sits in the gutter so its title lines up with flat plans; its subplans indent under a hairline. */
+.plan-caret { position: absolute; left: -13px; top: 50%; display: grid; place-items: center; width: 12px; height: 20px; margin-top: -10px; padding: 0; border-radius: var(--r-xs); color: var(--faint); font-size: 12px; line-height: 1; }
+.plan-caret:hover { color: var(--text); background: var(--hov-2); }
+.plan-caret:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.plan-caret span { transition: transform var(--fast); }
+.plan-caret.open span { transform: rotate(90deg); }
+.plan-children { margin: 0 0 2px 11px; padding-left: 3px; border-left: 1px solid var(--line-3); }
+.plan-children .plan-create { margin: 2px 0 4px; }
+
+/* The open plan's agents: 24 px rows under a hairline; data-pane names each row's terminal. */
+.agent-rows { margin: 0 0 2px 11px; padding: 1px 0 1px 3px; border-left: 1px solid var(--line-3); }
+.agent-row.lrow { gap: 7px; padding: 0 6px; color: var(--sec); }
+.agent-row.lrow:hover { color: var(--text); }
+.agent-row[data-role='orchestrator'] .t { color: var(--text-2); }
+.agent-mark { margin: 0 1px; }
+.agent-row .meta { min-width: 24px; text-align: right; }
+.agent-row .agent-state { color: var(--faint); }
+
+/* Notes under a row: what it waits for, a fork's origin, errors. */
+.plan-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 1px 6px 4px; color: var(--bad); font-size: var(--text-xs); line-height: 1.45; }
+.plan-note button { padding: 1px 6px; border: 0; border-radius: var(--r-xs); box-shadow: inset 0 0 0 1px var(--line-3); color: var(--dim); font-size: var(--text-xs); }
+.plan-note button:hover { color: var(--text); background: var(--hov-2); }
+.plan-note.plan-wait-note { display: block; margin: -3px 6px 3px 24px; overflow: hidden; color: var(--faint); text-overflow: ellipsis; white-space: nowrap; }
+.plan-archived-toggle { display: flex; align-items: center; height: var(--row-sm); margin: 0; padding: 0 6px; border-radius: var(--r-s); color: var(--faint); font-size: var(--text-sm); }
+.plan-archived-toggle:hover { color: var(--dim); background: var(--hov-2); }
+.plan-archived-toggle:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.plan-empty { margin: 4px 6px; color: var(--faint); font-size: var(--text-sm); }
+.plans .plan-create { margin: 2px 0 4px; }
+.side-empty { margin: 5px 14px 9px; color: var(--faint); font-size: var(--text-sm); line-height: 1.5; }
+
+/* Sessions: one 28 px row; the selected one also shows its agent, mode, branch and changes. */
+.session-item { align-items: center; }
+.session-item.on { height: auto; min-height: var(--row); padding-top: 5px; padding-bottom: 5px; align-items: flex-start; }
+.session-copy { display: grid; flex: 1; min-width: 0; }
+.session-copy .t, .session-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-meta { color: var(--faint); font-size: var(--text-xs); }
+.session-item:not(.on) .session-meta { display: none; }
+.session-state { flex: none; color: var(--faint); font: var(--text-xs) var(--sans); }
+.session-item.on .session-state { margin-top: 3px; }
+.side .session-item > .smark { margin: 0 1px; }
+.side .session-item.on > .smark { margin-top: 4px; }
+
+/* New workspace: a quiet row at the end of the list. */
+.add { display: flex; align-items: center; gap: 8px; width: calc(100% - 12px); height: var(--row); margin: var(--s2) 6px 0; padding: 0 8px; border-radius: var(--r-s); color: var(--faint); font-size: var(--text-sm); text-align: left; }
+.add:hover { color: var(--text); background: var(--hov-2); }
+.add:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.add .icon { width: 13px; height: 13px; }
+
+/* Footer: Settings and Briefs as icon buttons, the connection as a label with its dot. */
+.sfoot-row { flex: none; display: flex; align-items: center; gap: 2px; padding: 4px 6px; border-top: 1px solid var(--line); }
+.side .sfoot-ib { width: 24px; height: 24px; border-radius: var(--r-s); }
+.side .sfoot-ib .icon { width: 14px; height: 14px; }
+/* Briefs: its count sits beside the icon, the amber dot only when something needs you. */
+.side .sfoot-ib:has(.badge) { display: inline-flex; gap: 5px; width: auto; padding: 0 6px 0 5px; }
+.side .sfoot-ib .badge.need, .side .sfoot-ib .badge.update { position: static; min-height: 0; padding: 0; box-shadow: none; font: 500 var(--text-sm) var(--sans); }
+.sfoot-ib:focus-visible, .sfoot:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.sfoot { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: var(--r-s); color: var(--dim); font: var(--text-sm) var(--sans); white-space: nowrap; transition: background-color var(--fast), color var(--fast); }
+.sfoot::before { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--faint); content: ''; }
+.sfoot:hover { background: var(--hov-2); color: var(--text); }
+.sfoot-conn { white-space: nowrap; }
+.sfoot.conn-live::before { background: var(--run); }
+.sfoot.conn-demo::before, .sfoot.conn-offline.reconnecting::before { background: var(--want); }
+.sfoot.conn-offline::before, .sfoot.conn-boot::before { background: var(--bad); }

@@ -1,0 +1,135 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "RoleDecisionsArchive": {
+      "description": "Decisions moved out of a role's state file at one wake (`RoleDecisionsArchived`), oldest first.",
+      "properties": {
+        "at": {
+          "description": "Epoch milliseconds.",
+          "type": "string"
+        },
+        "lines": {
+          "description": "Each decision's lines joined by `\\n`, without the leading `- `.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "at",
+        "lines"
+      ],
+      "type": "object"
+    },
+    "RoleDiffKind": {
+      "description": "What a line of a state diff is.",
+      "oneOf": [
+        {
+          "enum": [
+            "added",
+            "removed"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The `## ` heading of the section the next changes are in.",
+          "enum": [
+            "heading"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "RoleDiffLine": {
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/RoleDiffKind"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "RoleStateVersion": {
+      "description": "One version in `RoleStateHistory`, with what it changed against the version before it (everything added for the first).",
+      "properties": {
+        "at": {
+          "description": "Epoch milliseconds.",
+          "type": "string"
+        },
+        "body": {
+          "description": "The state file: an optional `## Rules and promises`, then `## Facts`, `## Decisions`, `## Open items`.",
+          "type": "string"
+        },
+        "by": {
+          "description": "\"user\" or the saving agent's ID.",
+          "type": "string"
+        },
+        "diff": {
+          "items": {
+            "$ref": "#/definitions/RoleDiffLine"
+          },
+          "type": "array"
+        },
+        "reverted_from": {
+          "description": "Set when this version restores an older one (`RoleRevert`).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "1 for the first save, one more for every save after.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "at",
+        "body",
+        "by",
+        "diff",
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "`RoleStateHistory`'s answer: every version of a role's state, newest first.",
+  "properties": {
+    "archived": {
+      "description": "The Decisions archived out of the state file, oldest first: before the current version's live Decisions.",
+      "items": {
+        "$ref": "#/definitions/RoleDecisionsArchive"
+      },
+      "type": "array"
+    },
+    "role_id": {
+      "type": "string"
+    },
+    "versions": {
+      "items": {
+        "$ref": "#/definitions/RoleStateVersion"
+      },
+      "type": "array"
+    },
+    "workspace_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "role_id",
+    "versions",
+    "workspace_id"
+  ],
+  "title": "RoleStateHistory",
+  "type": "object"
+}

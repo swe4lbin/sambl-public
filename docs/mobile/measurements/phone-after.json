@@ -1,0 +1,756 @@
+{
+  "label": "after",
+  "at": "2026-11-30T21:44:48.404Z",
+  "seconds": 30,
+  "event_every_ms": 2000,
+  "browser": {
+    "cold_load": {
+      "ms_to_live": 1960,
+      "requests": 7,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 3,
+        "eventsource": 1
+      },
+      "network_bytes": 12968413,
+      "snapshot_fetches": 1
+    },
+    "cold_load_phone_network": {
+      "ms_to_live": 14414,
+      "requests": 6,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 3
+      },
+      "network_bytes": 12968413,
+      "snapshot_fetches": 1
+    },
+    "warm_reload": {
+      "ms_to_live": 1841,
+      "requests": 7,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 3,
+        "eventsource": 1
+      },
+      "network_bytes": 12630637,
+      "snapshot_fetches": 1
+    },
+    "service_worker": {
+      "controlled": true,
+      "registrations": 1
+    },
+    "steady_briefs": {
+      "seconds": 30.9,
+      "events_posted": 13,
+      "requests_by_kind": {
+        "/snapshot": 16
+      },
+      "snapshot_fetches": 16,
+      "snapshot_bytes_total": 202089141,
+      "snapshot_bytes_per_minute": 392786758,
+      "snapshot_fetch_ms": {
+        "n": 16,
+        "p50": 1473,
+        "p95": 1898,
+        "max": 1898
+      },
+      "network_bytes": 202092229,
+      "event_to_fresh_ms": {
+        "n": 13,
+        "p50": 2040,
+        "p95": 3434.8,
+        "max": 3434.8
+      },
+      "events_never_fresh": 0,
+      "script_ms_per_snapshot": 19.3,
+      "task_ms_per_second": 227.1,
+      "js_heap_mb": 157.9,
+      "apply_snapshot_ms": {
+        "n": 16,
+        "p50": 83.1,
+        "p95": 109.7,
+        "max": 109.7
+      },
+      "long_tasks": {
+        "count": 34,
+        "total_ms": 4132,
+        "max_ms": 188
+      },
+      "cpu_4x": {
+        "snapshot_fetches": 7,
+        "script_ms_per_snapshot": 160.1,
+        "task_ms_per_second": 503.2,
+        "event_to_fresh_ms": {
+          "n": 6,
+          "p50": 4113.7,
+          "p95": 11219.7,
+          "max": 11219.7
+        }
+      }
+    },
+    "react_briefs": {
+      "events_posted": 9,
+      "snapshots_applied": 11,
+      "commits": 14,
+      "apply_ms": {
+        "n": 11,
+        "p50": 75.8,
+        "p95": 93.5,
+        "max": 93.5
+      },
+      "apply_end_to_commit_ms": {
+        "n": 11,
+        "p50": 9.4,
+        "p95": 19.3,
+        "max": 19.3
+      },
+      "components_rendered_per_snapshot": {
+        "n": 11,
+        "p50": 427,
+        "p95": 446,
+        "max": 446
+      },
+      "components_mounted": 434,
+      "most_rendered": [
+        {
+          "name": "Um",
+          "per_snapshot": 32.5
+        },
+        {
+          "name": "e_",
+          "per_snapshot": 32.5
+        },
+        {
+          "name": "Ze",
+          "per_snapshot": 32.5
+        },
+        {
+          "name": "Bl",
+          "per_snapshot": 29.5
+        },
+        {
+          "name": "aO",
+          "per_snapshot": 25.5
+        },
+        {
+          "name": "t_",
+          "per_snapshot": 23.5
+        },
+        {
+          "name": "zl",
+          "per_snapshot": 23.5
+        },
+        {
+          "name": "Rk",
+          "per_snapshot": 23.5
+        },
+        {
+          "name": "QM",
+          "per_snapshot": 23.5
+        },
+        {
+          "name": "nO",
+          "per_snapshot": 23.3
+        },
+        {
+          "name": "tO",
+          "per_snapshot": 23.3
+        },
+        {
+          "name": "ZM",
+          "per_snapshot": 22.3
+        }
+      ],
+      "note": "production build: names are minified; apply_end_to_commit_ms includes this tool walking the fiber tree only after the commit"
+    },
+    "terminal": {
+      "ms_to_first_output": 529,
+      "first_tail_response_bytes": 109352,
+      "session_tail_calls": 1,
+      "stream_opens": 1,
+      "script_ms_per_second": 14.4,
+      "stream_opens_after_leaving": 1
+    },
+    "full_history_after_load_older": {
+      "load_older_button_shown": false,
+      "events_posted": 5,
+      "seconds": 18.8,
+      "snapshot_fetches": 6,
+      "full_snapshot_fetches": 0,
+      "full_snapshot_bytes": 0,
+      "full_fetch_ms": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      }
+    },
+    "drop": {
+      "ms_to_fresh": 2248,
+      "ms_to_live_again": 2627,
+      "ui_said_live_throughout": false,
+      "states": [
+        {
+          "at_ms": 58,
+          "cls": "sdot ph-conn conn-offline reconnecting",
+          "banner": "Reconnecting to Sambl… Showing what was last loaded."
+        },
+        {
+          "at_ms": 2626,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 2,
+      "stream_opens": 1
+    },
+    "dead_link": {
+      "ms_to_fresh": "not within 90000 ms",
+      "ms_to_live_again": null,
+      "ui_said_live_throughout": true,
+      "states": [
+        {
+          "at_ms": 41,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 0,
+      "stream_opens": 0
+    },
+    "freeze_reset": {
+      "ms_to_fresh": 1651,
+      "ms_to_live_again": 4273,
+      "ui_said_live_throughout": false,
+      "states": [
+        {
+          "at_ms": 56,
+          "cls": "sdot ph-conn conn-offline reconnecting",
+          "banner": "Reconnecting to Sambl… Showing what was last loaded."
+        },
+        {
+          "at_ms": 4273,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 17,
+      "stream_opens": 1
+    },
+    "freeze_dead": {
+      "ms_to_fresh": "not within 90000 ms",
+      "ms_to_live_again": null,
+      "ui_said_live_throughout": true,
+      "states": [
+        {
+          "at_ms": 11,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 17,
+      "stream_opens": 0
+    },
+    "proxy": "a TCP proxy in front of the remote listener, standing in for tailscale serve"
+  },
+  "journal": {
+    "bytes": 513757184,
+    "events": 201091,
+    "max_seq": 359966,
+    "schema_version": "6",
+    "sanitized": {
+      "runs": 329,
+      "attempts": 2313,
+      "panes": 927,
+      "push_keys_dropped": 1,
+      "remote_events": 3,
+      "remote_event_added": false
+    }
+  },
+  "startup_ms": 6459,
+  "pairing": {
+    "ms": 4,
+    "cookie_attributes": [
+      "Path=/",
+      "Max-Age=34560000",
+      "HttpOnly",
+      "SameSite=Strict"
+    ],
+    "max_age_days": 400,
+    "has_expires": false,
+    "secure_over_plain_http": false
+  },
+  "static": {
+    "index": {
+      "bytes": 1518,
+      "wire_bytes": 780,
+      "gzip": 792,
+      "br": 688,
+      "content_encoding": "gzip",
+      "cache_control": "no-cache",
+      "etag": "\"653cfc1cb1234e41\"",
+      "last_modified": null,
+      "ms": 3
+    },
+    "index_conditional_status": 304,
+    "sw": {
+      "bytes": 6986,
+      "wire_bytes": 2532,
+      "gzip": 2515,
+      "br": 2378,
+      "content_encoding": "gzip",
+      "cache_control": "no-cache",
+      "etag": "\"00cb51bb6c7b918d\"",
+      "last_modified": null,
+      "ms": 2.9
+    },
+    "entry_assets": {
+      "/assets/index-UynzdTPt.js": {
+        "bytes": 946693,
+        "wire_bytes": 294440,
+        "gzip": 295530,
+        "br": 271483,
+        "content_encoding": "gzip",
+        "cache_control": "public, max-age=31536000, immutable",
+        "etag": "\"a6870dbf1368c49b\"",
+        "last_modified": null,
+        "ms": 46.4
+      },
+      "/assets/index-Bf87a_X-.css": {
+        "bytes": 241940,
+        "wire_bytes": 43148,
+        "gzip": 43311,
+        "br": 41846,
+        "content_encoding": "gzip",
+        "cache_control": "public, max-age=31536000, immutable",
+        "etag": "\"ee286b0502b59685\"",
+        "last_modified": null,
+        "ms": 10.9
+      }
+    },
+    "entry_total": {
+      "bytes": 1188633,
+      "gzip": 338841,
+      "br": 313329
+    },
+    "dist_js": {
+      "files": 73,
+      "bytes": 4895820,
+      "gzip": 1414490
+    },
+    "dist_largest": [
+      {
+        "file": "index-UynzdTPt.js",
+        "bytes": 946693,
+        "gzip": 295530
+      },
+      {
+        "file": "mermaid.core-CRj8XMYU.js",
+        "bytes": 696684,
+        "gzip": 172090
+      },
+      {
+        "file": "cynefin-OW5HDTMX-1v4dB-jK.js",
+        "bytes": 690856,
+        "gzip": 155113
+      },
+      {
+        "file": "cytoscape.esm-Ix0LnXOy.js",
+        "bytes": 443834,
+        "gzip": 142409
+      },
+      {
+        "file": "xterm-DC6mJGRr.js",
+        "bytes": 346896,
+        "gzip": 85483
+      },
+      {
+        "file": "katex-C5jXJg4s.js",
+        "bytes": 261329,
+        "gzip": 77574
+      },
+      {
+        "file": "index-Bf87a_X-.css",
+        "bytes": 241940,
+        "gzip": 43311
+      },
+      {
+        "file": "architectureDiagram-5GKGNRK7-CGusCmeW.js",
+        "bytes": 152019,
+        "gzip": 43223
+      }
+    ]
+  },
+  "snapshot": {
+    "recent": {
+      "bytes": 39282978,
+      "wire_bytes": 12622966,
+      "gzip": 8747863,
+      "br": 5228009,
+      "content_encoding": "gzip",
+      "total_ms": {
+        "n": 10,
+        "p50": 1647.7,
+        "p95": 6620.7,
+        "max": 6620.7
+      },
+      "ttfb_ms": {
+        "n": 10,
+        "p50": 1383.7,
+        "p95": 6323.5,
+        "max": 6323.5
+      },
+      "bytes_by_key": {
+        "messages": 10436600,
+        "checks": 6123190,
+        "briefs": 5920526,
+        "knowledge_reviews": 5349895,
+        "attempts": 4194466,
+        "panes": 2558914,
+        "knowledge": 1929001,
+        "stages": 1670578,
+        "runs": 713587,
+        "releases": 278345,
+        "roles": 51979,
+        "knowledge_proposals": 27787,
+        "attention": 13313,
+        "stage_waits": 3150,
+        "omitted": 3083,
+        "workspaces": 2450,
+        "workspace_settings": 1260,
+        "agents": 1256,
+        "previous_panes": 852,
+        "settings": 774,
+        "memory": 220,
+        "cursor": 6,
+        "artifacts": 2
+      },
+      "counts": {
+        "runs": 329,
+        "workspaces": 26,
+        "stages": 733,
+        "agents": 7,
+        "panes": 927,
+        "attention": 32,
+        "artifacts": 0,
+        "attempts": 775,
+        "messages": 4196,
+        "workspace_settings": 2,
+        "knowledge": 898,
+        "knowledge_proposals": 16,
+        "briefs": 1967,
+        "knowledge_reviews": 162,
+        "checks": 1211,
+        "roles": 2,
+        "releases": 624,
+        "stage_waits": 25
+      },
+      "message_body_bytes": 9044419
+    },
+    "full": {
+      "bytes": 111859482,
+      "wire_bytes": 35670598,
+      "gzip": 24212284,
+      "br": 14617354,
+      "content_encoding": "gzip",
+      "total_ms": {
+        "n": 10,
+        "p50": 2576.4,
+        "p95": 3220.7,
+        "max": 3220.7
+      },
+      "ttfb_ms": {
+        "n": 10,
+        "p50": 1839.2,
+        "p95": 2517.3,
+        "max": 2517.3
+      },
+      "bytes_by_key": {
+        "checks": 36332111,
+        "messages": 33459093,
+        "briefs": 15093910,
+        "attempts": 10798511,
+        "knowledge_reviews": 5349895,
+        "stages": 5265349,
+        "panes": 2529842,
+        "knowledge": 1929001,
+        "runs": 713587,
+        "releases": 278345,
+        "roles": 51979,
+        "knowledge_proposals": 27787,
+        "attention": 12950,
+        "stage_waits": 5292,
+        "workspaces": 2450,
+        "agents": 1595,
+        "workspace_settings": 1260,
+        "previous_panes": 852,
+        "settings": 774,
+        "memory": 220,
+        "cursor": 6,
+        "artifacts": 2
+      },
+      "counts": {
+        "runs": 329,
+        "workspaces": 26,
+        "stages": 2202,
+        "agents": 10,
+        "panes": 927,
+        "attention": 31,
+        "artifacts": 0,
+        "attempts": 2313,
+        "messages": 16489,
+        "workspace_settings": 2,
+        "knowledge": 898,
+        "knowledge_proposals": 16,
+        "briefs": 4721,
+        "knowledge_reviews": 162,
+        "checks": 7353,
+        "roles": 2,
+        "releases": 624,
+        "stage_waits": 42
+      },
+      "message_body_bytes": 28167461
+    }
+  },
+  "agents_live": 10,
+  "stream": {
+    "first_frame_ms": 25.2,
+    "steady": {
+      "seconds": 30.1,
+      "events_posted": 15,
+      "journal_events": 25,
+      "events_delivered": 25,
+      "frames": {
+        "output": {
+          "count": 150,
+          "bytes": 30755,
+          "bytes_per_s": 1022
+        },
+        "event": {
+          "count": 25,
+          "bytes": 38663,
+          "bytes_per_s": 1284
+        }
+      }
+    },
+    "idle": {
+      "seconds": 40,
+      "longest_gap_ms": 16136,
+      "frames": {
+        "retry": {
+          "count": 1,
+          "bytes": 13,
+          "bytes_per_s": 0
+        },
+        "activity": {
+          "count": 1,
+          "bytes": 1027,
+          "bytes_per_s": 26
+        },
+        "event": {
+          "count": 6,
+          "bytes": 25300,
+          "bytes_per_s": 633
+        }
+      }
+    },
+    "resume": {
+      "seen_before_close": 3,
+      "posted_while_closed": 5,
+      "reopen_at_last_seq_delivers": 5,
+      "reopen_at_original_cursor_delivers": 8,
+      "duplicates_on_original_cursor": 3,
+      "sse_id_field_sent": true,
+      "retry_field_sent": true,
+      "reopen_with_last_event_id_delivers": 5,
+      "duplicates_with_last_event_id": 0
+    }
+  },
+  "app": {
+    "supported": true,
+    "features": [
+      "bearer-token",
+      "briefs",
+      "remote-access",
+      "request-replay",
+      "app-reads",
+      "stream-resume",
+      "stream-slim",
+      "durable-request-replay",
+      "gzip",
+      "etag",
+      "agent-replies",
+      "pair-token"
+    ],
+    "limits": {
+      "messages_page_default": 50,
+      "messages_page_max": 200,
+      "inbox_max": 200,
+      "plan_checks_max": 10,
+      "stream_heartbeat_secs": 15,
+      "stream_heartbeat_min_secs": 5,
+      "stream_heartbeat_max_secs": 60,
+      "stream_resume_max_gap": 2000,
+      "stream_retry_ms": 3000,
+      "request_replay_keep_secs": 86400
+    },
+    "reads": {
+      "inbox": {
+        "bytes": 223581,
+        "wire_bytes": 50562,
+        "content_encoding": "gzip",
+        "total_ms": {
+          "n": 10,
+          "p50": 12.4,
+          "p95": 14.8,
+          "max": 14.8
+        },
+        "etag_revalidation_status": 304,
+        "rows": {
+          "briefs": 63,
+          "more": 0,
+          "attention": 35
+        }
+      },
+      "conversations": {
+        "bytes": 47881,
+        "wire_bytes": 9935,
+        "content_encoding": "gzip",
+        "total_ms": {
+          "n": 10,
+          "p50": 107.2,
+          "p95": 117.7,
+          "max": 117.7
+        },
+        "etag_revalidation_status": 304,
+        "rows": 133
+      },
+      "plans": {
+        "bytes": 43556,
+        "wire_bytes": 6655,
+        "content_encoding": "gzip",
+        "total_ms": {
+          "n": 10,
+          "p50": 53.5,
+          "p95": 67.6,
+          "max": 67.6
+        },
+        "etag_revalidation_status": 304,
+        "rows": 133
+      },
+      "agents": {
+        "bytes": 3883,
+        "wire_bytes": 1297,
+        "content_encoding": "gzip",
+        "total_ms": {
+          "n": 10,
+          "p50": 25.2,
+          "p95": 27.8,
+          "max": 27.8
+        },
+        "etag_revalidation_status": 304,
+        "rows": 11
+      },
+      "messages_page": {
+        "bytes": 1207,
+        "wire_bytes": 633,
+        "content_encoding": "gzip",
+        "total_ms": {
+          "n": 10,
+          "p50": 2.1,
+          "p95": 2.8,
+          "max": 2.8
+        },
+        "etag_revalidation_status": 304,
+        "rows": 2,
+        "more_before": false
+      },
+      "messages_page_max": {
+        "bytes": 1207,
+        "wire_bytes": 633,
+        "content_encoding": "gzip",
+        "total_ms": {
+          "n": 10,
+          "p50": 2,
+          "p95": 2.4,
+          "max": 2.4
+        },
+        "etag_revalidation_status": 304,
+        "rows": 2
+      },
+      "plan_detail": {
+        "bytes": 688426,
+        "wire_bytes": 190360,
+        "content_encoding": "gzip",
+        "total_ms": {
+          "n": 10,
+          "p50": 84,
+          "p95": 99.2,
+          "max": 99.2
+        },
+        "etag_revalidation_status": 304,
+        "rows": {
+          "stages": 81,
+          "attempts": 84,
+          "omitted_attempts": 21,
+          "checks": 10,
+          "omitted_checks": 447
+        }
+      }
+    },
+    "slim_stream": {
+      "first_frame_ms": 22,
+      "hello": {
+        "cursor": 360107,
+        "head": 360107,
+        "heartbeat_secs": 15,
+        "app_api_version": 1
+      },
+      "steady": {
+        "seconds": 30.1,
+        "events_posted": 15,
+        "frames": {
+          "event": {
+            "count": 19,
+            "bytes": 1646,
+            "bytes_per_s": 55
+          },
+          "output": {
+            "count": 149,
+            "bytes": 30934,
+            "bytes_per_s": 1027
+          }
+        }
+      },
+      "resume_far_behind": {
+        "asked_behind": 50000,
+        "reset": {
+          "reason": "gap",
+          "cursor": 360126,
+          "head": 360126
+        },
+        "events_replayed": 0,
+        "first_frame_ms": 16.3
+      }
+    }
+  },
+  "terminal": {
+    "session_tail_256k": {
+      "ms": {
+        "n": 5,
+        "p50": 0.9,
+        "p95": 3.1,
+        "max": 3.1
+      },
+      "response_bytes": 59559,
+      "tail_bytes": 51593
+    }
+  }
+}

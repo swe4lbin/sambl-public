@@ -1,0 +1,32 @@
+    - On the price lists page, creating a list is name-first, and Cancel leaves nothing on the server.[9C
+    - Price inputs are numeric, and the raw sentinel value now shows as a "Whole booking" label.[15C
+    - "Price group" is renamed to "price list" everywhere.[53C
+  - [1mChecks:[22m build passed (49 s), [38;2;177;185;249mtest:admin-capabilities [mpassed, targeted Karma 34 of 34 passed, eslint clean. 
+[111C
+  [1mWhat[22m [1mit[22m [1mleft[22m [1mopen,[22m [1mand[22m [1mwhy[22m [1mthat[22m [1mmatters:[22m the worker listed design items it didn't do:[K[24C
+  - the shared editor layout and Status card on the price list editor;[41C
+  - price rows joining the page draft;[73C
+  - the unsaved-changes warning;[79C
+  - removing the old price warning panel.[70C
+[111C
+  It also built creation as an inline panel instead of a modal. Without the first two, the price list editor   
+  would fail stage-29550's checks: shared layout on every editor, and Discard reverting row changes.[11C
+[111C
+  [1mNew[22m [1mstage-80796[22m [1m"Finish[22m [1mprice[22m [1mlist[22m [1meditor:[22m [1mlayout,[22m [1mdraft[22m [1mrows,[22m [1mguard":[22m[K[39C
+  - It does those four items, plus the pending-publish state from §3, without changing the new card's[10C
+    saved-data behaviour.[86C
+  - It keeps the inline create panel, which works and leaves nothing behind on Cancel, and records that choice 
+    in the doc.[96C
+  - It adds a spec for the row draft.[74C
+  - It runs right after stage-29549 and before the link-ownership stage. They don't share page files, but they 
+    do share the translation files, so they don't run in parallel.[45C
+[111C
+  Status: 3 of 8 stages done, 1 running, 4 queued.[61C
+[111C
+[38;2;153;153;153m✻ Brewed for 1m 6s · done 14:05[80C[m
+[111C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+> [7m [27m[K[108C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+  [38;2;255;107;128m⏵⏵ bypass permissions on [38;2;153;153;153m(shift+tab to cycle) · ← for agents[K[49C[m
+[111C

@@ -1,0 +1,18 @@
+# Rust build output (incl. ad-hoc per-task target dirs)
+/target/
+/.cargo-target-*/
+/target-*/
+
+# UI
+node_modules/
+packages/ui/dist/
+packages/ui/shots/
+*.log
+
+# Stray e2e temp dirs (Windows path with separators stripped)
+/Users*AppDataLocalTemp*/
+
+# Backups / editor noise
+.orch-redesign-backup/
+.DS_Store
+Thumbs.db

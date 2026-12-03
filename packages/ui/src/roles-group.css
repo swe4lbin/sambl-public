@@ -1,0 +1,41 @@
+/* Roles (ADR-008): the sidebar's Roles group, the Overview's Roles line and a plan's owner chip.
+   Calm v6: grey text, a diamond per role, filled while its pane is awake; amber only for briefs. */
+
+.role-ic { display: inline-grid; place-items: center; flex: none; width: 12px; height: 12px; color: var(--faint); }
+.role-ic .icon { width: 12px; height: 12px; }
+[data-awake] > .role-ic { color: var(--text-2); }
+[data-awake] > .role-ic path { fill: currentColor; }
+.role-awake { flex: none; color: var(--sec); font-size: var(--text-xs); }
+.role-n, .role-age { flex: none; color: var(--faint); font-size: var(--text-xs); }
+
+/* Sidebar: one line per role above the workspace's plans, a hairline below. */
+.side-roles { display: flex; flex-direction: column; margin: 0 0 4px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.role-item { display: flex; align-items: center; gap: 6px; min-width: 0; height: var(--row-sm); padding: 0 6px; border-radius: var(--r-s); color: var(--sec); font-size: var(--text-md); text-align: left; white-space: nowrap; }
+.role-item:hover { color: var(--text); background: var(--hov-2); }
+.role-item.on { color: var(--text); background: var(--sel); }
+.role-item:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.role-item .t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.role-item > .role-awake { margin-left: auto; }
+.role-item > .role-awake ~ * { margin-left: 6px; }
+.role-item > .nb, .role-item > .role-n, .role-item > .role-age { margin-left: auto; }
+.role-item > .role-awake + .nb, .role-item > .role-awake + .role-n, .role-item > .role-awake + .role-age { margin-left: 0; }
+
+/* Overview: "Roles" and one quiet chip per role, under the workspace header. */
+.ov-roles { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 2px 0 6px; padding: 0 2px; }
+.ov-roles-l { color: var(--faint); font-size: var(--text-xs); margin-right: 2px; }
+.ov-role { display: inline-flex; align-items: center; gap: 6px; max-width: 520px; height: var(--btn-h); padding: 0 8px; border: 1px solid var(--line-2); border-radius: var(--r-s); color: var(--sec); font-size: var(--text-sm); white-space: nowrap; }
+.ov-role:hover { color: var(--text); background: var(--hov-2); border-color: var(--line-3); }
+.ov-role:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.ov-role b { color: var(--text-2); font-weight: 500; }
+.ov-role-last { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--faint); }
+
+/* A plan's owner, when it is not the Coordinator. */
+.owner-chip { display: inline-flex; align-items: center; gap: 4px; flex: none; height: 18px; padding: 0 6px; border: 1px solid var(--line-2); border-radius: var(--r-xs); color: var(--sec); font-size: var(--text-xs); white-space: nowrap; }
+.owner-chip .icon { width: 10px; height: 10px; }
+
+/* Terminals: a workspace's awake role panes, in one "Roles" group. */
+.hc-troles-h { display: flex; align-items: center; gap: 8px; min-height: var(--row); padding: 0 4px; }
+.hc-troles-h .hc-tg-t { color: var(--sec); font-size: var(--text-sm); margin-right: 4px; }
+
+/* A message the daemon rerouted: "for plan:run-118655 · routed to Coordinator". */
+.routed-note { color: var(--sec); font-size: var(--text-xs); white-space: nowrap; }

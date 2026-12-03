@@ -1,0 +1,193 @@
+/*
+ * Terminals view and app chrome (v6, docs/mockups/v6/03-terminals.html and
+ * 05-palette.html): pane tiles and the status bar, sleeping panes, the top bar
+ * with the daemon's health popover, and the command palette. Built on tokens.css
+ * and the shared primitives in app.css (.btn, .kbd, .sdot, .pop, .mono);
+ * loaded after app.css, so these rules win over the pre-v4 ones there.
+ */
+
+/* ---- Top bar (v6, docs/mockups/v6/02-plan.html): 46 px, hairline under it. The workspace behind its outlined
+   letter, the Plan | Terminals pair with icons, then the live agents as letter glyphs, the needs-you count,
+   the daemon, a quiet launch control and (Plan view) the plan's Pause, settings and the one primary Land. ---- */
+.top { position: relative; z-index: 6; min-height: 46px; gap: 10px; padding: 0 12px 0 20px; border-bottom: 1px solid var(--line); background: var(--bg-1); }
+.top .title { display: flex; flex: 0 1 auto; align-items: center; gap: 10px; min-width: 0; }
+.top .title > b, .top .crumb b { font-size: var(--text-md); font-weight: 500; color: var(--text); }
+.top .crumb { align-items: center; gap: 6px; }
+.top .crumb-ic { flex: none; display: grid; place-items: center; width: 16px; height: 16px; border: 1px solid var(--line-3); border-radius: var(--r-xs); color: var(--dim); font: 500 9.5px/1 var(--sans); }
+.top .crumb-ws, .top .crumb-parent { font-size: var(--text-md); color: var(--dim); }
+/* The workspace alone (the Plan view, whose header names the plan): its whole name, up to a point. */
+.top .crumb-ws:last-child { max-width: 260px; }
+.top .seg { flex: none; min-width: 0; height: 24px; gap: 2px; padding: 2px; border-radius: var(--r-s); background: transparent; box-shadow: inset 0 0 0 1px var(--line-2); }
+.top .seg button { flex: none; height: 20px; padding: 0 10px; border-radius: var(--r-xs); color: var(--dim); font-size: var(--text-sm); font-weight: 500; }
+.top .seg button:hover { color: var(--text); background: var(--hov); }
+.top .seg button.on { color: var(--text); background: var(--sel); box-shadow: none; }
+/* Plan | Terminals: the main control, a hairline-outlined pair right after the breadcrumb; the open view is lit. */
+.top .view-tabs { flex: none; height: 32px; margin-left: 2px; padding: 2px; gap: 2px; border-radius: 5px; }
+.top .view-tabs button { gap: 7px; min-width: 0; height: 26px; padding: 0 14px; border-radius: var(--r-xs); color: var(--dim); font-size: var(--text-md); font-weight: 500; }
+.top .view-tabs button .icon { width: 13px; height: 13px; }
+.top .view-tabs button .c { color: var(--faint); font-weight: 400; font-variant-numeric: tabular-nums; }
+.top .view-tabs button.on { background: var(--sel); box-shadow: none; }
+.top .sb-daemon.conn-live { padding: 0 9px; }
+/* Launching is no primary action here: a quiet ghost split. */
+.top .new-split .btn.ghost { height: 26px; color: var(--dim); }
+.top .new-split .btn.ghost:hover:not(:disabled) { color: var(--text); }
+.top .new-split .new-caret { border-left: 0; }
+.top .new-menu { border: 0; border-radius: var(--r); background: var(--bg-3); box-shadow: var(--shadow-pop); }
+.top .new-menu button { height: var(--row); border-radius: var(--r-s); font-size: var(--text-md); }
+.top .hc-agents-pill { height: 26px; }
+.top .need-pill { height: 26px; font: 400 var(--text-sm) var(--sans); --pill-dot: var(--want); }
+/* The plan's own controls (OrchView renders them here): notes, Pause, settings, fork, then Land, after a hairline. */
+.top-plan { display: inline-flex; flex: none; align-items: center; gap: 2px; }
+.top-plan:empty { display: none; }
+.top-plan::before { width: 1px; height: 16px; margin: 0 6px 0 2px; background: var(--line-2); content: ''; }
+.top-plan .orch-notes { height: 22px; margin-right: 4px; }
+.top-plan .pause-split { height: 26px; }
+.top-plan .pause-btn { gap: 6px; padding: 0 10px; color: var(--dim); font-size: var(--text-md); font-weight: 500; }
+.top-plan .pause-btn .icon { width: 13px; height: 13px; }
+.top-plan .ib { width: 28px; height: 28px; }
+.top-plan .land-control { margin-left: 6px; }
+/* A narrow main panel: the breadcrumb truncates, launch and Pause keep their icons, the needs-you count
+   (also in the sidebar footer) and agents past three step aside, so Land always stays in view. */
+.top { container: top / inline-size; }
+.top .title { overflow: hidden; }
+@container top (max-width: 1020px) {
+  .top { gap: 6px; }
+  .top .new-main, .top-plan .pause-btn { gap: 0; font-size: 0; }
+  .top .new-main { padding: 0 6px; }
+  .top-plan .pause-btn { padding: 0 6px; }
+  .top .hc-agents-pill .ag:nth-child(n + 4) { display: none; }
+}
+@container top (max-width: 860px) {
+  .top .need-pill { display: none; }
+  .top .view-tabs button { padding: 0 10px; }
+}
+
+/* The Terminals filter bar: a quiet label and flat filter chips with their counts, a hairline under it. */
+.work-filter { gap: 8px; min-height: 34px; padding: 0 14px; border-bottom: 1px solid var(--line); }
+.work-filter-label { color: var(--faint); font: var(--text-xs) var(--sans); font-weight: 500; letter-spacing: 0; text-transform: none; }
+.work-filter-options { gap: 2px; }
+.work-filter-options button { height: 22px; padding: 0 8px; border-radius: var(--r-s); color: var(--dim); font-size: var(--text-sm); font-weight: 400; }
+.work-filter-options button:hover { color: var(--text); background: var(--hov-2); }
+.work-filter-options button.on, .work-filter-options button[aria-pressed='true'] { color: var(--text); background: var(--sel); font-weight: 500; }
+.work-filter-count { color: var(--faint); font: var(--text-sm) var(--sans); }
+
+/* The Terminals status bar (v6): pane counts, memory, then the view's keys. */
+.term-status { flex: none; display: flex; align-items: center; gap: 16px; height: 30px; min-width: 0; padding: 0 14px; border-top: 1px solid var(--line); color: var(--faint); font-size: var(--text-xs); white-space: nowrap; overflow: hidden; }
+.term-status > span { display: inline-flex; align-items: center; gap: 6px; }
+.term-status .grow { flex: 1; }
+.term-status .ts-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ghost); }
+.term-status .ts-dot[data-live] { background: var(--run); }
+.term-status .ts-key { gap: 3px; }
+.term-status .ts-key .kbd { height: 16px; min-width: 16px; margin-right: 1px; font-size: 10.5px; }
+@media (max-width: 760px) { .term-status .ts-key { display: none; } }
+
+/* The daemon: "sambld" with a status dot; its popover lists what the app knows (DaemonHealth). */
+.sb-daemon-host { position: relative; flex: none; display: inline-flex; }
+.sb-daemon { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 7px; border-radius: var(--r-s); color: var(--sec); font: 400 var(--text-sm) var(--sans); transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease); }
+.sb-daemon:hover, .sb-daemon[aria-expanded='true'] { background: var(--hov-2); color: var(--text); }
+.sb-daemon b { font-weight: 500; }
+.hpop { position: absolute; z-index: 40; top: calc(100% + 6px); right: 0; width: 320px; padding: 8px 10px 10px; white-space: normal; cursor: default; text-align: left; }
+.hp-h { display: flex; align-items: center; gap: 7px; height: 24px; margin-bottom: 4px; border-bottom: 1px solid var(--line); color: var(--text); font-size: 12.5px; }
+.hp-h b { font-weight: 500; }
+.hp-h .hp-state { color: var(--run); font-size: var(--text-sm); }
+.hp-h .hp-state[data-state='offline'], .hp-h .hp-state[data-state='stalled'] { color: var(--bad); }
+.hp-h .hp-state[data-state='demo'], .hp-h .hp-state[data-state='reconnecting'], .hp-h .hp-state[data-state='connecting'] { color: var(--want); }
+.hp-h .faint { color: var(--faint); }
+.hp-r { display: flex; justify-content: space-between; gap: 10px; min-height: 22px; align-items: center; color: var(--faint); font-size: var(--text-sm); }
+.hp-r b { min-width: 0; overflow: hidden; color: var(--text-2); font-weight: 400; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.hp-r[data-row='error'] b { color: var(--bad); white-space: normal; }
+.hp-n { margin: 6px 0 0; color: var(--dim); font-size: var(--text-sm); line-height: 1.5; }
+
+/* ---- Board and pane tiles (v6, docs/mockups/v6/03-terminals.html): one seamless grid of 1 px hairlines, no
+   rounded boxes; a shared 36 px header (grey agent glyph, who and what, the state as a mark and a grey word);
+   the focused tile carries a thin accent line on top and a raised header. ---- */
+.board[data-v='work'], .board[data-v='session'] { gap: 1px; padding: 0; background: transparent; }
+.board[data-v='orch'] { gap: 8px; padding: 8px var(--gutter) 10px; }
+/* Each tile draws its hairline around itself: neighbours' lines meet in the 1 px gap, an empty cell stays canvas. */
+.tile { border: 0; border-radius: 0; background: var(--bg); box-shadow: 0 0 0 1px var(--line); transition: none; }
+.tile:hover, .tile.focus, .tile.focus:hover { border: 0; box-shadow: 0 0 0 1px var(--line); }
+.tile.focus::before { position: absolute; z-index: 2; top: 0; left: 0; right: 0; height: 1px; background: var(--accent); content: ''; pointer-events: none; }
+.board > .empty-state { border-radius: 0; }
+.th { height: 36px; gap: 8px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--line); background: var(--bg-1); color: var(--dim); font-size: var(--text-sm); }
+.tile.focus .th { background: var(--bg-3); }
+/* The agent's letter (C Claude Code, O omp), a dashed "$" for a shell. */
+.th .ag { flex: none; display: grid; place-items: center; width: 16px; height: 16px; border: 1px solid var(--line-3); border-radius: var(--r-xs); color: var(--dim); font: 500 9.5px/1 var(--mono); }
+.th .ag.z { border-style: dashed; color: var(--faint); }
+/* Who (the role, lowercase) and what: the title, a worker's step, the plan. */
+.th .who { flex: 1 1 auto; display: flex; align-items: center; min-width: 0; overflow: hidden; white-space: nowrap; }
+.th .pane-role { flex: none; padding: 0; border-radius: 0; background: none; color: var(--dim); font: inherit; letter-spacing: 0; text-transform: lowercase; }
+.th .who > :not(.sr-only) ~ :not(.sr-only)::before, .th .tp-where > * + *::before { margin: 0 5px; color: var(--faint); content: '·'; }
+.th .nm { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.th .nm b, .tile.focus .th .nm b { display: inline; color: var(--text-2); font-size: var(--text-sm); font-weight: 400; }
+.th .tp-where:empty { display: none; }
+.th .tp-where { flex: 0 1 auto; display: flex; align-items: center; min-width: 0; overflow: hidden; }
+.th .tp-link { flex: 0 1 auto; min-width: 0; overflow: hidden; padding: 0; border-radius: var(--r-xs); color: var(--text-2); font: inherit; text-overflow: ellipsis; white-space: nowrap; transition: color var(--fast) var(--ease); }
+.th .tp-link.tp-plan { flex: 0 2 auto; color: var(--faint); }
+.th .tp-link:hover { color: var(--text); text-decoration: underline; text-decoration-color: var(--line-4); text-underline-offset: 3px; }
+/* The dot before a link is no part of its underline. */
+.th .tp-link::before { display: inline-block; text-decoration: none; }
+.th .trusted-chip, .th .pane-skip { flex: none; }
+/* The state: a mark and a grey word ("asks you" a step lighter, its mark amber), the time after it. */
+.tile .state { flex: none; display: inline-flex; align-items: center; gap: 5px; margin-left: auto; color: var(--faint); font: var(--text-xs) var(--sans); letter-spacing: 0; text-transform: none; }
+.tile .state.working, .tile .state.waiting, .tile .state.stopped, .tile .state.sleeping { color: var(--faint); }
+.tile .state[data-tile-state='need'] { color: var(--text-2); }
+.tile .state[data-tile-state='running'] { color: var(--dim); }
+.tile .state .state-time { font-variant-numeric: tabular-nums; }
+.tile .act { width: 22px; height: 22px; border-radius: var(--r-xs); opacity: 0; }
+.tile .act.act-text { height: 22px; font-size: var(--text-xs); }
+.tile:hover .act, .tile.focus .act, .tile .act:focus-visible { opacity: 1; }
+.tile .act:hover { color: var(--text); background: var(--hov-2); }
+.th .close-confirm { font-size: var(--text-sm); }
+.tbody, .term { background: var(--bg); }
+.term { padding: 8px 8px 6px 12px; }
+.tphold { background: var(--bg); color: var(--faint); font: var(--text-xs)/1.45 var(--mono); }
+.tphold b { color: var(--dim); font: 500 var(--text-sm)/1.2 var(--sans); }
+.tphold svg { width: 16px; height: 16px; }
+.tphold[data-state='waiting'] svg { color: var(--dim); }
+.tphold[data-state='demo'] svg { color: var(--faint); }
+.tpbanner { top: 6px; right: 8px; padding: 2px 7px; border: 0; border-radius: var(--r-s); background: var(--bg-3); box-shadow: var(--shadow-pop); color: var(--dim); font: var(--text-xs)/1.4 var(--mono); }
+.tpbanner[data-state='error'] { color: var(--bad); }
+.tpdrop { inset: 4px; border: 1px dashed var(--ring); border-radius: var(--r); background: rgba(12, 12, 13, .85); color: var(--text); font: 500 var(--text-sm)/1.3 var(--sans); }
+
+/* ---- Sleeping pane: the saved screen dimmed, a card over it with Wake (W) ---- */
+.pane-sleeping { position: relative; background: var(--bg); }
+.pane-sleeping-head { flex-wrap: nowrap; gap: 8px; height: 24px; padding: 0 12px; border-bottom: 1px solid var(--line); background: var(--bg); color: var(--faint); font: var(--text-xs) var(--mono); }
+.sleep-badge { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; border-radius: 0; color: var(--dim); font: 500 var(--text-xs) var(--mono); }
+.pane-sleeping-why { flex: 1 1 auto; overflow: hidden; color: var(--faint); text-overflow: ellipsis; white-space: nowrap; }
+.pane-sleeping-why time { color: var(--dim); }
+.sleep-cannot { flex: none; color: var(--want); font-weight: 500; }
+.pane-sleeping-note, .pane-sleeping-error { padding: 6px 12px; border-bottom: 1px solid var(--line); color: var(--dim); font-size: var(--text-sm); line-height: 1.45; }
+.pane-sleeping-error { color: var(--bad); }
+.pane-sleeping-screen { flex: 1; min-height: 0; margin: 0; overflow: auto; padding: 8px 12px 56px; color: var(--sec); font: 11.5px/1.5 var(--mono); white-space: pre; opacity: .4; filter: grayscale(1); }
+.sleep-ov { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: flex-end; justify-content: center; padding: 14px; pointer-events: none; }
+.sleep-card { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 3px 3px 3px 9px; border-radius: var(--r); background: var(--bg-3); box-shadow: var(--shadow-pop); color: var(--dim); font: 500 var(--text-sm) var(--mono); pointer-events: auto; }
+.sleep-card > svg, .sleep-card .icon { flex: none; width: 13px; height: 13px; color: var(--dim); }
+.sleep-card-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sleep-card .btn { flex: none; }
+.sleep-card .btn .kbd { margin-left: 2px; }
+
+/* ---- Command palette (v6, docs/mockups/v6/05-palette.html): a raised bg-2 sheet with the float shadow over a plain
+   dark scrim (no blur); a 52 px search row, small group heads, 36 px rows with the hint on the right, a key footer. ---- */
+.pal-scrim { background: var(--scrim); backdrop-filter: none; }
+.pal { top: 120px; width: min(620px, 92vw); border: 0; border-radius: var(--r-l); background: var(--bg-2); box-shadow: var(--shadow-pop); animation: m-pop-in var(--mid) var(--ease-in); }
+.pal-in { display: flex; align-items: center; gap: 10px; height: 52px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+.pal-in > svg, .pal-in .icon { flex: none; width: 15px; height: 15px; color: var(--faint); }
+.pal-in input { flex: 1; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: var(--text); font-size: 15px; }
+.pal-in input::placeholder { color: var(--faint); }
+.pal-in .kbd { height: 20px; padding: 0 6px; border-radius: var(--r-xs); color: var(--faint); font-size: var(--text-xs); }
+.pal-list { max-height: min(440px, 60vh); overflow: auto; padding: 6px 8px 4px; }
+.pal-g { padding: 8px 8px 4px; color: var(--faint); font-size: var(--text-xs); font-weight: 500; }
+.pal .pal-i { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 0; height: 36px; padding: 0 8px; border-radius: var(--r); color: var(--text-2); font-size: var(--text-md); text-align: left; transition: background-color 80ms linear; }
+.pal .pal-i:hover { color: var(--text); background: var(--hov-2); }
+.pal .pal-i .ico { flex: none; display: grid; place-items: center; width: 16px; height: 16px; color: var(--dim); }
+.pal .pal-i .ico svg.icon { width: 14px; height: 14px; }
+.pal .pal-i .lb { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pal .pal-i .tag { flex: 0 1 auto; min-width: 0; max-width: 45%; min-height: 0; overflow: hidden; padding: 0; box-shadow: none; background: none; color: var(--faint); font: inherit; font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.pal .pal-i .hint { flex: none; display: flex; align-items: center; gap: 3px; color: var(--faint); font-size: var(--text-sm); }
+.pal .pal-i.on, .pal .pal-i[aria-selected='true'] { color: var(--text); background: var(--sel); box-shadow: none; }
+.pal .pal-i mark { background: none; color: var(--text); font-weight: 500; }
+.pal-empty { padding: 16px 10px; text-align: center; }
+.pal-foot { display: flex; align-items: center; gap: 14px; height: 38px; padding: 0 16px; border-top: 1px solid var(--line); color: var(--faint); font-size: var(--text-xs); }
+.pal-foot span { display: flex; align-items: center; gap: 5px; }
+.pal-foot .kbd { height: 16px; min-width: 16px; font-size: 10.5px; }
+.pal-foot .pal-count { font-variant-numeric: tabular-nums; }

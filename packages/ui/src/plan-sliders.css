@@ -1,0 +1,123 @@
+/* Plan sliders and the create-plan dialog (superapp/design/plan-sliders.html), prefixed pd-. */
+/* Create dialog: the real launch dialog, wider, with a scrolling body. */
+.launch-dialog.pd-dialog { display: flex; flex-direction: column; width: min(620px, 100%); max-height: calc(100vh - 36px); }
+.pd-body { display: grid; gap: 18px; min-height: 0; padding: 17px 18px 19px; overflow: auto; }
+.pd-field { display: grid; gap: 7px; }
+.pd-field-label { color: var(--dim); font-size: var(--text-sm); font-weight: 500; }
+.pd-from { display: flex; align-items: center; gap: var(--s2); margin: 0 0 -6px; color: var(--faint); font-size: var(--text-xs); }
+.pd-from b { color: var(--dim); font-weight: 500; }
+.pd-from button { margin-left: auto; padding: 1px 4px; border-radius: var(--rx); color: var(--faint); font-size: var(--text-xs); }
+.pd-from button:hover { color: var(--text); background: var(--hov); }
+
+/* One slider row: label | track with stop names under it; the consequence below. */
+.pd-sliders { display: grid; gap: 14px; }
+.pd-row { display: grid; grid-template-columns: 86px minmax(0, 1fr); column-gap: 16px; row-gap: 2px; align-items: start; }
+.pd-row-label { padding-top: 3px; color: var(--dim); font-size: var(--text-sm); font-weight: 500; }
+.pd-track { position: relative; min-width: 0; padding-bottom: 20px; }
+.pd-range { --pct: 0%; display: block; width: 100%; height: 22px; margin: 0; background: transparent; cursor: pointer; -webkit-appearance: none; appearance: none; }
+.pd-range:focus { outline: none; }
+.pd-range::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(to right, var(--accent) 0 var(--pct), var(--line2) var(--pct) 100%); }
+.pd-range::-moz-range-track { height: 4px; border-radius: 2px; background: var(--line2); }
+.pd-range::-moz-range-progress { height: 4px; border-radius: 2px; background: var(--accent); }
+.pd-range::-webkit-slider-thumb { width: 16px; height: 16px; margin-top: -6px; border: 3px solid var(--accent); border-radius: 50%; background: var(--text); box-shadow: 0 0 0 3px var(--accent-soft); -webkit-appearance: none; appearance: none; transition: box-shadow var(--fast); }
+.pd-range::-moz-range-thumb { width: 10px; height: 10px; border: 3px solid var(--accent); border-radius: 50%; background: var(--text); box-shadow: 0 0 0 3px var(--accent-soft); }
+.pd-range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 5px var(--accent-line); }
+.pd-range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 5px var(--accent-line); }
+.pd-row.custom .pd-range::-webkit-slider-thumb { border-color: var(--warn); background: var(--panel); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 18%, transparent); }
+.pd-row.custom .pd-range::-moz-range-thumb { border-color: var(--warn); background: var(--panel); }
+.pd-row.custom .pd-range::-webkit-slider-runnable-track { background: var(--line2); }
+/* Stop names sit under their stops; the end ones align to the track ends. */
+.pd-tick { position: absolute; top: 21px; left: calc(8px + (100% - 16px) * var(--i) / (var(--n) - 1)); padding: 1px 3px; border-radius: var(--rx); color: var(--faint); font-size: 11px; white-space: nowrap; transform: translateX(-50%); transition: color var(--fast); }
+.pd-tick:first-of-type { left: 0; transform: none; }
+.pd-tick:last-of-type { right: 0; left: auto; transform: none; }
+.pd-tick:hover { color: var(--dim); }
+.pd-tick.on { color: var(--text); font-weight: 500; }
+.pd-row.custom .pd-tick.on { color: var(--faint); font-weight: 400; }
+.pd-line { grid-column: 2; min-height: 2.9em; margin: 0; color: var(--faint); font-size: var(--text-xs); line-height: 1.45; }
+.pd-custom { display: inline-block; margin-right: 4px; padding: 0 5px; border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); border-radius: var(--pill); color: var(--warn); font: 500 9.5px/15px var(--f); letter-spacing: .02em; vertical-align: 1px; }
+.pd-note { display: block; margin-top: 2px; color: var(--dim); }
+
+/* Warnings for risky combinations. */
+.pd-warns { display: grid; gap: 8px; }
+.pd-warns:empty { display: none; }
+.pd-warn { margin: 0; padding: 8px 10px 8px 11px; border-left: 2px solid var(--warn); border-radius: 0 var(--rs) var(--rs) 0; background: color-mix(in srgb, var(--warn) 8%, transparent); color: var(--dim); font-size: var(--text-sm); line-height: 1.45; }
+.pd-warn b { display: block; color: var(--text); font-weight: 500; }
+
+/* Subplan: one line until you choose to change it. */
+.pd-inherit { display: flex; align-items: center; gap: var(--s3); padding: 10px 12px; border: 1px dashed var(--line2); border-radius: var(--rs); }
+.pd-inherit-copy { display: grid; gap: 2px; min-width: 0; }
+.pd-inherit-copy b { color: var(--dim); font-size: var(--text-sm); font-weight: 500; }
+.pd-inherit-copy span { overflow: hidden; color: var(--faint); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.pd-inherit .btn { margin-left: auto; }
+
+/* Advanced: every value the sliders write, and the settings no slider covers. */
+.pd-adv { border-top: 1px solid var(--line); }
+.pd-adv > summary { display: flex; align-items: baseline; gap: var(--s2); padding: 12px 0 2px; color: var(--dim); font-size: var(--text-sm); font-weight: 500; cursor: pointer; list-style: none; }
+.pd-adv > summary::-webkit-details-marker { display: none; }
+.pd-adv > summary::before { content: '›'; display: inline-block; width: 10px; color: var(--faint); transition: transform var(--fast); }
+.pd-adv[open] > summary::before { transform: rotate(90deg); }
+.pd-adv > summary small { color: var(--faint); font-size: var(--text-xs); font-weight: 400; }
+.pd-adv-body { display: grid; gap: 16px; padding: 12px 0 2px 10px; }
+.pd-adv-sec { display: grid; gap: 6px; }
+.pd-adv-sec .eyebrow { display: flex; align-items: center; gap: 6px; color: var(--faint); font: 9.5px var(--m); letter-spacing: .1em; text-transform: uppercase; }
+.pd-adv-sec .eyebrow b { color: var(--dim); font-weight: 500; letter-spacing: .04em; text-transform: none; font-family: var(--f); font-size: var(--text-xs); }
+.pd-adv-sec .eyebrow b.custom { color: var(--warn); }
+.pd-adv-sec .ps-select { height: var(--control-sm); font-size: var(--text-sm); }
+.pd-new { margin-left: 5px; padding: 0 4px; border-radius: var(--rx); background: var(--accent-soft); color: var(--accent); font: 500 9px/14px var(--f); vertical-align: 1px; }
+.pd-adv-note { margin: 0; color: var(--faint); font-size: var(--text-xs); }
+.pd-actions { align-items: center; }
+.pd-save-default { display: flex; align-items: center; gap: 7px; margin-right: auto; color: var(--dim); font-size: var(--text-xs); cursor: pointer; }
+.pd-save-default input { margin: 0; accent-color: var(--accent); }
+
+.pd-error { margin: 0; color: var(--bad); font-size: var(--text-sm); }
+
+/* Fork plan: name, Copy unfinished steps, and what the fork starts from. */
+.launch-dialog.fork-dialog { width: min(480px, 100%); }
+.fork-check { display: flex; align-items: flex-start; gap: 9px; cursor: pointer; }
+.fork-check input { margin: 3px 0 0; accent-color: var(--accent); }
+.fork-check span { display: grid; gap: 2px; min-width: 0; }
+.fork-check b { color: var(--text); font-size: var(--text-sm); font-weight: 500; }
+.fork-check small { color: var(--faint); font-size: var(--text-xs); line-height: 1.45; }
+.fork-note { margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--rs); background: var(--sunk); color: var(--dim); font-size: var(--text-xs); line-height: 1.5; }
+.fork-note b { color: var(--text); font-weight: 500; }
+
+/* New workspace: its first plan's sliders under the folder fields. */
+.pal.pd-wsform { width: min(620px, 92vw); max-height: 84vh; overflow-y: auto; }
+.wsform-sliders { display: grid; gap: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+/* Plan header: the four sliders as indicators, one row of four; one opens its slider in place. */
+.pd-header { display: grid; min-width: 0; margin: 2px 0 0; }
+.pd-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
+.pd-chip { display: grid; gap: 1px; min-width: 0; padding: 4px 8px 5px; border: 1px solid var(--line2); border-radius: var(--rs); background: var(--sunk); text-align: left; transition: border-color var(--fast), background-color var(--fast); }
+.pd-chip span { overflow: hidden; color: var(--faint); font: 9px var(--m); letter-spacing: .08em; text-overflow: ellipsis; text-transform: uppercase; white-space: nowrap; }
+.pd-chip b { overflow: hidden; color: var(--text); font-size: var(--text-xs); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.pd-chip:hover { border-color: var(--line3); background: var(--hov2); }
+.pd-chip[aria-expanded='true'] { border-color: var(--accent-line); background: var(--accent-soft); }
+.pd-chip.custom b { color: var(--warn); }
+.pd-chip.suggested { border-color: var(--accent-line); }
+.pd-pop { display: grid; gap: 8px; margin-top: 6px; padding: 12px 12px 10px; border: 1px solid var(--line2); border-radius: var(--r); background: var(--raise); box-shadow: var(--float); animation: pv-fade var(--fast) var(--e); }
+.pd-pop .pd-row { grid-template-columns: minmax(0, 1fr); }
+.pd-pop .pd-row-label { display: none; }
+.pd-pop .pd-line { grid-column: 1; min-height: 0; }
+.pd-measured { margin: 0; padding: 6px 8px; border-radius: var(--rs); background: var(--sunk); color: var(--dim); font-size: var(--text-xs); }
+.pd-measured b { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
+.pd-pop-foot { margin: 0; color: var(--faint); font-size: 11px; }
+
+/* An orchestrator suggestion to move a slider, answered in one click. */
+.pd-suggest { display: grid; gap: 8px; margin-top: 6px; padding: 9px 10px; border: 1px solid var(--accent-line); border-radius: var(--rs); background: var(--accent-soft); color: var(--dim); font-size: var(--text-sm); line-height: 1.45; }
+.pd-suggest p { margin: 0; overflow-wrap: anywhere; }
+.pd-suggest b { color: var(--text); font-weight: 500; }
+.pd-suggest code { color: var(--text); font: 11.5px var(--m); }
+.pd-suggest-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+@media (prefers-reduced-motion: reduce) {
+  .pd-pop { animation: none; }
+}
+@media (max-width: 699px) {
+  .pd-row { grid-template-columns: minmax(0, 1fr); }
+  .pd-row-label { padding-top: 0; }
+  .pd-line { grid-column: 1; }
+  .pd-tick { font-size: 10.5px; }
+  .launch-layer.pd-layer { padding: 0; align-items: end; }
+  .launch-dialog.pd-dialog { max-height: 94vh; border-radius: var(--r) var(--r) 0 0; }
+  .pd-actions { flex-wrap: wrap; }
+  .pd-save-default { flex-basis: 100%; }
+}

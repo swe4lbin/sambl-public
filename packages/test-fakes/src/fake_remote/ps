@@ -1,0 +1,43 @@
+#!/bin/sh
+# Fake ps of the fake check host (sambl-test-fakes). On a host with a
+# `darwin` marker file it answers the BSD forms the runner uses, `ps -A -o
+# <cols>` and `ps -o <cols> -p <pid>` (cols of pid, pgid, rss, each with
+# `=`), from Git for Windows' ps, which has no -o: its real process ids and
+# groups, and for each process the RSS (KiB) in the host's `rss-kb` file,
+# else 1000. Any other host gets the real ps.
+[ -e "$FAKE_HOST_DIR/darwin" ] || exec /usr/bin/ps "$@"
+cols=pid
+only=
+while [ $# -gt 0 ]; do
+    case $1 in
+    -o)
+        shift
+        cols=$1
+        ;;
+    -p)
+        shift
+        only=$1
+        ;;
+    esac
+    shift
+done
+rss=$(cat "$FAKE_HOST_DIR/rss-kb" 2>/dev/null)
+/usr/bin/ps -a | awk -v cols="$cols" -v only="$only" -v rss="${rss:-1000}" '
+NR == 1 { next }
+{
+    # A status letter may come before the pid.
+    if ($1 ~ /^[0-9]+$/) { pid = $1; pgid = $3 } else { pid = $2; pgid = $4 }
+    if (only != "" && pid != only) next
+    n = split(cols, names, ",")
+    line = ""
+    for (i = 1; i <= n; i++) {
+        name = names[i]
+        sub(/=$/, "", name)
+        if (name == "pid") value = pid
+        else if (name == "pgid") value = pgid
+        else if (name == "rss") value = rss
+        else value = "?"
+        line = line (i > 1 ? " " : "") value
+    }
+    print line
+}'

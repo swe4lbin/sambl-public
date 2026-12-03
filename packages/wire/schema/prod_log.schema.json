@@ -1,0 +1,193 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ProdRun": {
+      "description": "One run of a named production command (`ProdCommandRan`).",
+      "properties": {
+        "at": {
+          "description": "Epoch ms it started.",
+          "type": "string"
+        },
+        "brief_id": {
+          "description": "The release brief whose Push ran it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "by": {
+          "description": "\"user\", or the agent that asked (a role's or orchestrator's).",
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "Why it failed, when it did (\"timed out after 5 min\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit_code": {
+          "description": "`None` when it did not exit by itself (timed out, could not start).",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "log": {
+          "description": "The log file under the data folder: the output is only there.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "when": {
+          "$ref": "#/definitions/ProdWhen"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "by",
+        "command",
+        "duration_ms",
+        "log",
+        "name",
+        "when",
+        "workspace_id"
+      ],
+      "type": "object"
+    },
+    "ProdWhen": {
+      "description": "When a named production command runs.",
+      "oneOf": [
+        {
+          "description": "A read-only check the user, the workspace's roles and orchestrators run by name (`sambl prod check run`).",
+          "enum": [
+            "read"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Before a release pushes (its repo's, or every release's without one).",
+          "enum": [
+            "pre-push"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "After the push, the deploy itself (when CI does not deploy).",
+          "enum": [
+            "deploy"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "After the push and deploy: `gh run watch`, a health URL.",
+          "enum": [
+            "post-push"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ReleasePushRecord": {
+      "description": "A push Sambl made (`ReleasePushed`).",
+      "properties": {
+        "at": {
+          "description": "Epoch ms.",
+          "type": "string"
+        },
+        "base_branch": {
+          "type": "string"
+        },
+        "brief_id": {
+          "description": "The release brief whose Push ran it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "by": {
+          "description": "Who approved it: \"user\" or a paired device.",
+          "type": "string"
+        },
+        "from": {
+          "description": "`origin/<base>` before; empty when the remote had no such branch.",
+          "type": "string"
+        },
+        "plans": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/RunId"
+          },
+          "type": "array"
+        },
+        "repo": {
+          "type": "string"
+        },
+        "target_branch": {
+          "description": "A release by SHA: the branch it pushed to (`None`: `base_branch`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "to": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "base_branch",
+        "by",
+        "from",
+        "repo",
+        "to",
+        "workspace_id"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "type": "string"
+    }
+  },
+  "description": "`sambl prod log`: runs and pushes, oldest first.",
+  "properties": {
+    "pushes": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/ReleasePushRecord"
+      },
+      "type": "array"
+    },
+    "runs": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/ProdRun"
+      },
+      "type": "array"
+    }
+  },
+  "title": "ProdLog",
+  "type": "object"
+}

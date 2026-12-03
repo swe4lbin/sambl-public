@@ -1,0 +1,310 @@
+{
+  "label": "after-web-fixes",
+  "at": "2026-11-30T21:02:57.749Z",
+  "seconds": 30,
+  "event_every_ms": 2000,
+  "browser": {
+    "cold_load": {
+      "ms_to_live": 4156,
+      "requests": 8,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 5
+      },
+      "network_bytes": 40477722,
+      "snapshot_fetches": 1
+    },
+    "cold_load_phone_network": {
+      "ms_to_live": 40923,
+      "requests": 8,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 5
+      },
+      "network_bytes": 40848995,
+      "snapshot_fetches": 1
+    },
+    "warm_reload": {
+      "ms_to_live": 1712,
+      "requests": 8,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 5
+      },
+      "network_bytes": 39627718,
+      "snapshot_fetches": 1
+    },
+    "service_worker": {
+      "controlled": true,
+      "registrations": 1
+    },
+    "steady_briefs": {
+      "seconds": 30.6,
+      "events_posted": 13,
+      "requests_by_kind": {
+        "/manifest.webmanifest": 16,
+        "/snapshot": 16
+      },
+      "snapshot_fetches": 16,
+      "snapshot_bytes_total": 634250051,
+      "snapshot_bytes_per_minute": 1242254316,
+      "snapshot_fetch_ms": {
+        "n": 16,
+        "p50": 1463,
+        "p95": 1819,
+        "max": 1819
+      },
+      "network_bytes": 634256163,
+      "event_to_fresh_ms": {
+        "n": 13,
+        "p50": 2055,
+        "p95": 3663.3,
+        "max": 3663.3
+      },
+      "events_never_fresh": 0,
+      "script_ms_per_snapshot": 21.5,
+      "task_ms_per_second": 287.6,
+      "js_heap_mb": 108.3,
+      "apply_snapshot_ms": {
+        "n": 16,
+        "p50": 87.2,
+        "p95": 116.9,
+        "max": 116.9
+      },
+      "long_tasks": {
+        "count": 32,
+        "total_ms": 4358,
+        "max_ms": 202
+      },
+      "cpu_4x": {
+        "snapshot_fetches": 6,
+        "script_ms_per_snapshot": 140.5,
+        "task_ms_per_second": 608.4,
+        "event_to_fresh_ms": {
+          "n": 6,
+          "p50": 3242.4,
+          "p95": 3494,
+          "max": 3494
+        }
+      }
+    },
+    "react_briefs": {
+      "events_posted": 10,
+      "snapshots_applied": 11,
+      "commits": 29,
+      "apply_ms": {
+        "n": 11,
+        "p50": 83.3,
+        "p95": 100.8,
+        "max": 100.8
+      },
+      "apply_end_to_commit_ms": {
+        "n": 11,
+        "p50": 10.7,
+        "p95": 14,
+        "max": 14
+      },
+      "components_rendered_per_snapshot": {
+        "n": 11,
+        "p50": 421,
+        "p95": 446,
+        "max": 446
+      },
+      "components_mounted": 449,
+      "most_rendered": [
+        {
+          "name": "Hm",
+          "per_snapshot": 32.5
+        },
+        {
+          "name": "s_",
+          "per_snapshot": 32.5
+        },
+        {
+          "name": "Ze",
+          "per_snapshot": 32.5
+        },
+        {
+          "name": "Bl",
+          "per_snapshot": 29.5
+        },
+        {
+          "name": "yO",
+          "per_snapshot": 25.5
+        },
+        {
+          "name": "a_",
+          "per_snapshot": 23.5
+        },
+        {
+          "name": "zl",
+          "per_snapshot": 23.5
+        },
+        {
+          "name": "Lk",
+          "per_snapshot": 23.5
+        },
+        {
+          "name": "fO",
+          "per_snapshot": 23.5
+        },
+        {
+          "name": "bO",
+          "per_snapshot": 23.3
+        },
+        {
+          "name": "gO",
+          "per_snapshot": 23.3
+        },
+        {
+          "name": "hO",
+          "per_snapshot": 22.3
+        }
+      ],
+      "note": "production build: names are minified; apply_end_to_commit_ms includes this tool walking the fiber tree only after the commit"
+    },
+    "terminal": {
+      "ms_to_first_output": 423,
+      "first_tail_response_bytes": 58718,
+      "session_tail_calls": 1,
+      "stream_opens": 1,
+      "script_ms_per_second": 14.3,
+      "stream_opens_after_leaving": 1
+    },
+    "full_history_after_load_older": {
+      "load_older_button_shown": false,
+      "events_posted": 5,
+      "seconds": 18.3,
+      "snapshot_fetches": 6,
+      "full_snapshot_fetches": 0,
+      "full_snapshot_bytes": 0,
+      "full_fetch_ms": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      }
+    },
+    "drop": {
+      "ms_to_fresh": 2435,
+      "ms_to_live_again": 3000,
+      "ui_said_live_throughout": false,
+      "states": [
+        {
+          "at_ms": 209,
+          "cls": "sdot ph-conn conn-offline reconnecting",
+          "banner": "Reconnecting to Sambl… Showing what was last loaded.Retry"
+        },
+        {
+          "at_ms": 3000,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 2,
+      "stream_opens": 1
+    },
+    "dead_link": {
+      "ms_to_fresh": 36535,
+      "ms_to_live_again": 36821,
+      "ui_said_live_throughout": false,
+      "states": [
+        {
+          "at_ms": 9,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        },
+        {
+          "at_ms": 31793,
+          "cls": "sdot ph-conn conn-offline reconnecting",
+          "banner": "Reconnecting to Sambl… Showing what was last loaded.Retry"
+        },
+        {
+          "at_ms": 36819,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 1,
+      "stream_opens": 1
+    },
+    "freeze_reset": {
+      "ms_to_fresh": 2269,
+      "ms_to_live_again": 2892,
+      "ui_said_live_throughout": false,
+      "states": [
+        {
+          "at_ms": 487,
+          "cls": "sdot ph-conn conn-offline reconnecting",
+          "banner": "Reconnecting to Sambl… Showing what was last loaded.Retry"
+        },
+        {
+          "at_ms": 2892,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 18,
+      "stream_opens": 1
+    },
+    "freeze_dead": {
+      "ms_to_fresh": 38985,
+      "ms_to_live_again": 39209,
+      "ui_said_live_throughout": false,
+      "states": [
+        {
+          "at_ms": 16,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        },
+        {
+          "at_ms": 33662,
+          "cls": "sdot ph-conn conn-offline reconnecting",
+          "banner": "Reconnecting to Sambl… Showing what was last loaded.Retry"
+        },
+        {
+          "at_ms": 39207,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 17,
+      "stream_opens": 1
+    },
+    "proxy": "a TCP proxy in front of the remote listener, standing in for tailscale serve"
+  },
+  "journal": {
+    "bytes": 514326528,
+    "events": 200916,
+    "max_seq": 359665,
+    "schema_version": "6",
+    "sanitized": {
+      "runs": 329,
+      "attempts": 2312,
+      "panes": 926,
+      "push_keys_dropped": 1,
+      "remote_events": 3,
+      "remote_event_added": false
+    }
+  },
+  "startup_ms": 9761,
+  "pairing": {
+    "ms": 2.4,
+    "cookie_attributes": [
+      "Path=/",
+      "Max-Age=34560000",
+      "HttpOnly",
+      "SameSite=Strict"
+    ],
+    "max_age_days": 400,
+    "has_expires": false,
+    "secure_over_plain_http": false
+  },
+  "agents_live": 2
+}

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Fake systemctl of the fake check host (sambl-test-fakes): records each
+# call; `kill ... <unit>.scope` (or a pattern) kills the process group the
+# fake systemd-run started for a unit that is still running.
+echo "$*" >>"$FAKE_HOST_DIR/systemctl.log"
+case " $* " in
+*" kill "*) ;;
+*) exit 0 ;;
+esac
+last=
+for arg in "$@"; do last=$arg; done
+pattern=${last%.scope}
+for file in "$FAKE_HOST_DIR"/units/$pattern.pid; do
+    [ -e "$file" ] || continue
+    unit=${file##*/}
+    unit=${unit%.pid}
+    [ -e "$FAKE_HOST_DIR/units/$unit.exit" ] && continue
+    pid=$(cat "$file")
+    echo "killed $unit" >>"$FAKE_HOST_DIR/systemctl.log"
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+done
+exit 0

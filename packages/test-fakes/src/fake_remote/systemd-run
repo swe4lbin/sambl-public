@@ -1,0 +1,37 @@
+#!/bin/sh
+# Fake systemd-run of the fake check host (sambl-test-fakes): records the
+# unit and its properties in $FAKE_HOST_DIR/units, then runs the command in
+# a process group of its own, so the fake systemctl can kill the unit.
+unit=
+props=
+while [ $# -gt 0 ]; do
+    case $1 in
+    --unit=*) unit=${1#--unit=} ;;
+    -p)
+        shift
+        props="$props $1"
+        ;;
+    --)
+        shift
+        break
+        ;;
+    -*) ;;
+    *) break ;;
+    esac
+    shift
+done
+if [ -e "$FAKE_HOST_DIR/no-systemd-user" ]; then
+    echo "Failed to connect to bus: No medium found" >&2
+    exit 1
+fi
+units=$FAKE_HOST_DIR/units
+mkdir -p "$units"
+[ -n "$unit" ] && echo "$props" >"$units/$unit.props"
+set -m
+"$@" &
+pid=$!
+[ -n "$unit" ] && echo "$pid" >"$units/$unit.pid"
+wait "$pid"
+code=$?
+[ -n "$unit" ] && echo "$code" >"$units/$unit.exit"
+exit "$code"

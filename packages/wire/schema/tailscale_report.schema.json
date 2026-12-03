@@ -1,0 +1,189 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "TailscaleIssue": {
+      "description": "One thing phone access over Tailscale still needs, and how to fix it.",
+      "properties": {
+        "code": {
+          "description": "`not-installed`, `not-running`, `not-logged-in`, `magic-dns-off`, `https-certs-off`, `serve-not-enabled`, `serve-not-permitted` or `serve-failed`.",
+          "type": "string"
+        },
+        "command": {
+          "description": "A command that fixes it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "type": "string"
+        },
+        "link": {
+          "description": "A page that fixes it (download, admin DNS settings, sign-in).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "problem": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "fix",
+        "problem"
+      ],
+      "type": "object"
+    },
+    "TailscaleRun": {
+      "description": "A Tailscale CLI command the daemon ran, for showing it on failure.",
+      "properties": {
+        "code": {
+          "description": "Exit code; `None` when it could not start or timed out.",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "command": {
+          "type": "string"
+        },
+        "output": {
+          "default": "",
+          "description": "stdout and stderr.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "TailscaleStatus": {
+      "description": "Tailscale on this computer, from its CLI.",
+      "properties": {
+        "backend_state": {
+          "description": "`BackendState`: `Running`, `NeedsLogin`, `Stopped`, ...",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cli": {
+          "description": "The CLI found (PATH, the default install folder, the macOS app).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dns_name": {
+          "description": "This machine's MagicDNS name, without the trailing dot.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "https_certs": {
+          "default": false,
+          "description": "HTTPS certificates are available for `dns_name` (`CertDomains`).",
+          "type": "boolean"
+        },
+        "issues": {
+          "default": [],
+          "description": "What is missing, first things first; empty when ready.",
+          "items": {
+            "$ref": "#/definitions/TailscaleIssue"
+          },
+          "type": "array"
+        },
+        "logged_in": {
+          "default": false,
+          "type": "boolean"
+        },
+        "magic_dns": {
+          "default": false,
+          "type": "boolean"
+        },
+        "running": {
+          "default": false,
+          "type": "boolean"
+        },
+        "serve": {
+          "description": "What `tailscale serve` serves on port 443, when it serves anything.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "serve_matches": {
+          "default": false,
+          "description": "Whether that is a proxy to the remote listener.",
+          "type": "boolean"
+        },
+        "tailnet": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "`RemoteTailscale` and `RemoteSetupTailscale`.",
+  "properties": {
+    "conflict": {
+      "description": "Setup only: what port 443 serves now, left alone; set up again with `replace` to replace it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "error": {
+      "description": "Setup only: why it stopped.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ran": {
+      "description": "Setup only: the commands that ran.",
+      "items": {
+        "$ref": "#/definitions/TailscaleRun"
+      },
+      "type": "array"
+    },
+    "reachable": {
+      "description": "A phone on the tailnet can reach Sambl at the public URL.",
+      "type": "boolean"
+    },
+    "set_up": {
+      "default": false,
+      "description": "Setup only: whether everything is in place now.",
+      "type": "boolean"
+    },
+    "summary": {
+      "description": "One line for Settings and the CLI: where a phone reaches Sambl, or what is wrong.",
+      "type": "string"
+    },
+    "tailscale": {
+      "$ref": "#/definitions/TailscaleStatus"
+    },
+    "url": {
+      "description": "`https://<MagicDNS name>`, when Tailscale knows it.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "reachable",
+    "summary",
+    "tailscale"
+  ],
+  "title": "TailscaleReport",
+  "type": "object"
+}

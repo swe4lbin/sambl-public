@@ -1,0 +1,12 @@
+[package]
+name = "sambl-harness-omp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sole omp adapter. Profile-driven stub until verified against real omp binary. No agent-specific code paths."
+
+[dependencies]
+sambl-wire = { path = "../wire" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

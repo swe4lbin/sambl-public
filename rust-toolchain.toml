@@ -1,0 +1,6 @@
+# The one Rust toolchain pin for local builds and CI. A new stable can add
+# clippy lints that break `cargo clippy -- -D warnings`; bump this on purpose.
+[toolchain]
+channel = "1.95.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

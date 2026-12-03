@@ -1,0 +1,12 @@
+[package]
+name = "sambl-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Protocol types only: snapshot/event/cmd. Imported by daemon, UI, CLI. No I/O."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "0.8"

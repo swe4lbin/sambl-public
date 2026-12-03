@@ -1,0 +1,13 @@
+# The index holds LF text. Checkouts follow core.autocrlf, except generated
+# files whose checks compare bytes (`emit_schema --check`, `pnpm gen:wire`
+# plus `git diff --exit-code`) and shell scripts, which stay LF everywhere.
+* text=auto
+packages/wire/schema/*.json text eol=lf
+packages/ui/src/wire/*.ts text eol=lf
+*.sh text eol=lf
+packages/test-fakes/src/fake_remote/* text eol=lf
+# cmd.exe misreads LF-only batch files.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+# Raw terminal output (screen fixtures): bytes as captured.
+packages/daemon/tests/fixtures/screens/*.ansi binary

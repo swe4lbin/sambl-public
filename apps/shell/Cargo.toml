@@ -1,0 +1,35 @@
+[package]
+name = "sambl-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "~2.3"
+tauri-plugin-dialog = "2"
+# tauri::generate_context! writes the plugins config (deep-link) as serde_json values.
+serde_json = "1"
+# deep-link: a second launch with a sambl:// URL hands it to the first.
+tauri-plugin-single-instance = { version = "~2.4", features = ["deep-link"] }
+# Held at 2.4 like single-instance: 2.5+ needs a newer tauri than the workspace locks.
+tauri-plugin-deep-link = "~2.4"
+# Held at 2.3: 2.5 needs a newer tauri than the workspace locks.
+tauri-plugin-notification = "~2.3"
+sambl-natives = { path = "../../packages/natives" }
+
+# The toast crate tauri-plugin-notification uses on Windows; used directly for
+# its click callback (see notify_agent in src/main.rs).
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8"
+# The clipboard's file list (CF_HDROP) for pasting files copied in Explorer;
+# already in the tree through tauri-plugin-clipboard-manager's arboard.
+clipboard-win = "5.4"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

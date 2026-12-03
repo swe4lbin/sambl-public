@@ -1,0 +1,36 @@
+    which is expected.[K[31;3H- [38;2;177;185;249m[1mfeature/admin-ui[m[1m, both repos:[22m unchanged at [38;2;177;185;249m2c29bbd [m([38;2;177;185;249macme-booker[m) and[38;2;177;185;249m[1C703c7e6[m[1C([38;2;177;185;249macweb[m).[1CPlans[1CA,[1CB,[1CC[1Cand[1CE[32;5Hare[1Call[1Cin.
+  - [38;2;177;185;249m[1macweb develop[m[1m:[22m still [38;2;177;185;249m049a5a7[m, matching [38;2;177;185;249morigin/develop[m.[K[53C
+  - [38;2;177;185;249m[1mfix/signup-email-crash[m[1m:[22m still at [38;2;177;185;249m003b8a1[m.[K[66C
+[111C
+  [1mAdmin[22m [1mplans[22m[K[98C
+  - [1mD[22m [1m(Catalog[22m [1meditors):[22m running, 2 of 7 done, 1 running.[K[54C
+  - [1mF[22m [1m(Communication[22m [1mand[22m [1mcampaigns):[22m running, 2 of 6 done, 1 running.[K[42C
+  - The restart fixed the stuck attempts, as expected, so there's no need to mark stages failed.[15C
+[111C
+  [1mExpected,[22m [1mnot[22m [1mdamage:[22m your [38;2;177;185;249macweb [mand [38;2;177;185;249mlocal-dev [mcheckouts are on a detached HEAD.[K[29C
+  - Both point at the "Bug fixes after 1.44" plan (run-46404).[49C
+  - That plan's orchestrator holds the local-dev lock for an "owner review", which presumably means you're     
+    reviewing that plan locally. The lock was taken at 12:13.[50C
+  - While that lasts, local [38;2;177;185;249macweb [mruns the bug-fix plan's code, not [38;2;177;185;249mfeature/admin-ui[m. D's and F's browser      
+    checks will wait for the lock, then route their calls to their own [38;2;177;185;249macweb [m([kn-77733]).[K[21C
+  - [38;2;177;185;249macweb [monly has your untracked [38;2;177;185;249macweb-release-fix-plan.md[m.[K[51C
+[111C
+  Still open for you:[90C
+  1. [1mFast-forward[22m [38;2;177;185;249m[1macweb develop[m to the crash fix. Wait until you've finished the run-46404 review, since [38;2;177;185;249macweb [m
+     is checked out on that plan right now.[68C
+  2. [1mWorkspace[22m [1msetup[22m [1mcommand[22m to install [38;2;177;185;249macme-booker [mdependencies ([38;2;177;185;249mnpm ci[m) in new checkouts: yes or no?[K[9C
+  3. [1mThe[22m [1m"can't[22m [1mclear[22m [1mfields"[22m [1mfix:[22m a follow-up stage, a separate session, or not now?[K[26C
+[111C
+[38;2;153;153;153m✻ Brewed for 36s · done 13:57[82C[m
+[111C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+> [109C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+  [38;2;255;193;7m⏵⏵ auto mode on [38;2;153;153;153m(shift+tab to cycle) · ← for agents[K[58C[m
+[111C[38;2;153;153;153m[28;1H※ [1mrecap: [22m[3mWe're reworking the AcmeCorp admin UI: plans A, B, C and E have landed in feature/admin-ui, and D and [m  [38;2;153;153;153m[3mF are running again after the restart. Next, decide whether to install acme-booker dependencies in new [m
+  [38;2;153;153;153m[3mcheckouts so landings stop failing. (disable recaps in /config)[m[K[31;3H[K[38;2;136;136;136m
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+> [109C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+  [38;2;255;193;7m⏵⏵ auto mode on [38;2;153;153;153m(shift+tab to cycle) · ← for agents[K[58C[m
+[111C

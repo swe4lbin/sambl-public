@@ -1,0 +1,114 @@
+# Build, lint and test on GitHub-hosted Windows and macOS runners. Needs no
+# secrets and nothing outside this repository. Windows legs are blocking; the
+# macOS legs are experimental (continue-on-error) until the known macOS issues
+# are fixed. The Rust toolchain comes from rust-toolchain.toml, the one pin.
+name: ci
+# Pushes of cloud worker branches (docs/adr/009-cloud-workers.md) and of
+# Claude Code cloud sessions' own branches run no CI: the PC checks their
+# work. For pull requests GitHub matches the filter against the base branch.
+on:
+  push:
+    branches-ignore: ['sambl/cloud/**', 'claude/**']
+  pull_request:
+    branches-ignore: ['sambl/cloud/**', 'claude/**']
+
+env:
+  CARGO_TERM_COLOR: always
+  PNPM_VERSION: 10.33.2
+  NODE_VERSION: 22
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            experimental: false
+          - os: macos-latest
+            experimental: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+      - uses: actions/checkout@v4
+      # Installs the channel and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install && rustc --version
+      # apps/shell embeds packages/ui/dist (tauri::generate_context!).
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: packages/ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: packages/ui
+      - run: pnpm build
+        working-directory: packages/ui
+      # Tests commit in scratch repos; some read the global identity.
+      - run: |
+          git config --global user.email ci@example.invalid
+          git config --global user.name ci
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo run -p sambl-wire --bin emit_schema -- --check
+      - run: cargo test --workspace --no-fail-fast
+
+  ui:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            experimental: false
+          - os: macos-latest
+            experimental: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    defaults:
+      run:
+        working-directory: packages/ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: packages/ui/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tsc --noEmit
+      - run: pnpm test
+      - run: pnpm lint
+      # The generated wire types must match the checked-in schema.
+      - run: pnpm gen:wire && git diff --exit-code -- src/wire
+      - run: pnpm build
+      - run: pnpm exec playwright-core install --only-shell chromium
+      - run: pnpm shots
+
+  # The iPhone app (apps/mobile, ADR-010): its own lockfile; iOS builds stay off CI.
+  mobile:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: apps/mobile/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      # The generated wire types must match the checked-in schema.
+      - run: pnpm gen:wire && git diff --exit-code -- src/wire
+      - run: pnpm web:export

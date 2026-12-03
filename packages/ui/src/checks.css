@@ -1,0 +1,66 @@
+/* Checks (ChecksView.tsx, v4): a lane per place a check runs (this PC's
+   heavy-job slots, the check host), 28 px rows with a status mark, then the
+   selected check's commands and log. Built on tokens.css and the shared
+   primitives of app.css (.lrow, .sdot, .spinner, .chip, .kbd, .sec-head). */
+.checks { margin-top: var(--s2); }
+.checks-body { display: grid; gap: var(--s2); padding: 2px 0 var(--s2) 8px; outline: 0; }
+.checks-body:focus-visible { border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--focus); }
+.checks-last-failed { color: var(--bad); }
+.checks-last-failed::before { margin-right: var(--s2); color: var(--faint); content: '·'; }
+/* No grid item may keep its min-content width: a long command must not widen the plan panel. */
+.checks-body > *, .check-lanes > *, .check-lane > *, .check-rows > *, .check-detail > *, .check-steps > li { min-width: 0; }
+
+/* Lanes */
+.check-lanes { display: grid; gap: 2px; }
+.check-lane { display: grid; gap: 1px; padding-bottom: 4px; }
+.check-lane + .check-lane { border-top: 1px solid var(--line); padding-top: 2px; }
+.check-lane-head { min-height: 26px; padding-left: 8px; color: var(--sec); }
+.check-lane-name { overflow: hidden; color: var(--text-2); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.check-lane-name .mono { font-weight: 500; }
+.check-lane-facts { flex: none; }
+.check-lane-empty { margin: 0; padding: 0 8px 4px; font-size: var(--text-sm); }
+.check-rows { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
+.check-row { display: grid; }
+
+/* Rows: mark · kind · plan › step · level · commands · duration */
+.check-row-head { cursor: pointer; font-size: var(--text-sm); }
+.check-row-head[aria-selected='true'] { background: var(--sel); color: var(--text); }
+.check-mark { flex: none; }
+.check-row-kind { flex: none; color: var(--text-2); font-weight: 500; }
+.check-where { display: flex; flex-wrap: wrap; gap: 2px 5px; align-items: center; min-width: 0; font-size: var(--text-sm); }
+.check-row-head .check-link { flex: 0 1 auto; max-width: 45%; }
+.check-link { flex: 0 1 auto; min-width: 0; height: 18px; padding: 0 3px; border: 0; border-radius: var(--r-xs); background: transparent; color: var(--dim); font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.check-link:hover:not(:disabled) { background: var(--hov-2); color: var(--text); }
+.check-link:disabled { cursor: default; }
+.check-level.chip { flex: none; min-height: 18px; color: var(--faint); }
+.check-row-commands { color: var(--faint); font-family: var(--mono); font-size: var(--text-sm); }
+.check-row-head .check-failing { flex: 0 2 auto; min-width: 0; overflow: hidden; color: var(--bad); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.check-row-head .check-duration { color: var(--faint); }
+.check-row[data-queued] .check-row-head { color: var(--dim); }
+.check-row[data-queued] .check-duration { font-style: normal; }
+.check-row[data-state='running']:not([data-queued]) .check-row-kind { color: var(--text); }
+
+/* The selected check: commands, where it ran, log tail, actions */
+.check-detail { display: grid; gap: var(--s2); margin: 2px 8px 0 0; padding: var(--s2) 10px; border: 1px solid var(--line); border-radius: var(--r-s); background: var(--bg-1); }
+.check-head { display: flex; align-items: center; gap: var(--s2); min-width: 0; font-size: var(--text-sm); }
+.check-head b { flex: none; max-width: 45%; min-width: 0; overflow: hidden; color: var(--text-2); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.check-head small { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--faint); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
+.check-head .btn { flex: none; }
+.check-queued { margin: 0; color: var(--dim); font-size: var(--text-sm); line-height: 1.45; }
+.check-queued[data-host-wait] { color: var(--warn); }
+.check-steps { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); }
+.check-steps li { display: flex; gap: var(--s2); align-items: baseline; min-height: 20px; }
+.check-steps code { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--dim); font: 11px var(--mono); text-overflow: ellipsis; white-space: nowrap; }
+.check-steps small { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--faint); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.check-steps li[data-state="fail"] small, .check-steps li[data-state="timeout"] small { color: var(--bad); }
+.check-steps .check-step-host { flex: none; color: var(--faint); font: 10px var(--mono); }
+.check-log { max-height: 220px; margin: 0; padding: var(--s2); overflow: auto; border-radius: var(--r-xs); color: var(--dim); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); font: 11px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.check-path, .check-skipped, .check-checkout, .check-remote, .check-memory { color: var(--faint); font: 10px var(--mono); overflow-wrap: anywhere; white-space: normal; }
+.check-memory, .check-remote[data-fallback] { color: var(--warn); }
+.check-error { color: var(--bad); font-size: var(--text-sm); }
+.check-keys { display: flex; gap: 4px; align-items: center; margin: 0; padding-left: 8px; font-size: 11px; }
+.check-keys .kbd { height: 15px; min-width: 15px; font-size: 10.5px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .check-row-head { transition: none; }
+}

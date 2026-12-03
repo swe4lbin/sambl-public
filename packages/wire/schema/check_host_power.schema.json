@@ -1,0 +1,200 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "CheckHostDisk": {
+      "description": "The check host's disk, from its last probe or trim (upkeep trims the box hourly while it is up, ADR-007 section 3).",
+      "properties": {
+        "at": {
+          "description": "When it was seen (epoch ms).",
+          "type": "string"
+        },
+        "free_mb": {
+          "description": "MiB free on the base folder's volume.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "removed_cache_files": {
+          "default": 0,
+          "description": "Package cache files the last trim removed.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "removed_checkouts": {
+          "default": 0,
+          "description": "Remote checkouts the last trim removed.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "trimmed_at": {
+          "description": "When upkeep last trimmed the box (epoch ms).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "used_mb": {
+          "description": "MiB Sambl keeps under the base folder; `None` = not trimmed yet.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "at"
+      ],
+      "type": "object"
+    },
+    "PowerOn": {
+      "description": "Whether the daemon powers a check host on by itself.",
+      "oneOf": [
+        {
+          "description": "By itself: the user's standing approval.",
+          "enum": [
+            "auto"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "After the user approves a brief; no answer within the boot wait runs the check here.",
+          "enum": [
+            "ask"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "PowerStatus": {
+      "description": "A check host's power as the user sees it.",
+      "oneOf": [
+        {
+          "enum": [
+            "off",
+            "starting",
+            "up",
+            "stopping"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The provider's API failed (`CheckHostPower::detail` says how).",
+          "enum": [
+            "error"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "`CheckHostPower`: the check host's power, as the daemon knows it.",
+  "properties": {
+    "destination": {
+      "type": "string"
+    },
+    "detail": {
+      "description": "The API's error, or what the state means now.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "disk": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CheckHostDisk"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The disk under the host's base folder, as the daemon last saw it; `None` = not seen since the daemon started."
+    },
+    "host_id": {
+      "type": "string"
+    },
+    "idle_minutes": {
+      "description": "Default applied; 0 = never powered off.",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "idle_off_at": {
+      "description": "When it powers off if nothing uses it until then (epoch ms).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "kept_on_by": {
+      "description": "Why it stays on now (\"check-12 runs there\", \"plan run-3 is running\").",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "power_on": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PowerOn"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "provider": {
+      "description": "\"Scaleway server <id> in <zone>\"; `None` = no power control.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "since": {
+      "description": "When the state last changed (epoch ms).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "state": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PowerStatus"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`None` = not known (no power control, or not asked yet)."
+    },
+    "token_file": {
+      "description": "The API token's file (a path; the token never leaves it).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "token_set": {
+      "default": false,
+      "description": "A token is there (the file, else `SCW_SECRET_KEY` of the daemon).",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "destination",
+    "host_id"
+  ],
+  "title": "CheckHostPower",
+  "type": "object"
+}

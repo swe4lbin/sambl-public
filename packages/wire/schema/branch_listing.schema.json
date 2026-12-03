@@ -1,0 +1,210 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "BranchInfo": {
+      "properties": {
+        "checked_out": {
+          "default": false,
+          "type": "boolean"
+        },
+        "committed_at": {
+          "description": "Committer date of the tip, ISO 8601.",
+          "type": "string"
+        },
+        "deploy_triggers": {
+          "description": "Deploy or unclassified workflows a push of the branch runs, with the evidence line. `None` = not checked: only the likely bases (the checked-out branch, origin/HEAD, main/master and integration branches) are read.",
+          "items": {
+            "$ref": "#/definitions/PushTrigger"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin_head": {
+          "default": false,
+          "description": "`origin/HEAD` points at it.",
+          "type": "boolean"
+        },
+        "recommended": {
+          "default": false,
+          "description": "Offered as a recommended base, by the rules of the `base-branch` attention candidates.",
+          "type": "boolean"
+        },
+        "remote_only": {
+          "default": false,
+          "description": "Exists only as `origin/<name>`; choosing it needs `create_local`.",
+          "type": "boolean"
+        },
+        "sambl_owned": {
+          "default": false,
+          "description": "A `sambl/...` branch the daemon created.",
+          "type": "boolean"
+        },
+        "sha": {
+          "description": "Tip commit.",
+          "type": "string"
+        },
+        "warning": {
+          "description": "Summary of `deploy_triggers`, as a `base-branch` candidate shows it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "committed_at",
+        "name",
+        "sha"
+      ],
+      "type": "object"
+    },
+    "PushTrigger": {
+      "properties": {
+        "class": {
+          "$ref": "#/definitions/TriggerClass"
+        },
+        "evidence": {
+          "description": "`<file>:<line>: <text>` of the line that decided `class`.",
+          "type": "string"
+        },
+        "file": {
+          "description": "Repo-relative path of the workflow file.",
+          "type": "string"
+        },
+        "name": {
+          "description": "The workflow's `name:`, else its file name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "class",
+        "evidence",
+        "file",
+        "name"
+      ],
+      "type": "object"
+    },
+    "RepoBranchList": {
+      "properties": {
+        "branches": {
+          "description": "Sambl-owned (`sambl/...`) branches last; otherwise recommended ones first, then local before remote-only, newest commit first.",
+          "items": {
+            "$ref": "#/definitions/BranchInfo"
+          },
+          "type": "array"
+        },
+        "checked_out": {
+          "description": "The checked-out branch; `None` when HEAD is detached.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detached": {
+          "default": false,
+          "type": "boolean"
+        },
+        "error": {
+          "description": "Why the repo's branches could not be read.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin_head": {
+          "description": "The branch `origin/HEAD` points at.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "Absolute path of the user's checkout.",
+          "type": "string"
+        },
+        "plan_base": {
+          "description": "The plan's own base for this repo, when asked by run id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "description": "Path relative to the workspace root; \"\" for a single-repo root.",
+          "type": "string"
+        },
+        "setup_suggestion": {
+          "description": "A setup command matching the checkout's lockfile (`npm ci --prefer-offline` for `package-lock.json`, ...). Only a suggestion: nothing runs until the workspace configures it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspace_base": {
+          "description": "The workspace's base for this repo (`WorkspaceSetBaseBranch`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "branches",
+        "path",
+        "repo"
+      ],
+      "type": "object"
+    },
+    "TriggerClass": {
+      "description": "What a push of the base would run, from `.github/workflows`.",
+      "oneOf": [
+        {
+          "enum": [
+            "deploy",
+            "ci"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Push-triggered but unclassified: treated as a possible deploy.",
+          "enum": [
+            "unknown"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "`RepoBranches`: the branches a plan could be based on, per repo. Read locally; nothing is fetched.",
+  "properties": {
+    "repos": {
+      "description": "One entry per repo: the root's own repo (`repo` \"\"), or each repo of a multi-repo root. Empty when the root holds no Git repo.",
+      "items": {
+        "$ref": "#/definitions/RepoBranchList"
+      },
+      "type": "array"
+    },
+    "root": {
+      "description": "The workspace folder the repos were found in.",
+      "type": "string"
+    },
+    "workspace_id": {
+      "description": "The workspace, when one is bound to `root` (or was asked for).",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "repos",
+    "root"
+  ],
+  "title": "BranchListing",
+  "type": "object"
+}

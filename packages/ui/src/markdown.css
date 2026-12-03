@@ -1,0 +1,25 @@
+/* Markdown (markdown.tsx): brief text and step specs. */
+.md { min-width: 0; font-size: var(--text-md); line-height: 1.5; overflow-wrap: anywhere; }
+.md > * { margin: 0 0 6px; }
+.md > :last-child { margin-bottom: 0; }
+.md ul, .md ol { padding-left: 20px; }
+.md code { padding: 0 3px; border-radius: 3px; background: var(--hov2); font-family: var(--m); font-size: .92em; }
+/* Code scrolls sideways in its own box; a soft edge shows on the side that has more (local covers hide it at either end). */
+.md pre { --edge: color-mix(in srgb, var(--text) 22%, transparent); max-width: 100%; overflow-x: auto; padding: 8px 10px; border-radius: var(--rs);
+  background: linear-gradient(to right, var(--sunk) 40%, transparent) left / 28px 100% no-repeat local, linear-gradient(to left, var(--sunk) 40%, transparent) right / 28px 100% no-repeat local,
+    linear-gradient(to right, var(--edge), transparent) left / 10px 100% no-repeat scroll, linear-gradient(to left, var(--edge), transparent) right / 10px 100% no-repeat scroll, var(--sunk); }
+.md pre code { padding: 0; background: none; }
+.md blockquote { padding-left: 10px; border-left: 2px solid var(--line3); color: var(--dim); }
+.md a { color: var(--accent); }
+/* Local paths (links.ts) open on this PC; a code span stays a code span inside its link. A phone shows them as mono text. */
+.md a.md-local code { color: inherit; }
+.md .md-path { font-family: var(--m); font-size: .92em; }
+.md .md-path code { font-size: 1em; }
+.md-link-note { margin-left: 6px; color: var(--dim); font-size: var(--text-xs); }
+.md-link-note.error { color: var(--bad); }
+
+/* Spec options: section labels ("Problem:", "TESTING POLICY:") and nested lists. */
+.md > .md-label { margin: 12px 0 3px; color: var(--text); font-size: var(--text-xs); font-weight: 650; letter-spacing: .06em; line-height: 1.4; text-transform: uppercase; }
+.md > .md-label:first-child { margin-top: 0; }
+.md-label-note { color: var(--faint); font-weight: 500; letter-spacing: 0; text-transform: none; }
+.md li > ul, .md li > ol { margin: 2px 0 0; }

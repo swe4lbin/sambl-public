@@ -1,0 +1,88 @@
+/*
+ * Overview cards and needs-you items. Colour is status only, one per status
+ * as in the sidebar: --accent running, --warn needs approval / blocked /
+ * needs you, --bad failed, --ok done. The board's layout is overview.css.
+ */
+.home-h-count { min-width: 18px; padding: 0 6px; border-radius: var(--pill); background: var(--hov2); color: var(--dim); font: 10.5px/18px var(--m); text-align: center; }
+.home-h-count.need { background: var(--need-soft); color: var(--need); }
+.home-h-count.live { background: var(--run-soft); color: var(--run); }
+
+/* Needs you (the drawer): one card per thing, reason quoted, actions inline. */
+.need-list { display: flex; flex-direction: column; gap: var(--s2); margin: 0; padding: 0; list-style: none; }
+.need-card { position: relative; display: flex; align-items: center; gap: var(--s4); min-width: 0; padding: 12px 14px 12px 18px; border-radius: var(--r); background: var(--panel); }
+.need-card::before { content: ''; position: absolute; top: 12px; bottom: 12px; left: 0; width: 3px; border-radius: 0 3px 3px 0; background: var(--need); }
+.need-card.failed::before { background: var(--bad); }
+.need-body { flex: 1 1 auto; min-width: 0; }
+.need-top { display: flex; align-items: baseline; gap: 4px 10px; min-width: 0; margin: 0 0 2px; color: var(--faint); font-size: 11.5px; }
+.need-kind { flex: none; color: var(--need); font-weight: 500; }
+.need-card.failed .need-kind { color: var(--bad); }
+/* An agent's plain reply: shown, quieter, never counted. */
+.need-card.replied::before { background: var(--faint); }
+.need-card.replied .need-kind { color: var(--dim); font-weight: 500; }
+.need-where { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.need-where b { color: var(--dim); font-weight: 500; }
+.need-top time { flex: none; margin-left: auto; font: 10.5px var(--m); }
+.need-title { margin: 0; overflow: hidden; color: var(--text); font: 500 var(--text-lg)/1.35 var(--f); text-overflow: ellipsis; white-space: nowrap; }
+.need-reason { margin: 3px 0 0; color: var(--dim); font-size: var(--text-sm); }
+.need-quote { display: flex; gap: 8px; min-width: 0; margin: 6px 0 0; padding: 0 0 0 10px; border-left: 2px solid var(--line3); color: var(--dim); font-size: var(--text-sm); }
+.need-quote cite { flex: none; max-width: 180px; overflow: hidden; color: var(--faint); font-style: normal; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.need-quote span { display: -webkit-box; min-width: 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+/* A waiting agent's TL;DR or excerpt: up to four lines, bottom-aligned so a longer one loses its start, never the question at its end. */
+.need-quote.tail span { display: flex; flex-direction: column; justify-content: flex-end; max-height: 4lh; -webkit-line-clamp: none; }
+.need-error { margin: 4px 0 0; color: var(--bad); font-size: 11.5px; }
+.need-actions { flex: none; display: flex; align-items: center; gap: 6px; }
+.plan-card { display: flex; flex-direction: column; gap: 10px; height: 100%; min-width: 0; padding: 14px 16px; border-radius: var(--r); background: var(--panel); cursor: pointer; transition: background-color var(--fast); }
+.plan-card:hover { background: color-mix(in srgb, var(--panel) 80%, var(--text) 4%); }
+.plan-card:has(.plan-card-title button:focus-visible) { outline: 1px solid var(--accent-line); outline-offset: 2px; }
+.plan-card-top { display: flex; align-items: center; gap: 10px; min-width: 0; margin: 0; font-size: 11.5px; }
+.plan-card-ws { min-width: 0; margin-left: auto; overflow: hidden; color: var(--faint); text-overflow: ellipsis; white-space: nowrap; }
+.home-status { flex: none; display: inline-flex; align-items: center; gap: 6px; color: var(--faint); font-weight: 500; }
+/* The status word stays grey: its StatusMark carries the only colour (amber, red). */
+.plan-card-title { margin: 0; min-width: 0; font: 500 15px/1.3 var(--f); }
+.plan-card-title button { display: block; max-width: 100%; padding: 0; overflow: hidden; color: var(--text); text-align: left; text-overflow: ellipsis; white-space: nowrap; }
+.plan-card-title button:focus-visible { outline: none; box-shadow: none; }
+.plan-card-progress { display: flex; align-items: center; gap: 10px; }
+.plan-card-bar { flex: 1 1 auto; height: 4px; overflow: hidden; border-radius: var(--pill); background: var(--hov2); }
+.plan-card-bar i { display: block; height: 100%; border-radius: inherit; background: var(--dim); transition: width var(--normal) var(--e); }
+.plan-card[data-status='running'] .plan-card-bar i { background: var(--run); }
+.plan-card[data-status='failed'] .plan-card-bar i { background: var(--bad); }
+.plan-card[data-status='blocked'] .plan-card-bar i, .plan-card[data-status='needs-approval'] .plan-card-bar i { background: var(--warn); }
+.plan-card-count { flex: none; color: var(--faint); font: 11px var(--m); font-variant-numeric: tabular-nums; }
+.plan-card-count b { color: var(--text); font-weight: 500; }
+.plan-card-step { display: flex; align-items: center; gap: 8px; min-width: 0; margin: 0; color: var(--dim); font-size: var(--text-sm); }
+.plan-card-step i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--run); box-shadow: 0 0 0 3px var(--run-soft); }
+.plan-card-step-t { min-width: 0; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
+.plan-card-step-n, .plan-card-step-more { flex: none; color: var(--faint); font: 10.5px var(--m); }
+.plan-card-step.idle { color: var(--faint); }
+.plan-card-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; margin: auto 0 0; color: var(--faint); font-size: 11.5px; }
+.plan-card-foot > span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.plan-card-foot i { width: 6px; height: 6px; border-radius: 50%; background: var(--hov2); }
+.plan-card-foot .live { color: var(--dim); }
+.plan-card-foot .live i { background: var(--run); }
+.plan-card-foot .need { color: var(--need); }
+.plan-card-foot time { font: inherit; }
+.plan-card-pause { display: inline-flex; align-items: center; gap: 4px; height: 22px; margin: -3px -6px -3px auto; padding: 0 7px; border-radius: var(--rx); color: var(--faint); font-size: 11.5px; transition: color var(--fast), background-color var(--fast); }
+.plan-card-pause .icon { width: 12px; height: 12px; }
+.plan-card-pause:hover:not(:disabled) { color: var(--text); background: var(--hov2); }
+.plan-card-pause:disabled { cursor: not-allowed; opacity: .5; }
+.plan-card[data-status='paused'] .plan-card-pause { color: var(--dim); }
+.plan-card-error { margin: 0; cursor: default; }
+.home-empty { display: grid; justify-items: start; gap: var(--s2); max-width: 520px; padding: 28px 28px 30px; border-radius: var(--rl); background: var(--panel); }
+.home-empty h2, .home-empty h3 { margin: 0; color: var(--text); font: 600 var(--text-lg)/1.35 var(--f); }
+.home-empty p { margin: 0 0 var(--s2); color: var(--dim); font-size: var(--text-md); }
+.home-empty.inline { max-width: none; padding: 20px 22px; }
+.home-empty-actions { display: flex; flex-wrap: wrap; gap: var(--s2); }
+/* A parent's card: its group breakdown and a compact list of its subplans. */
+.plan-card-group { margin: -4px 0 0; color: var(--faint); font-size: 11.5px; }
+.plan-card-subs { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
+.plan-card-sub button { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 3px 6px; border-radius: var(--rx); color: var(--dim); font-size: 12px; text-align: left; }
+.plan-card-sub button:hover { color: var(--text); background: var(--hov); }
+.plan-card-sub-t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plan-card-sub-s { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--faint); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.plan-card-sub-n { flex: none; color: var(--faint); font: 10.5px var(--m); }
+
+@media (max-width: 700px) {
+  .need-card { flex-direction: column; align-items: stretch; gap: 10px; }
+  .need-actions { flex-wrap: wrap; }
+  .need-title { white-space: normal; }
+}

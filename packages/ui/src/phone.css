@@ -1,0 +1,199 @@
+/*
+ * The phone layout (PhoneApp), v4 (docs/mockups/v4/06-phone-briefs.html,
+ * src/phone.css): header, one screen, bottom tab bar, safe areas for notches
+ * and home bars. Built on tokens.css and the shared primitives in app.css
+ * (.btn, .ib, .sdot, .need-mark, .chip, .sec-head, .mono, .spinner). The
+ * same calm marks as the desktop: "!" for blocking, a 6 px amber dot plus a
+ * mono count for "needs you", colour only as those marks. Touch targets are
+ * at least 40 px while rows stay dense; corners never above 6 px.
+ */
+.phone { display: flex; flex-direction: column; height: 100dvh; background: var(--bg); color: var(--text); font-size: var(--text-lg); overflow: hidden; }
+.phone .btn { min-height: 40px; padding-inline: 14px; font-size: 13.5px; }
+.phone .btn.sm { min-height: 34px; padding-inline: 11px; font-size: 12.5px; }
+.phone .btn.xs { min-height: 30px; }
+.phone .btn.icon { width: 40px; padding: 0; }
+.phone .btn.sm.icon { width: 34px; }
+.phone .ib { width: 40px; height: 40px; }
+.phone .ib svg, .phone .ib .icon { width: 18px; height: 18px; }
+
+/* Header: brand, the connection dot, the bell; a banner spells out offline and reconnecting. */
+.ph-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; padding: calc(env(safe-area-inset-top) + 6px) 8px 6px 16px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.ph-brand { display: flex; align-items: center; gap: 9px; height: 40px; font-size: 15px; }
+.ph-brand .wordmark { font-size: 16px; }
+.ph-conn { margin-left: auto; margin-right: 8px; background: var(--faint); }
+.ph-conn.conn-live { background: var(--run); }
+.ph-conn.conn-demo { background: var(--want); }
+.ph-conn.conn-offline, .ph-conn.conn-boot { background: var(--bad); }
+.ph-conn.reconnecting { background: var(--want); }
+.ph-bell { color: var(--dim); }
+.ph-bell[aria-expanded='true'] { color: var(--text); background: var(--sel); }
+.ph-banner { display: flex; flex: 1 0 100%; align-items: center; gap: 10px; margin: 2px 8px 4px 0; padding: 8px 10px; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line); font-size: 13px; color: var(--sec); }
+.ph-banner span { flex: 1; }
+.ph-banner::before { content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--faint); }
+.ph-banner.warn::before { background: var(--want); }
+.ph-banner.bad::before { background: var(--bad); }
+
+.ph-main { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.ph-screen { display: flex; flex-direction: column; gap: 10px; min-height: 100%; padding: 10px 12px 20px; }
+.ph-empty { margin: 24px 4px; color: var(--faint); font-size: var(--text-md); text-align: center; }
+.ph-row { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Bottom tab bar: the icon, the label, and on Briefs a 6 px amber dot with the mono count. */
+.ph-tabs { display: grid; grid-template-columns: repeat(4, 1fr); flex: none; padding: 6px 8px calc(env(safe-area-inset-bottom) + 4px); border-top: 1px solid var(--line); background: var(--bg-1); }
+.ph-tabs button { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; height: 48px; border: 0; border-radius: var(--r-s); background: none; color: var(--faint); font-size: 10.5px; font-weight: 500; }
+.ph-tabs button.on { color: var(--text); }
+.ph-tabs .icon { width: 21px; height: 21px; }
+.ph-badge { position: absolute; top: 3px; left: calc(50% + 9px); display: inline-flex; align-items: center; gap: 4px; font: 500 12px var(--mono); color: var(--text-2); }
+.ph-badge::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--want); }
+
+/* Briefs: the inbox inline, cards under a Needs you / Updates segment. */
+.ph-briefs { padding: 0; }
+.ph-briefs .ph-inbox-head { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.ph-seg { display: flex; gap: 6px; flex: none; }
+.ph-seg button { display: flex; align-items: center; gap: 6px; height: 34px; padding: 0 11px; border: 0; border-radius: var(--r-s); background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--dim); font-size: 12.5px; font-weight: 500; }
+.ph-seg button[aria-selected='true'] { background: var(--bg-3); color: var(--text); }
+.ph-seg .c { display: inline-flex; align-items: center; gap: 5px; font: 500 11.5px var(--mono); color: var(--sec); }
+.ph-seg .c.need::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--want); }
+.ph-inbox-filter { margin-left: auto; color: var(--sec); }
+.ph-inbox { display: flex; flex-direction: column; gap: 10px; padding: 8px 12px calc(20px + env(safe-area-inset-bottom)); }
+.ph-inbox > * { flex: none; }
+.ph-inbox .sec-head.ph-sec { min-height: 24px; margin: 4px 0 -2px; padding: 0 2px; font: 500 11px var(--mono); letter-spacing: .06em; text-transform: uppercase; color: var(--faint); }
+.ph-inbox .ph-sec h3 { margin: 0; font: inherit; }
+.ph-inbox .brief-section { display: flex; flex-direction: column; gap: 10px; }
+.ph-inbox .brief-section .sec-head { min-height: 20px; margin: 2px 0 -4px; padding: 0 2px; font-size: var(--text-sm); color: var(--faint); font-weight: 500; }
+.ph-inbox .brief-section .sec-head small { font-weight: 400; }
+.ph-inbox .brief-group { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.ph-inbox .brief-updates { display: flex; flex-direction: column; gap: 10px; }
+.ph-inbox .ib-empty { display: grid; justify-items: center; gap: 4px; padding: 40px 12px; color: var(--faint); font-size: var(--text-md); text-align: center; }
+.ph-inbox .ib-empty b { color: var(--text-2); font-weight: 500; }
+.ph-inbox .ib-empty .done-mark { margin-bottom: 4px; }
+/* The phone's card: the compact variant with phone spacing, 48 px choices, a wide white Send. */
+.ph-inbox .brief-card { padding: 12px 13px 13px 14px; gap: 10px; }
+.ph-inbox .brief-title { font: 500 16.5px/1.3 var(--display); letter-spacing: -0.01em; }
+.ph-inbox .brief-choice { min-height: 48px; padding: 8px 12px; gap: 12px; font-size: 14.5px; }
+.ph-inbox .brief-choice-label { white-space: normal; }
+.ph-inbox .brief-choice-desc { white-space: normal; font-size: var(--text-md); }
+.ph-inbox .brief-choice.rec { box-shadow: inset 0 0 0 1px var(--ring); }
+.ph-inbox .brief-choice[aria-pressed='true'] { background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--ring); }
+.ph-inbox .brief-check { min-height: 48px; font-size: 14px; }
+.ph-inbox .brief-actions { gap: 8px; }
+.ph-inbox .brief-actions .btn { min-height: 42px; }
+.ph-inbox .brief-actions .btn.p, .ph-inbox .brief-actions .btn.primary { flex: 1 1 auto; }
+.ph-inbox .brief-card .md { font-size: 13.5px; }
+.ph-inbox .need-card { padding: 12px 13px 13px 14px; border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line-3); background: var(--bg-1); }
+.ph-inbox .need-card::before { display: none; }
+.ph-inbox .need-title { white-space: normal; font: 500 16px/1.3 var(--display); }
+.ph-inbox .need-actions { flex-wrap: wrap; }
+.ph-inbox .need-actions .btn { min-height: 40px; }
+.ph-inbox .brief-history { padding: 4px 2px; color: var(--dim); font-size: var(--text-md); }
+.ph-inbox .brief-history summary { min-height: 40px; display: flex; align-items: center; gap: 6px; }
+/* Local paths are plain mono on a phone (LocalLink); URLs still open. */
+.phone .md-path { font: 12.5px var(--mono); color: var(--text-2); overflow-wrap: anywhere; }
+
+/* Plans: the board in one column; status is a small mark, the card a hairline frame. */
+.ph-board .hc-grid { gap: 20px 0; }
+.ph-board .hc-card { animation: ph-rise var(--slow) var(--ease) both; }
+@keyframes ph-rise { from { opacity: 0; transform: translateY(6px); } }
+.ph-board .hc-card-bg { background: var(--bg-1); box-shadow: inset 0 0 0 1px var(--line); border-radius: var(--r-l); }
+.ph-board .plan-card { padding: 12px 14px 13px; }
+.ph-board .home-status { color: var(--dim); font-weight: 500; }
+.ph-board .plan-card-title { font: 500 15.5px/1.3 var(--display); letter-spacing: -0.01em; }
+.ph-board .plan-card-bar { height: 3px; border-radius: 1px; background: var(--track); }
+.ph-board .plan-card-bar i { background: var(--fill-hi); }
+.ph-board .plan-card[data-status='running'] .plan-card-bar i { background: var(--run); }
+.ph-board .plan-card[data-status='failed'] .plan-card-bar i { background: var(--bad); }
+.ph-board .plan-card[data-status='blocked'] .plan-card-bar i, .ph-board .plan-card[data-status='needs-approval'] .plan-card-bar i { background: var(--fill-hi); }
+.ph-board .plan-card-foot .need { color: var(--text-2); }
+.ph-board .plan-card-foot .need i { background: var(--want); }
+.ph-board .plan-card-step i { box-shadow: none; }
+
+/* One plan: back, title, status with the mono count; steps as rows with a dot or "!"; proposed ones answerable. */
+.ph-subhead { display: flex; align-items: center; gap: 6px; min-height: 40px; }
+.ph-subtitle { display: grid; flex: 1; min-width: 0; gap: 2px; }
+.ph-subtitle h1 { margin: 0; overflow: hidden; font: 500 16px/1.25 var(--display); letter-spacing: -0.01em; text-overflow: ellipsis; white-space: nowrap; }
+.ph-subtitle small, .ph-status { display: flex; align-items: center; gap: 6px; color: var(--dim); font-size: var(--text-sm); }
+.ph-status .num { color: var(--faint); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.ph-status .num::before { content: '·'; margin-right: 6px; color: var(--ghost); }
+.ph-back { margin-left: -8px; color: var(--dim); }
+.ph-accept-all { align-self: stretch; }
+.ph-stages { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.ph-stage { display: grid; gap: 8px; padding: 0 8px 0 10px; border-radius: var(--r-s); }
+.ph-stage summary { display: flex; align-items: center; gap: 10px; min-height: 44px; list-style: none; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.ph-stage summary::-webkit-details-marker { display: none; }
+.ph-stage summary:active { background: var(--hov-2); }
+.ph-stage-dot { flex: none; }
+.ph-stage[data-status='running'] .sdot { background: var(--run); }
+.ph-stage[data-status='done'] .sdot { background: var(--ok); }
+.ph-stage[data-status='failed'] .sdot, .ph-stage[data-status='blocked'] .sdot { background: var(--bad); }
+.ph-stage[data-status='proposed'] { padding-bottom: 10px; box-shadow: inset 0 0 0 1px var(--line); }
+.ph-stage-t { flex: 1; min-width: 0; color: var(--text-2); font-size: var(--text-lg); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-stage[data-status='done'] .ph-stage-t { color: var(--sec); font-weight: 400; }
+.ph-stage-s { flex: none; display: inline-flex; align-items: center; gap: 6px; color: var(--faint); font-size: var(--text-sm); }
+.ph-stage-s .num { font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.ph-stage-spec { margin: -2px 0 10px 16px; color: var(--sec); font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ph-stage-edit { display: grid; gap: 8px; padding: 10px 0; }
+.ph-stage-edit input, .ph-stage-edit textarea { width: 100%; font-size: 16px; }
+.ph-stage-actions { padding-left: 16px; }
+.btn.bad { color: var(--bad); }
+
+/* Agents: 48 px rows, a status dot, the pane title, where it works. */
+.ph-cards { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.ph-card { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 50px; padding: 6px 8px 6px 10px; border: 0; border-radius: var(--r-s); background: transparent; color: var(--text); text-align: left; -webkit-tap-highlight-color: transparent; }
+.ph-card:active { background: var(--hov-2); }
+.ph-card-main { display: grid; flex: 1; min-width: 0; gap: 2px; }
+.ph-card-main b { font-size: var(--text-lg); font-weight: 500; }
+.ph-card-main b, .ph-card-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-card-main small { color: var(--dim); font-size: var(--text-sm); }
+.ph-card-state { flex: none; color: var(--faint); font: var(--text-sm) var(--mono); }
+
+/* The terminal viewer: the PTY's size, scaled to the screen's width; pinch zooms. */
+.ph-terminal { gap: 8px; height: 100%; padding-bottom: 8px; }
+.ph-terminal .btn[aria-pressed='true'] { background: var(--bg-3); box-shadow: inset 0 0 0 1px var(--line-3); color: var(--text); }
+.ph-term-view { flex: 1; min-height: 200px; overflow: auto; border-radius: var(--r-s); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); touch-action: pan-x pan-y; }
+.ph-term-sizer { position: relative; overflow: hidden; }
+.ph-term-host { position: absolute; top: 0; left: 0; transform-origin: 0 0; padding: 6px 8px; }
+.ph-readonly { margin: 0; padding: 8px 10px; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line); color: var(--dim); font-size: 12.5px; line-height: 1.45; }
+.ph-input { display: grid; gap: 8px; }
+.ph-keys { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none; }
+.ph-keys::-webkit-scrollbar { display: none; }
+.ph-keys .btn { flex: none; min-width: 44px; min-height: 40px; padding-inline: 10px; font: 500 12.5px var(--mono); color: var(--text-2); }
+.ph-compose { display: flex; align-items: flex-end; gap: 8px; }
+.ph-compose input, .ph-compose textarea { flex: 1; min-width: 0; min-height: 40px; padding: 8px 10px; border: 0; border-radius: var(--r-s); background: var(--bg); box-shadow: inset 0 0 0 1px var(--input); color: var(--text); font-size: 16px; }
+.ph-compose input:focus, .ph-compose textarea:focus { outline: none; box-shadow: inset 0 0 0 1px var(--text-2); }
+.ph-compose .btn.p { min-height: 40px; }
+.ph-attach { color: var(--dim); }
+
+/* Chat: the agent's lines left, yours right, both quiet; times in mono. */
+.ph-chat { height: 100%; }
+.ph-chat-target select { width: 100%; min-height: 40px; font-size: 14px; }
+.ph-feed { display: flex; flex: 1; flex-direction: column; gap: 8px; overflow: auto; }
+.ph-msg { display: grid; gap: 4px; max-width: 88%; padding: 8px 11px; border-radius: var(--r-l); background: var(--bg-1); box-shadow: inset 0 0 0 1px var(--line); font-size: 13.5px; line-height: 1.5; }
+.ph-msg b { font-weight: 500; color: var(--text); }
+.ph-msg p { margin: 0; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+.ph-msg small { color: var(--faint); font: 11px var(--mono); }
+.ph-msg.user { align-self: flex-end; background: var(--bg-3); box-shadow: none; }
+.ph-msg.agent { align-self: flex-start; }
+
+/* Notifications sheet (phone push). */
+.ph-alerts { flex-basis: 100%; display: grid; gap: 8px; margin: 2px 8px 4px 0; padding: 10px 12px; border-radius: var(--r-l); box-shadow: inset 0 0 0 1px var(--line-3); background: var(--bg-1); font-size: 13px; }
+.ph-alerts p { margin: 0; line-height: 1.5; }
+.ph-alerts-head { display: flex; align-items: center; justify-content: space-between; }
+.ph-alerts-head b { font-weight: 500; }
+.ph-switch { display: flex; align-items: center; gap: 10px; min-height: 40px; font-weight: 500; }
+.ph-switch input { width: 18px; height: 18px; accent-color: var(--text-2); }
+.ph-hint { color: var(--dim); }
+
+@media (prefers-reduced-motion: reduce) { .ph-board .hc-card { animation: none; } }
+
+/* Phone choices: no number keys (no keyboard), a radio ring, label over hint; "rec" at the end as on the desktop. */
+.ph-inbox .brief-choice-n, .ph-inbox .bc-keys { display: none; }
+.ph-inbox .brief-choice::before { content: ''; flex: none; width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 1.4px var(--faint); transition: box-shadow var(--fast) var(--ease); }
+.ph-inbox .brief-choice[aria-pressed='true']::before { box-shadow: inset 0 0 0 5.5px var(--text); }
+.ph-inbox .brief-choice-text { flex-direction: column; align-items: flex-start; gap: 2px; }
+.ph-inbox .brief-choice-desc { flex: none; }
+.ph-inbox .brief-rec-badge { align-self: center; }
+.ph-inbox .need-kind { color: var(--dim); }
+.ph-inbox .need-card.failed .need-kind { color: var(--bad); }
+/* Plan cards: status text stays grey, only the dot carries colour; the workspace count is a hairline chip. */
+.ph-board .plan-card .home-status, .ph-board .plan-card .home-status.running, .ph-board .plan-card .home-status.blocked, .ph-board .plan-card .home-status.needs-approval, .ph-board .plan-card .home-status.failed, .ph-board .plan-card .home-status.done { color: var(--dim); }
+.ph-board .home-h-count, .ph-board .home-h-count.need, .ph-board .home-h-count.live { background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--sec); font: 500 11.5px/18px var(--mono); }

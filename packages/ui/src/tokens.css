@@ -1,0 +1,157 @@
+/*
+ * v6 tokens (docs/mockups/v6/src/style.css): v4 made calmer. A near-monochrome
+ * dev tool on a near-black canvas; the main area is one inset panel on it.
+ *
+ * Greys carry everything. Colour is only a small status mark or count: amber
+ * (--want) is "needs you" / blocked, muted red (--bad) is "failed". Running,
+ * queued, done and paused are grey (--run, --ok). The one accent (--accent),
+ * desaturated, marks selection and focus only; the primary button is the light
+ * grey solid. Hairline white-alpha borders (dividers 5 %, control outlines
+ * 8 %), flat surfaces, corners 3-4 px on controls and 6 px at most on panels,
+ * no shadow but on floating layers. Inter (or the system UI font, never a
+ * network font) at 13 px, weights 400/500; 600 only for page and plan titles
+ * and the wordmark; tabular numbers. Motion only explains a change: 100-160 ms,
+ * nearly linear; under prefers-reduced-motion every duration is 0.
+ *
+ * The second block keeps older names working as aliases of these values.
+ */
+:root {
+  color-scheme: dark;
+
+  /* Surfaces in four steps: canvas, panel (the inset main area), raised, overlay. */
+  --bg: #0a0a0b;
+  --bg-1: #0f0f10;
+  --bg-2: #141415;
+  --bg-3: #19191b;
+  --scrim: rgba(5, 5, 6, 0.78);
+
+  /* Hairlines (white alpha): --line divides, --line-2 outlines controls,
+     --line-3 a stronger edge (chips, current item), --line-4 a hovered edge. */
+  --line: rgba(255, 255, 255, 0.05);
+  --line-2: rgba(255, 255, 255, 0.08);
+  --line-3: rgba(255, 255, 255, 0.11);
+  --line-4: rgba(255, 255, 255, 0.16);
+  --input: var(--line-2);
+
+  /* Text in four greys, brightest first. --sec and --dim are the same third
+     tier; --faint is the faintest text that still carries information (at
+     least 4.5:1 on --bg-1 and --bg-2). --ghost is decoration only, never text. */
+  --text: #ededee;
+  --text-2: #c4c5c9;
+  --sec: #a0a2a9;
+  --dim: #a0a2a9;
+  --faint: #7e828b;
+  --ghost: #2c2c2f;
+  --on-light: #0b0b0c; /* text on the light primary button */
+
+  /* The one accent: selection and focus only. */
+  --accent: #9a9ed6;
+  --accent-soft: rgba(140, 146, 210, 0.08);
+  --accent-line: rgba(154, 158, 214, 0.55);
+  --ring: var(--accent-line);
+  --focus: rgba(154, 158, 214, 0.7);
+
+  /* Status: tinted only for needs you / blocked and failed; the rest grey. */
+  --want: #d39a5b;   /* needs you, blocked: a small dot, "!" or a count */
+  --bad: #d06b68;    /* failed */
+  --run: #8f9198;    /* running, live, working: grey */
+  --run-soft: rgba(143, 145, 152, 0.14);
+  --ok: #8f9198;     /* done is grey: done needs no colour */
+  --info: #c4c5c9;   /* unread: a light grey dot */
+  --add: #8fb8a0;    /* diff stats only */
+  --del: var(--bad);
+
+  /* Neutral fills for bars and segments. */
+  --track: rgba(255, 255, 255, 0.07);
+  --fill-done: #8a8b91;
+  --fill-mid: #5c5d62;
+  --fill-hi: #a6a7ad;
+
+  /* Row states. */
+  --hov: rgba(255, 255, 255, 0.03);
+  --hov-2: rgba(255, 255, 255, 0.045);
+  --sel: rgba(255, 255, 255, 0.05);
+
+  /* Type: Inter first, the system UI font as fallback (no network font); mono
+     for numbers, IDs, times, paths. 13 px base. */
+  --sans: 'Inter', 'Inter Variable', -apple-system, 'Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --display: var(--sans);
+  --mono: 'JetBrains Mono', 'Cascadia Mono', 'Cascadia Code', 'SF Mono', Consolas, ui-monospace, monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-lg: 14px;
+  --text-xl: 18px;
+
+  /* Density: 28 px rows, 26 px buttons, 22 px small controls. */
+  --row: 28px;
+  --row-sm: 24px;
+  --btn-h: 26px;
+  --btn-h-xs: 22px;
+
+  /* Spacing scale (4 px base). */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
+  --gutter: 12px;
+  --inset: 6px; /* the main panel's margin on the canvas */
+
+  /* Corners: 3-4 px on controls, 6 px at most on panels. */
+  --r-xs: 3px;
+  --r-s: 4px;
+  --r: 4px;
+  --r-l: 6px;
+
+  /* The only shadow: a floating layer (sheet, palette, menu, peek, toast). */
+  --shadow-pop: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 16px 48px rgba(0, 0, 0, 0.5);
+
+  /* Motion: explains a change, never decorates. Nearly linear, short. */
+  --fast: 100ms;
+  --mid: 130ms;
+  --slow: 160ms;
+  --ease: cubic-bezier(0.3, 0.1, 0.3, 1);
+  --ease-in: cubic-bezier(0.3, 0.1, 0.3, 1);
+  --ease-out: cubic-bezier(0.4, 0, 0.6, 1);
+
+  /* ---- Older names, aliased to the values above (keep until every screen moved). ---- */
+  --panel: var(--bg-1);
+  --tile: var(--bg-2);
+  --sunk: var(--bg);
+  --raise: var(--bg-3);
+  --overlay: var(--scrim);
+  --line2: var(--line-3);
+  --line3: var(--line-4);
+  --hi: 0 0 0 0 transparent;
+  --amb: var(--shadow-pop);
+  --float: var(--shadow-pop);
+  --ink: var(--on-light);
+  --ok-soft: rgba(255, 255, 255, 0.05);
+  --warn: var(--want);
+  --warn-soft: rgba(211, 154, 91, 0.1);
+  --bad-soft: rgba(208, 107, 104, 0.1);
+  --need: var(--want);
+  --need-soft: var(--warn-soft);
+  --hov2: var(--hov-2);
+  --f: var(--sans);
+  --m: var(--mono);
+  --control: var(--row);
+  --control-sm: var(--btn-h);
+  --control-xs: var(--btn-h-xs);
+  --rx: var(--r-s);
+  --rs: var(--r);
+  --rl: var(--r-l);
+  --pill: var(--r-s);
+  --normal: var(--slow);
+  --e: var(--ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --fast: 0ms;
+    --mid: 0ms;
+    --slow: 0ms;
+  }
+}

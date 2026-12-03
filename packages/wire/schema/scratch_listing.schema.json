@@ -1,0 +1,121 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "RunId": {
+      "type": "string"
+    },
+    "ScratchEntry": {
+      "description": "A scratch folder (docs/daemon-ops.md, \"Scratch\"): an agent pane's `SAMBL_SCRATCH_DIR`, or a Sambl test folder under `%TEMP%`.",
+      "properties": {
+        "attempt_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bytes": {
+          "description": "Size on disk, measured without following links; `None` = not measured.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "created_at": {
+          "description": "Epoch milliseconds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "`worker`, `orchestrator`, `session`, `agent`, `test`, `test-repo` or `e2e`.",
+          "type": "string"
+        },
+        "owner": {
+          "description": "The pane ID for a pane's scratch folder; the folder name for a test folder.",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "description": "Why it is kept or removable (\"pane open\", \"attempt settled\").",
+          "type": "string"
+        },
+        "removable": {
+          "description": "The janitor removes it now (its owner ended, or the test process is gone and the folder is old enough).",
+          "type": "boolean"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "temp": {
+          "description": "Under `%TEMP%` rather than the daemon's scratch root.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "owner",
+        "path",
+        "reason"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "`ScratchList`: the scratch folders and what removing them needs.",
+  "properties": {
+    "allowed_roots": {
+      "description": "Folders a removal may happen under.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "entries": {
+      "items": {
+        "$ref": "#/definitions/ScratchEntry"
+      },
+      "type": "array"
+    },
+    "legacy": {
+      "description": "`%TEMP%\\sambl-*` folders without a marker: only reported, never removed automatically.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "log_file": {
+      "description": "Where removals are logged.",
+      "type": "string"
+    },
+    "protected": {
+      "description": "Never removed, nor anything holding them (workspace roots, plan checkouts).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "root": {
+      "description": "This daemon's scratch root (`<worktree root>/sambl-scratch/<instance>`).",
+      "type": "string"
+    }
+  },
+  "required": [
+    "allowed_roots",
+    "entries",
+    "log_file",
+    "root"
+  ],
+  "title": "ScratchListing",
+  "type": "object"
+}

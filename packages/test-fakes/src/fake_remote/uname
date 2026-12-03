@@ -1,0 +1,13 @@
+#!/bin/sh
+# Fake uname of the fake check host (sambl-test-fakes): a host with a
+# `darwin` marker file says Darwin, so the runner takes its macOS path;
+# any other host passes through to the real uname (not Darwin either).
+if [ -e "$FAKE_HOST_DIR/darwin" ]; then
+    case $* in
+    '' | -s)
+        echo Darwin
+        exit 0
+        ;;
+    esac
+fi
+exec /usr/bin/uname "$@"

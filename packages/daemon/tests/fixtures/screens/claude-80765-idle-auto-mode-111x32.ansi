@@ -1,0 +1,32 @@
+  - [1mIt[22m [1msharpens[22m [1mthe[22m [1mproduct.[22m AcmeCorp is a booking platform, not a website builder. Less design to maintain,   
+    faster pages, the same experience across all customers, and SEO is the business's own website's job.       
+[111C
+  [1mThe[22m [1mcaveat:[22m [1msmall[22m [1mbusinesses[22m [1mwithout[22m [1ma[22m [1mwebsite.[22m For a scaffolding hire firm with one location,[K[15C
+  [38;2;177;185;249mboka.example.com/<firm> [m[3mis[23m their web presence. Bob, too, wanted to put his welcome text there. So I wouldn't 
+  remove everything, just shrink it down to:[67C
+  - a slim header: logo, country/language, "Mine bookinger";[51C
+  - [1mdirectly[22m [1mbelow[22m [1mit,[22m [1msearch[22m [1mand[22m [1mavailable[22m [1mtrailers;[22m[K[58C
+  - the location's address, opening hours and contact;[57C
+  - at the bottom, a short collapsible "Om os" with the business's own welcome text;[27C
+  - the price list page stays, as a link.[70C
+[111C
+  [1mOut,[22m [1mor[22m [1moptional:[22m the big hero, duplicated "Book nu" buttons, "how it works", the guide steps, and the extra 
+  page header on [38;2;177;185;249m/book[m.[K[88C
+[111C
+  [1mMy[22m [1msuggestion[22m [1mfor[22m [1mthe[22m [1mnext[22m [1mstep:[22m[K[77C
+  1. [1mFacts[22m [1mfirst[22m [1m(read-only,[22m [1ma[22m [1mfew[22m [1mminutes):[22m how many businesses use their own welcome text, how many use embed
+     or link from their own website, and how much traffic [38;2;177;185;249mboka.example.com/<tenant> [mgets compared with embed.  
+     Then we know how many would be affected by thinning out the page.[41C
+  2. [1mThen[22m [1ma[22m [1mshort[22m [1mdesign[22m [1mpass[22m [1mas[22m [1ma[22m [1msession:[22m a mock-up of a "lean booking home page" for phone and desktop, plus
+     the slimmer header and a [38;2;177;185;249m/book [mpage without the extra header. You decide from the mock-up before anything 
+     is built.[97C
+[111C
+  Should I start with the facts?[79C
+[111C
+[38;2;153;153;153m✻ Sautéed for 31s · done 14:09[81C[m
+[111C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+> [109C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+  [38;2;255;193;7m⏵⏵ auto mode on [38;2;153;153;153m(shift+tab to cycle) · ← for agents[K[58C[m
+[111C

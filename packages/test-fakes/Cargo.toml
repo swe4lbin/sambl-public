@@ -1,0 +1,11 @@
+[package]
+name = "sambl-test-fakes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Test-only fakes: a stand-in agent CLI (omp/claude/codex) and a kill-on-close job for test daemons. Dev-dependency only."
+
+[dependencies]
+sambl-natives = { path = "../natives" }

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Fake sysctl of the fake check host (sambl-test-fakes): what the runner
+# asks a macOS host, a 16 GiB Mac.
+case $* in
+'-n hw.memsize') echo 17179869184 ;;
+'-n kern.boottime') echo '{ sec = 1764000000, usec = 5 } Mon Nov 24 16:00:00 2026' ;;
+*)
+    echo "sysctl: unknown oid '$*'" >&2
+    exit 1
+    ;;
+esac

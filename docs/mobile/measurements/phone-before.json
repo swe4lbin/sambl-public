@@ -1,0 +1,577 @@
+{
+  "label": "before",
+  "at": "2026-11-30T18:35:27.271Z",
+  "seconds": 30,
+  "event_every_ms": 2000,
+  "browser": {
+    "cold_load": {
+      "ms_to_live": 3025,
+      "requests": 6,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 3
+      },
+      "network_bytes": 40589972,
+      "snapshot_fetches": 1
+    },
+    "cold_load_phone_network": {
+      "ms_to_live": 39625,
+      "requests": 6,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 3
+      },
+      "network_bytes": 40589972,
+      "snapshot_fetches": 1
+    },
+    "warm_reload": {
+      "ms_to_live": 2577,
+      "requests": 6,
+      "by_type": {
+        "document": 1,
+        "script": 1,
+        "stylesheet": 1,
+        "fetch": 3
+      },
+      "network_bytes": 39421352,
+      "snapshot_fetches": 1
+    },
+    "service_worker": {
+      "controlled": true,
+      "registrations": 1
+    },
+    "steady_briefs": {
+      "seconds": 31.8,
+      "events_posted": 10,
+      "requests_by_kind": {
+        "/snapshot": 12
+      },
+      "snapshot_fetches": 12,
+      "snapshot_bytes_total": 473179032,
+      "snapshot_bytes_per_minute": 892737663,
+      "snapshot_fetch_ms": {
+        "n": 12,
+        "p50": 2205,
+        "p95": 3119,
+        "max": 3119
+      },
+      "network_bytes": 473180784,
+      "event_to_fresh_ms": {
+        "n": 10,
+        "p50": 2740.1,
+        "p95": 5393,
+        "max": 5393
+      },
+      "events_never_fresh": 0,
+      "script_ms_per_snapshot": 20.7,
+      "task_ms_per_second": 214.8,
+      "js_heap_mb": 156.7,
+      "apply_snapshot_ms": {
+        "n": 12,
+        "p50": 117.5,
+        "p95": 146.4,
+        "max": 146.4
+      },
+      "long_tasks": {
+        "count": 24,
+        "total_ms": 4015,
+        "max_ms": 229
+      },
+      "cpu_4x": {
+        "snapshot_fetches": 4,
+        "script_ms_per_snapshot": 284.5,
+        "task_ms_per_second": 719.8,
+        "event_to_fresh_ms": {
+          "n": 3,
+          "p50": 6804.5,
+          "p95": 6842.5,
+          "max": 6842.5
+        }
+      }
+    },
+    "react_briefs": {
+      "events_posted": 6,
+      "snapshots_applied": 8,
+      "commits": 25,
+      "apply_ms": {
+        "n": 8,
+        "p50": 113,
+        "p95": 142.9,
+        "max": 142.9
+      },
+      "apply_end_to_commit_ms": {
+        "n": 8,
+        "p50": 13.3,
+        "p95": 15.5,
+        "max": 15.5
+      },
+      "components_rendered_per_snapshot": {
+        "n": 8,
+        "p50": 345,
+        "p95": 351,
+        "max": 351
+      },
+      "components_mounted": 358,
+      "most_rendered": [
+        {
+          "name": "Um",
+          "per_snapshot": 26
+        },
+        {
+          "name": "e_",
+          "per_snapshot": 26
+        },
+        {
+          "name": "Ze",
+          "per_snapshot": 26
+        },
+        {
+          "name": "Bl",
+          "per_snapshot": 23
+        },
+        {
+          "name": "aO",
+          "per_snapshot": 21
+        },
+        {
+          "name": "t_",
+          "per_snapshot": 19
+        },
+        {
+          "name": "zl",
+          "per_snapshot": 19
+        },
+        {
+          "name": "Rk",
+          "per_snapshot": 19
+        },
+        {
+          "name": "QM",
+          "per_snapshot": 19
+        },
+        {
+          "name": "nO",
+          "per_snapshot": 19
+        },
+        {
+          "name": "tO",
+          "per_snapshot": 19
+        },
+        {
+          "name": "Fc",
+          "per_snapshot": 18
+        }
+      ],
+      "note": "production build: names are minified; apply_end_to_commit_ms includes this tool walking the fiber tree only after the commit"
+    },
+    "terminal": {
+      "ms_to_first_output": 679,
+      "first_tail_response_bytes": 88284,
+      "session_tail_calls": 1,
+      "stream_opens": 1,
+      "script_ms_per_second": 17,
+      "stream_opens_after_leaving": 1
+    },
+    "full_history_after_load_older": {
+      "load_older_button_shown": false,
+      "events_posted": 5,
+      "seconds": 24.9,
+      "snapshot_fetches": 4,
+      "full_snapshot_fetches": 0,
+      "full_snapshot_bytes": 0,
+      "full_fetch_ms": {
+        "n": 0,
+        "p50": null,
+        "p95": null,
+        "max": null
+      }
+    },
+    "drop": {
+      "ms_to_fresh": 2980,
+      "ms_to_live_again": 3331,
+      "ui_said_live_throughout": false,
+      "states": [
+        {
+          "at_ms": 82,
+          "cls": "sdot ph-conn conn-offline reconnecting",
+          "banner": "Reconnecting to Sambl… Showing what was last loaded."
+        },
+        {
+          "at_ms": 3327,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 1,
+      "stream_opens": 1
+    },
+    "dead_link": {
+      "ms_to_fresh": "not within 90000 ms",
+      "ms_to_live_again": null,
+      "ui_said_live_throughout": true,
+      "states": [
+        {
+          "at_ms": 282,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 0,
+      "stream_opens": 0
+    },
+    "freeze_reset": {
+      "ms_to_fresh": 2005,
+      "ms_to_live_again": 2068,
+      "ui_said_live_throughout": false,
+      "states": [
+        {
+          "at_ms": 67,
+          "cls": "sdot ph-conn conn-offline reconnecting",
+          "banner": "Reconnecting to Sambl… Showing what was last loaded."
+        },
+        {
+          "at_ms": 2026,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 16,
+      "stream_opens": 1
+    },
+    "freeze_dead": {
+      "ms_to_fresh": "not within 90000 ms",
+      "ms_to_live_again": null,
+      "ui_said_live_throughout": true,
+      "states": [
+        {
+          "at_ms": 681,
+          "cls": "sdot ph-conn conn-live",
+          "banner": null
+        }
+      ],
+      "snapshot_fetches": 15,
+      "stream_opens": 0
+    },
+    "proxy": "a TCP proxy in front of the remote listener, standing in for tailscale serve"
+  },
+  "journal": {
+    "bytes": 511807488,
+    "events": 200031,
+    "max_seq": 358243,
+    "schema_version": "6",
+    "sanitized": {
+      "runs": 329,
+      "attempts": 2306,
+      "panes": 920,
+      "push_keys_dropped": 1,
+      "remote_events": 3,
+      "remote_event_added": false
+    }
+  },
+  "startup_ms": 13761,
+  "pairing": {
+    "ms": 5.2,
+    "cookie_attributes": [
+      "Path=/",
+      "Max-Age=34560000",
+      "HttpOnly",
+      "SameSite=Strict"
+    ],
+    "max_age_days": 400,
+    "has_expires": false,
+    "secure_over_plain_http": false
+  },
+  "static": {
+    "index": {
+      "bytes": 1518,
+      "gzip": 792,
+      "br": 688,
+      "content_encoding": null,
+      "cache_control": "no-cache",
+      "etag": null,
+      "last_modified": null,
+      "ms": 2.2
+    },
+    "index_conditional_status": "no ETag sent",
+    "sw": {
+      "bytes": 6986,
+      "gzip": 2515,
+      "br": 2378,
+      "content_encoding": null,
+      "cache_control": "no-cache",
+      "etag": null,
+      "last_modified": null,
+      "ms": 2.4
+    },
+    "entry_assets": {
+      "/assets/index-UynzdTPt.js": {
+        "bytes": 946693,
+        "gzip": 295530,
+        "br": 271483,
+        "content_encoding": null,
+        "cache_control": "public, max-age=31536000, immutable",
+        "etag": null,
+        "last_modified": null,
+        "ms": 223.4
+      },
+      "/assets/index-Bf87a_X-.css": {
+        "bytes": 241940,
+        "gzip": 43311,
+        "br": 41846,
+        "content_encoding": null,
+        "cache_control": "public, max-age=31536000, immutable",
+        "etag": null,
+        "last_modified": null,
+        "ms": 32
+      }
+    },
+    "entry_total": {
+      "bytes": 1188633,
+      "gzip": 338841,
+      "br": 313329
+    },
+    "dist_js": {
+      "files": 73,
+      "bytes": 4895820,
+      "gzip": 1414490
+    },
+    "dist_largest": [
+      {
+        "file": "index-UynzdTPt.js",
+        "bytes": 946693,
+        "gzip": 295530
+      },
+      {
+        "file": "mermaid.core-CRj8XMYU.js",
+        "bytes": 696684,
+        "gzip": 172090
+      },
+      {
+        "file": "cynefin-OW5HDTMX-1v4dB-jK.js",
+        "bytes": 690856,
+        "gzip": 155113
+      },
+      {
+        "file": "cytoscape.esm-Ix0LnXOy.js",
+        "bytes": 443834,
+        "gzip": 142409
+      },
+      {
+        "file": "xterm-DC6mJGRr.js",
+        "bytes": 346896,
+        "gzip": 85483
+      },
+      {
+        "file": "katex-C5jXJg4s.js",
+        "bytes": 261329,
+        "gzip": 77574
+      },
+      {
+        "file": "index-Bf87a_X-.css",
+        "bytes": 241940,
+        "gzip": 43311
+      },
+      {
+        "file": "architectureDiagram-5GKGNRK7-CGusCmeW.js",
+        "bytes": 152019,
+        "gzip": 43223
+      }
+    ]
+  },
+  "snapshot": {
+    "recent": {
+      "bytes": 39361232,
+      "gzip": 8692548,
+      "br": 5213154,
+      "content_encoding": null,
+      "total_ms": {
+        "n": 10,
+        "p50": 2428.5,
+        "p95": 6685.4,
+        "max": 6685.4
+      },
+      "ttfb_ms": {
+        "n": 10,
+        "p50": 2211.2,
+        "p95": 6226.6,
+        "max": 6226.6
+      },
+      "bytes_by_key": {
+        "messages": 10340898,
+        "checks": 6064703,
+        "briefs": 5879340,
+        "knowledge_reviews": 5338806,
+        "attempts": 4324139,
+        "panes": 2615927,
+        "knowledge": 1921740,
+        "stages": 1662345,
+        "runs": 758560,
+        "releases": 348919,
+        "roles": 50806,
+        "knowledge_proposals": 26457,
+        "attention": 12774,
+        "stage_waits": 3912,
+        "omitted": 3083,
+        "workspaces": 2450,
+        "agents": 1443,
+        "workspace_settings": 1260,
+        "previous_panes": 932,
+        "settings": 774,
+        "memory": 220,
+        "cursor": 6,
+        "artifacts": 2
+      },
+      "counts": {
+        "runs": 329,
+        "workspaces": 26,
+        "stages": 731,
+        "agents": 8,
+        "panes": 920,
+        "attention": 30,
+        "artifacts": 0,
+        "attempts": 768,
+        "messages": 4149,
+        "workspace_settings": 2,
+        "knowledge": 892,
+        "knowledge_proposals": 15,
+        "briefs": 1943,
+        "knowledge_reviews": 161,
+        "checks": 1192,
+        "roles": 2,
+        "releases": 623,
+        "stage_waits": 31
+      },
+      "message_body_bytes": 8965339
+    },
+    "full": {
+      "bytes": 112137421,
+      "gzip": 24142470,
+      "br": 14561837,
+      "content_encoding": null,
+      "total_ms": {
+        "n": 10,
+        "p50": 2323.6,
+        "p95": 2972,
+        "max": 2972
+      },
+      "ttfb_ms": {
+        "n": 10,
+        "p50": 1380.5,
+        "p95": 2058.4,
+        "max": 2058.4
+      },
+      "bytes_by_key": {
+        "checks": 36179230,
+        "messages": 33326291,
+        "briefs": 15039715,
+        "attempts": 11271552,
+        "knowledge_reviews": 5338806,
+        "stages": 5257116,
+        "panes": 2587322,
+        "knowledge": 1921740,
+        "runs": 758560,
+        "releases": 348919,
+        "roles": 50806,
+        "knowledge_proposals": 26457,
+        "attention": 12774,
+        "stage_waits": 6054,
+        "workspaces": 2450,
+        "agents": 1772,
+        "workspace_settings": 1260,
+        "previous_panes": 932,
+        "settings": 774,
+        "memory": 220,
+        "cursor": 6,
+        "artifacts": 2
+      },
+      "counts": {
+        "runs": 329,
+        "workspaces": 26,
+        "stages": 2200,
+        "agents": 11,
+        "panes": 920,
+        "attention": 30,
+        "artifacts": 0,
+        "attempts": 2306,
+        "messages": 16402,
+        "workspace_settings": 2,
+        "knowledge": 892,
+        "knowledge_proposals": 15,
+        "briefs": 4695,
+        "knowledge_reviews": 161,
+        "checks": 7318,
+        "roles": 2,
+        "releases": 623,
+        "stage_waits": 48
+      },
+      "message_body_bytes": 28063220
+    }
+  },
+  "agents_live": 11,
+  "stream": {
+    "first_frame_ms": 55.1,
+    "steady": {
+      "seconds": 30.1,
+      "events_posted": 15,
+      "journal_events": 19,
+      "events_delivered": 19,
+      "frames": {
+        "output": {
+          "count": 151,
+          "bytes": 30967,
+          "bytes_per_s": 1027
+        },
+        "event": {
+          "count": 19,
+          "bytes": 34553,
+          "bytes_per_s": 1146
+        }
+      }
+    },
+    "idle": {
+      "seconds": 40,
+      "longest_gap_ms": 15111,
+      "frames": {
+        "activity": {
+          "count": 1,
+          "bytes": 1112,
+          "bytes_per_s": 28
+        },
+        "event": {
+          "count": 3,
+          "bytes": 22952,
+          "bytes_per_s": 574
+        },
+        "keepalive": {
+          "count": 1,
+          "bytes": 13,
+          "bytes_per_s": 0
+        }
+      }
+    },
+    "resume": {
+      "seen_before_close": 3,
+      "posted_while_closed": 5,
+      "reopen_at_last_seq_delivers": 5,
+      "reopen_at_original_cursor_delivers": 8,
+      "duplicates_on_original_cursor": 3,
+      "sse_id_field_sent": false
+    }
+  },
+  "terminal": {
+    "session_tail_256k": {
+      "ms": {
+        "n": 5,
+        "p50": 1.4,
+        "p95": 48,
+        "max": 48
+      },
+      "response_bytes": 36324,
+      "tail_bytes": 31426
+    }
+  }
+}

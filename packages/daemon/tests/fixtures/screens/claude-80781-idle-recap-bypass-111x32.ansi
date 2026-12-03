@@ -1,0 +1,34 @@
+  ┌────────────────────────────────────┬───────────────────────────────────────────────────────────────────┐   [29;3H│                Repo                │                     What "Land rest" would[1Cdo[21C│[30;3H├────────────────────────────────────┼───────────────────────────────────────────────────────────────────┤[31;3H│[36C│[1m[1CFast-forward[38;2;177;185;249m[1Cdevelop [m[1mfrom[38;2;177;185;249m[1C049a5a7 [m[1mto[38;2;177;185;249m[1C3281f61[m:[1C12[1Ccommits,[1Call[5C│[32;3H│[1m[1Cacweb[22m[30C│[1Cplan[1CC's[38;2;177;185;249m[1Cacweb[m[1Cwork.[1CSambl[1Cstill[1Cuses[38;2;177;185;249m[1Cdevelop[m[1Cas[1CB's[38;2;177;185;249m[1Cacweb[m[1Cbase,[2C│
+  │                                    │ even though I set it to [38;2;177;185;249mfeature/admin-ui [mtwice.                   │   
+  ├────────────────────────────────────┼───────────────────────────────────────────────────────────────────┤   
+  │ directus, capacitor-stripe-camera, │ Nothing: 0 commits.                                               │   
+  │  local-dev, acmecorp-site          │                                                                   │   
+  ├────────────────────────────────────┼───────────────────────────────────────────────────────────────────┤   
+  │ directus-do                        │ Nothing: 0 commits on [38;2;177;185;249mmaster[m. The preview warns that a push of    │   
+  │                                    │ [38;2;177;185;249mmaster [mwould deploy.                                              │   
+  ├────────────────────────────────────┼───────────────────────────────────────────────────────────────────┤   
+  │ capacitor-igloohome                │ Nothing: 0 commits, and blocked anyway by uncommitted changes in  │   
+  │                                    │ your checkout.                                                    │   
+  └────────────────────────────────────┴───────────────────────────────────────────────────────────────────┘   
+[111C
+  So the only thing "Land rest" would actually do is put the admin-revamp backend work onto [38;2;177;185;249macweb develop[m, the 
+  branch your release process builds from. B has no [38;2;177;185;249macweb [mcode of its own: [38;2;177;185;249m3281f61 [mis just a merge commit whose
+  content equals [38;2;177;185;249macweb feature/admin-ui[m, where C's work already is.[K[44C
+[111C
+  To make the button go away safely, I can move B's [38;2;177;185;249macweb [mplan branch back to [38;2;177;185;249m049a5a7[m. That loses nothing,     
+  since B never changed [38;2;177;185;249macweb[m, and then Sambl sees nothing left to land. The base setting that doesn't stick   
+  looks like a Sambl bug. It hit plan C's landing too. Want me to do that?[37C
+[111C
+[38;2;153;153;153m✻ Cooked for 1m 10s · done 14:08[79C[m
+[111C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+> [109C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+  [38;2;255;107;128m⏵⏵ bypass permissions on [38;2;153;153;153m(shift+tab to cycle) · ← for agents[K[49C[m
+[111C[38;2;153;153;153m[28;1H※ [1mrecap: [22m[3mPlan B (navigation and settings hub) has landed in acme-booker feature/admin-ui, and acweb develop is [m  [38;2;153;153;153m[3mrestored. Don't click "Land rest", because it would put plan C's backend onto acweb develop. Should I clear [m
+  [38;2;153;153;153m[3mit safely? (disable recaps in /config)[m[K[31;3H[K[38;2;136;136;136m
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+> [109C
+[38;2;136;136;136m───────────────────────────────────────────────────────────────────────────────────────────────────────────────[m
+  [38;2;255;107;128m⏵⏵ bypass permissions on [38;2;153;153;153m(shift+tab to cycle) · ← for agents[K[49C[m
+[111C

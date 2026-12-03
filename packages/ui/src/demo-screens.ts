@@ -1,0 +1,117 @@
+/**
+ * Demo mode (?demo=1) has no daemon, so its panes' xterms stay blank. The
+ * terminal peek shows these lines for them instead, so the demo screenshots
+ * read like the mockup. Live mode never uses them.
+ */
+const SCREENS: Record<string, string[]> = {
+  'pane-1': [
+    '> sambl plan status --run run-214',
+    '  1 Architecture note          done      34m',
+    '  2 Implement retry            running   26m   pane-2',
+    '  3 Screenshots and captions   queued',
+    '',
+    '● Step 2 reports progress 0.6: retry loop in place, writing the backoff tests.',
+    '  Waiting for its worker done; nothing needs me.',
+    '',
+    '╭──────────────────────────────────────────────────────────╮',
+    '│ >                                                        │',
+    '╰──────────────────────────────────────────────────────────╯',
+  ],
+  'pane-2': [
+    '● Read src/retry.ts (142 lines)',
+    '● Edit src/retry.ts',
+    '  - const delay = base * attempt;',
+    '  + const delay = Math.min(cap, base * 2 ** attempt) + jitter();',
+    '● Bash npx vitest run src/retry.test.ts',
+    '  ✓ src/retry.test.ts (9 tests) 412ms',
+    '',
+    '✻ Thinking about the case notes…',
+    '',
+    '╭──────────────────────────────────────────────────────────╮',
+    '│ >                                                        │',
+    '╰──────────────────────────────────────────────────────────╯',
+  ],
+  'pane-3': [
+    'PS C:\\demo\\repo-a> npm run test:e2e',
+    '',
+    '  Running 12 tests using 2 workers',
+    '  ✓ login.spec.ts:4 signs in (1.2s)',
+    '  ✓ login.spec.ts:19 remembers the session (0.8s)',
+    '  ✘ login.spec.ts:31 shows the lockout notice (timeout 30s)',
+    '',
+    '  1 failed, 11 passed (41s)',
+    'PS C:\\demo\\repo-a> ',
+  ],
+  'pane-4': [
+    '  VITE v6.0.3  ready in 412 ms',
+    '',
+    '  ➜  Local:   http://localhost:5173/',
+    '  ➜  Network: use --host to expose',
+    '',
+    '  12:04:11 [vite] hmr update /src/App.tsx',
+    '  12:04:19 [vite] hmr update /src/contract.ts',
+  ],
+  'pane-5': [
+    '> node server.js',
+    'listening on :3000',
+    'GET /api/items 200 12ms',
+    'GET /api/items/7 200 4ms',
+    'POST /api/retry 500 2ms  Error: retry test timed out after 120s',
+  ],
+  'pane-6': [
+    '● Read src/cart/summary.tsx (88 lines)',
+    '● Edit src/cart/summary.tsx',
+    '  + <Totals subtotal={subtotal} shipping={shipping} />',
+    '● Bash npx vitest run src/cart',
+    '  ✓ src/cart/summary.test.tsx (6 tests) 233ms',
+    '',
+    '╭──────────────────────────────────────────────────────────╮',
+    '│ >                                                        │',
+    '╰──────────────────────────────────────────────────────────╯',
+  ],
+  'pane-session-7': [
+    '● Bash npx playwright test login --repeat-each 20',
+    '  Running 20 tests using 2 workers',
+    '  ✓ 18 passed',
+    '  ✘ 2 flaked on the lockout notice',
+    '',
+    '✻ Narrowing the flake to the clock mock…',
+    '',
+    '╭──────────────────────────────────────────────────────────╮',
+    '│ >                                                        │',
+    '╰──────────────────────────────────────────────────────────╯',
+  ],
+  // The kept-awake Coordinator's Claude Code (demo-roles.ts): its role page shows this as its terminal.
+  'pane-role-coordinator-1a2b3c4d': [
+    '✻ Claude Code',
+    '  Opus · ~/demo/repo-a (read-only checkout)',
+    '',
+    '> [sambl msg-demo-routed, routed from plan:run-211] POST /cases/:id/notes returns 400',
+    '  The Tailwind v4 code rejects the new note shape.',
+    '',
+    '● Bash sambl plan status --run run-213',
+    '  Endpoint sweep: step 2 of 4 running (mocks the note shape for now)',
+    '● Bash sambl brief ask --title "Bug report from Endpoint sweep → new plan?"',
+    '  brief-demo-role-bug raised for you',
+    '',
+    '● Run-211 is archived, so nobody owns this bug: asked you whether it gets',
+    '  its own plan or a step in Endpoint sweep. Saved state v23:',
+    '  + Decision: Bug in Tailwind v4 code → asked you',
+    '',
+    '╭──────────────────────────────────────────────────────────╮',
+    '│ >                                                        │',
+    '╰──────────────────────────────────────────────────────────╯',
+    '  ? for shortcuts                       Waiting for messages',
+  ],
+  'pane-session-8': [
+    'C:\\demo\\repo-b> git status',
+    'On branch main',
+    'nothing to commit, working tree clean',
+    'C:\\demo\\repo-b> ',
+  ],
+};
+
+export function demoScreen(paneId: string): string | undefined {
+  const lines = SCREENS[paneId];
+  return lines ? lines.join('\n') : undefined;
+}

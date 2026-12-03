@@ -1,0 +1,378 @@
+/*
+ * Briefs (v4, docs/mockups/v4/src/briefs.css): one card frame whose body
+ * adapts, and the needs-you inbox as two panes. Built on tokens.css and the
+ * shared primitives in app.css (.btn, .ib, .kbd, .chip, .lrow, .sec-head,
+ * .mono, .done-mark). Colour only as small marks: blocking is an amber "!"
+ * and a 2 px left rule, soon an amber dot, fyi a quiet "i". Mobile-first:
+ * 44 px tap targets on touch, nothing hover-only; a fine pointer tightens to
+ * 28 px rows.
+ */
+
+/* ---------- The card frame ---------- */
+.brief-card { --tap: 44px; container: brief / inline-size; position: relative; display: flex; flex-direction: column; gap: 8px; min-width: 0; padding: 9px 12px 10px 13px; border-radius: var(--r-l); background: var(--bg-1); box-shadow: inset 0 0 0 1px var(--line-3); color: var(--text); outline: none; }
+.brief-card.u-blocking { box-shadow: inset 2px 0 0 var(--want), inset 0 0 0 1px var(--line-3); }
+.brief-card.u-soon { box-shadow: inset 2px 0 0 rgba(224, 168, 79, .35), inset 0 0 0 1px var(--line-3); }
+.brief-card.u-fyi { gap: 6px; padding-top: 7px; padding-bottom: 8px; }
+.brief-card:focus-visible, .brief-card:focus { box-shadow: inset 0 0 0 1px var(--text-2); }
+.brief-card.u-blocking:focus { box-shadow: inset 2px 0 0 var(--want), inset 0 0 0 1px var(--text-2); }
+.brief-card.u-soon:focus { box-shadow: inset 2px 0 0 rgba(224, 168, 79, .35), inset 0 0 0 1px var(--text-2); }
+/* Answered, expired, withdrawn, dismissed: a quiet frame. */
+.brief-card[data-status='answered'], .brief-card[data-status='withdrawn'], .brief-card[data-status='expired'], .brief-card[data-status='dismissed'], .brief-card.brief-departed { box-shadow: inset 0 0 0 1px var(--line); background: transparent; gap: 4px; padding-top: 6px; padding-bottom: 7px; }
+.brief-card[data-status='expired'] .brief-title, .brief-card[data-status='withdrawn'] .brief-title { color: var(--dim); text-decoration: line-through; text-decoration-color: rgba(255, 255, 255, .25); }
+.brief-card[data-desk] .brief-title { color: var(--sec); }
+
+/* Header: urgency mark · kind · who · plan · step … due · age */
+.brief-meta, .brief-slim-head { display: flex; align-items: center; gap: 8px; min-height: 18px; margin: 0; color: var(--faint); font-size: var(--text-sm); min-width: 0; }
+.brief-meta .grow { flex: 1; min-width: 4px; }
+/* The urgency mark is a StatusMark (amber need mark, the grey ring for an FYI). */
+.brief-urgency { flex: none; }
+.bc-k { flex: none; color: var(--dim); font-size: var(--text-sm); }
+.brief-who { display: inline-flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.brief-who .bc-from { color: var(--sec); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.bc-w { display: inline-flex; align-items: center; gap: 4px; color: var(--dim); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.brief-who .bc-w::before { flex: none; color: var(--faint); content: '·'; }
+.bc-link { padding: 0 2px; margin: 0 -2px; border: 0; border-radius: var(--r-xs); background: none; color: var(--dim); font-size: var(--text-sm); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 180px; }
+.bc-link:hover { color: var(--text); text-decoration: underline; text-underline-offset: 2px; }
+.bc-age, .bc-to { flex: none; color: var(--dim); font-size: var(--text-sm); }
+.bc-to { color: var(--sec); }
+.brief-desk { flex: none; height: 16px; padding: 0 5px; border-radius: var(--r-xs); box-shadow: inset 0 0 0 1px var(--line-3); color: var(--dim); font-size: var(--text-xs); line-height: 16px; }
+.brief-title { margin: 0; font: 500 13.5px/1.35 var(--sans); color: var(--text); overflow-wrap: anywhere; }
+.brief-card.u-fyi .brief-title { font-size: var(--text-md); }
+
+/* The escalation trail: Worker 4 → Orchestrator → You; E opens the times. */
+.bc-trail { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: var(--text-sm); color: var(--dim); }
+.bc-hop { display: inline-flex; align-items: center; gap: 5px; }
+.bc-hop .ar { color: var(--faint); }
+.bc-hop.me { color: var(--text-2); font-weight: 500; }
+.bc-trail time { color: var(--faint); font-size: var(--text-xs); }
+.brief-escalation { display: grid; gap: 2px; margin: 0; padding: 5px 9px; border-left: 2px solid var(--line-4); background: var(--hov); color: var(--sec); font-size: var(--text-sm); }
+.brief-escalation cite { color: var(--text-2); font-style: normal; font-weight: 500; }
+
+/* Body */
+.brief-blocks { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.brief-card .md { font-size: 12.5px; line-height: 1.55; color: var(--sec); overflow-wrap: anywhere; }
+.brief-card .md strong, .brief-card .md b { color: var(--text-2); font-weight: 500; }
+.brief-card .md code, .brief-card code { font: 12px var(--mono); color: var(--text-2); }
+
+/* Choices: 28 px rows, a number key, the label, the hint, "rec" at the end. */
+.brief-choices { display: flex; flex-direction: column; gap: 3px; }
+.brief-choice { display: flex; align-items: center; gap: 8px; width: 100%; min-height: var(--tap); padding: 3px 8px 3px 5px; border: 0; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line); background: transparent; color: var(--text-2); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; min-width: 0; }
+.brief-choice:hover:not(:disabled) { background: var(--hov-2); box-shadow: inset 0 0 0 1px var(--line-3); }
+.brief-choice[aria-pressed='true'] { box-shadow: inset 0 0 0 1px var(--text-2); background: var(--bg-2); color: var(--text); }
+.brief-choice:disabled { cursor: default; opacity: .6; }
+.brief-choice.neg { color: var(--sec); }
+.brief-choice-n { flex: none; }
+.brief-choice-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1; }
+.brief-choice-label { color: var(--text); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.brief-choice-desc { color: var(--faint); font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.brief-rec-badge { margin-left: auto; flex: none; color: var(--faint); font-size: var(--text-sm); }
+.brief-choice[aria-pressed='true'] .brief-rec-badge, .brief-choice.rec:hover .brief-rec-badge { color: var(--sec); }
+.brief-rec { color: inherit; opacity: .7; font-weight: 500; }
+@media (pointer: coarse) { .brief-choice-n { display: none; } .brief-choice-text { flex-wrap: wrap; } .brief-choice-label, .brief-choice-desc { white-space: normal; } }
+
+/* Text answer */
+.brief-text { display: grid; gap: 4px; font-size: var(--text-sm); color: var(--faint); }
+.brief-text textarea { width: 100%; min-height: var(--tap); padding: 6px 9px; border: 0; border-radius: var(--r-s); background: var(--bg); box-shadow: inset 0 0 0 1px var(--input); color: var(--text); font: inherit; font-size: 16px; line-height: 1.4; resize: vertical; box-sizing: border-box; outline: none; }
+.brief-text textarea:focus { box-shadow: inset 0 0 0 1px var(--text-2); }
+@media (pointer: fine) { .brief-text textarea { font-size: 12.5px; } }
+
+/* Checklist: the same rows, a box that fills when checked. */
+.brief-checklist { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; border: 0; }
+.brief-check { display: flex; align-items: center; gap: 8px; min-height: var(--tap); padding: 3px 8px 3px 5px; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line); font-size: 12.5px; color: var(--sec); cursor: pointer; }
+.brief-check:hover { background: var(--hov-2); box-shadow: inset 0 0 0 1px var(--line-3); }
+.brief-check[data-checked] { color: var(--text); }
+.brief-check[data-checked] .brief-check-label { font-weight: 500; }
+.brief-check input { width: 14px; height: 14px; flex: none; margin: 0; accent-color: var(--text-2); }
+.brief-checklist:disabled .brief-check { cursor: default; opacity: .6; }
+
+/* A permission prompt: tool, the rule "Always allow" adds, and that the terminal shows the same prompt. */
+.bperm { display: flex; flex-direction: column; gap: 4px; font-size: var(--text-sm); color: var(--sec); }
+.bperm p { margin: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; }
+.bp-tool .mono { color: var(--text-2); }
+.bperm .faint { color: var(--faint); }
+.bp-rule { color: var(--faint); }
+
+/* Diff: collapsed; inside, only the block scrolls sideways. */
+.brief-diff { min-width: 0; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
+.brief-diff summary { display: flex; align-items: center; gap: 6px; min-height: var(--tap); padding: 0 8px; cursor: pointer; font-size: var(--text-sm); color: var(--sec); list-style: none; }
+.brief-diff summary::-webkit-details-marker { display: none; }
+.brief-diff summary:hover { background: var(--hov-2); }
+.brief-diff .chev { color: var(--faint); transition: transform var(--fast) var(--ease); display: inline-block; width: 8px; }
+.brief-diff[open] .chev { transform: rotate(90deg); }
+.brief-diff-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); }
+.brief-diff .grow { flex: 1; }
+.brief-diff-stat ins { color: var(--add); text-decoration: none; }
+.brief-diff-stat del { color: var(--del); text-decoration: none; }
+.brief-diff pre { max-height: 60vh; margin: 0; padding: 4px 0; overflow: auto; border-top: 1px solid var(--line); background: var(--bg); font: 11.5px/1.6 var(--mono); color: #a3a4aa; }
+.dl { display: block; min-width: max-content; padding: 0 10px; white-space: pre; }
+.dl-add { background: rgba(121, 180, 143, .07); color: #a9cdb6; }
+.dl-del { background: rgba(229, 100, 91, .07); color: #e0aaa5; }
+.dl-hunk { color: var(--faint); }
+.dl-meta { color: var(--faint); }
+
+/* Images: a thumbnail (16:10 at most 280 px wide), a full-screen lightbox with the file name. */
+.brief-image { display: block; max-width: 280px; padding: 0; border: 0; border-radius: var(--r-s); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line-3); overflow: hidden; cursor: zoom-in; }
+.brief-image:hover { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .3); }
+.brief-image img { display: block; max-width: 100%; max-height: 320px; }
+.brief-zoom { position: fixed; z-index: 80; inset: 0; display: flex; flex-direction: column; overflow: hidden; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: rgba(6, 6, 7, .92); cursor: zoom-out; }
+.brief-zoom-bar { display: flex; align-items: center; gap: 12px; flex: none; height: 40px; padding: 0 10px 0 16px; border-bottom: 1px solid var(--line); font-size: 12.5px; color: var(--dim); cursor: default; }
+.brief-zoom-cap { flex: none; color: var(--sec); white-space: nowrap; }
+.brief-zoom-path { font: 12px var(--mono); color: var(--faint); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brief-zoom-bar .grow { flex: 1; }
+.brief-zoom-keys { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-sm); color: var(--faint); }
+.brief-zoom img { flex: 1; min-height: 0; margin: 24px auto; max-width: min(1100px, 92vw); max-height: calc(100% - 88px); object-fit: contain; box-shadow: 0 0 0 1px var(--line-3); cursor: default; }
+.brief-zoom-close { width: var(--tap, 44px); height: var(--tap, 44px); }
+.brief-artifact { margin: 0; color: var(--dim); font-size: var(--text-sm); overflow-wrap: anywhere; }
+
+/* Mermaid: rendered to SVG with pan and zoom; the source under it. */
+.brief-mermaid { margin: 0; min-width: 0; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line); background: var(--bg); padding: 8px 8px 4px; }
+.brief-mermaid pre { overflow-x: auto; margin: 0; padding: 4px 2px; font: 11.5px/1.5 var(--mono); color: var(--sec); }
+.brief-pan { height: 260px; overflow: hidden; border-radius: var(--r-s); cursor: grab; touch-action: none; }
+.brief-pan:active { cursor: grabbing; }
+.brief-pan-inner { transform-origin: 0 0; padding: 4px; }
+.brief-pan-inner svg { max-width: 100%; height: auto; }
+.brief-pan-tools { display: flex; gap: 4px; margin-top: 4px; }
+
+/* Table */
+.brief-table { max-width: 100%; overflow-x: auto; }
+.brief-table table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+.brief-table th, .brief-table td { padding: 3px 6px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; color: var(--text-2); }
+.brief-table th { color: var(--faint); font-weight: 500; border-bottom-color: var(--line-3); }
+.brief-table td:first-child { color: var(--sec); }
+.brief-table td.num, .brief-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Html: a sandboxed frame. */
+.brief-html iframe { display: block; width: 100%; min-height: 160px; border: 0; border-radius: var(--r-s); box-shadow: inset 0 0 0 1px var(--line-3); background: #fff; }
+
+/* Footer: key hints · quick replies … quiet icons · typed actions · the primary button */
+.brief-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.brief-actions .grow { flex: 1; min-width: 0; }
+.bc-keys { display: inline-flex; align-items: center; gap: 4px; font-size: var(--text-sm); color: var(--faint); white-space: nowrap; overflow: hidden; }
+.bc-keys .kbd { height: 15px; min-width: 15px; font-size: 10.5px; }
+.bc-quiet { display: inline-flex; align-items: center; gap: 2px; }
+.bc-quiet .ib { width: 24px; height: 24px; color: var(--faint); }
+.bc-quiet .ib:hover:not(:disabled) { color: var(--text); }
+.bc-quiet .ib[aria-pressed='true'] { color: var(--text); background: var(--sel); }
+.brief-quick { display: inline-flex; flex-wrap: wrap; gap: 2px; }
+.btn.brief-btn .kbd { margin-left: 4px; }
+.brief-btn .brief-rec { font-weight: 400; }
+/* Long action labels (custom actions) wrap inside a narrow panel instead of running past its edge. */
+.brief-actions .btn.brief-btn { height: auto; min-height: var(--btn-h); white-space: normal; text-align: left; }
+.brief-outcome { margin: 0; display: flex; align-items: center; gap: 6px; color: var(--sec); font-size: 12.5px; overflow-wrap: anywhere; }
+.brief-note { margin: 0; color: var(--dim); font-size: var(--text-sm); }
+.brief-error { margin: 0; color: var(--bad); font-size: var(--text-sm); overflow-wrap: anywhere; }
+@media (pointer: coarse) {
+  .brief-card { touch-action: pan-y; }
+  .bc-keys { display: none; }
+  .bc-quiet .ib, .brief-actions .btn.sm { min-height: 36px; height: auto; }
+  .bc-quiet .ib { width: 36px; }
+  .brief-actions .btn.brief-btn { min-height: 36px; height: auto; padding: 6px 12px; white-space: normal; }
+}
+/* Desktop: 28 px rows. */
+@media (pointer: fine) and (min-width: 481px) { .brief-card { --tap: 28px; } }
+.brief-card[data-swiping] { transition: none; touch-action: pan-y; }
+
+/* ---------- Compact (the Plan view's step rows and callout, a pane's banner, the Overview strip) ---------- */
+.brief-card.compact { gap: 6px; padding: 7px 10px 8px 11px; }
+.brief-card.compact .brief-title { font-size: var(--text-md); }
+.brief-card.compact .brief-choice, .brief-card.compact .brief-check, .brief-card.compact .md { font-size: var(--text-sm); }
+.brief-card.compact .brief-choice-desc { font-size: var(--text-xs); }
+.brief-toggle-slot { display: contents; }
+.brief-card.compact .brief-details { display: flex; flex-direction: column; gap: 8px; min-width: 0; max-height: min(360px, 55vh); overflow: auto; overscroll-behavior: contain; padding-top: 6px; border-top: 1px solid var(--line); }
+.brief-details:focus-visible { outline: 1px solid var(--focus); outline-offset: 1px; }
+.brief-card.compact .brief-pan { height: 200px; }
+.brief-card.compact .brief-diff pre { max-height: 220px; }
+.brief-card.compact .brief-image img { max-height: 180px; }
+.brief-card.compact .brief-html iframe { height: 200px; max-height: 200px; }
+.brief-card.compact .md pre { max-height: 200px; }
+.brief-card.strip { background: var(--bg); }
+.brief-card.strip .brief-choices { flex-direction: row; flex-wrap: wrap; }
+.brief-card.strip .brief-choice { width: auto; flex: 1 1 auto; }
+
+/* Slim: a step row's (and the callout's) brief, lined up with the need rows beside it. */
+.brief-card.slim { gap: 5px; padding: 5px 6px 6px 9px; border-radius: var(--r-s); background: var(--hov); box-shadow: inset 2px 0 0 var(--want); }
+.brief-card.slim.u-blocking { box-shadow: inset 2px 0 0 var(--want); }
+.brief-card.slim.u-soon { box-shadow: inset 2px 0 0 rgba(224, 168, 79, .35); }
+.brief-card.slim.u-fyi { box-shadow: inset 2px 0 0 var(--line-4); }
+.brief-card.slim[data-status='answered'], .brief-card.slim[data-status='withdrawn'], .brief-card.slim[data-status='expired'], .brief-card.slim.brief-departed { box-shadow: inset 2px 0 0 var(--line-3); background: var(--hov); }
+.brief-slim-head { align-items: flex-start; gap: 6px; }
+.brief-slim-head .brief-urgency { margin-top: 3px; }
+.brief-slim-line { flex: 1; min-width: 0; margin: 0; font-size: var(--text-md); line-height: 1.4; overflow-wrap: anywhere; }
+.brief-card.slim .brief-title { display: inline; font-size: var(--text-md); font-weight: 500; line-height: inherit; }
+.brief-slim-meta { color: var(--faint); font-size: var(--text-xs); }
+.brief-slim-meta .brief-desk { padding: 0 4px; height: 14px; line-height: 14px; }
+.brief-card.slim .brief-escalation { padding: 3px 8px; }
+.brief-card.slim .brief-text { gap: 2px; }
+.brief-card.slim .brief-actions { gap: 4px; }
+.need-inline-brief { margin: 0; }
+
+/* ---------- The inbox: list left (28 px rows), the selected card right ---------- */
+.brief-inbox { display: flex; flex-direction: column; min-height: 0; flex: 1; overflow: hidden; }
+.brief-split { display: grid; grid-template-columns: 290px minmax(0, 1fr); flex: 1; min-height: 0; }
+.ib-list { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow: auto; padding: 8px; border-right: 1px solid var(--line); }
+.ib-list > * { flex: none; }
+.ib-list .sec-head { margin: 8px 6px 2px; }
+.ib-list .sec-head:first-child { margin-top: 0; }
+.ib-list ul { display: contents; }
+.ib-list li { list-style: none; }
+.ib-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: var(--row); padding: 0 8px 0 6px; border: 0; border-radius: var(--r-s); background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; position: relative; }
+.ib-row:hover { background: var(--hov-2); }
+.ib-row[aria-selected='true'] { background: var(--sel); box-shadow: inset 2px 0 0 var(--text-2); }
+.ib-row:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.ib-row .tt { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 6px; overflow: hidden; }
+.ib-row .tt b { font-weight: 500; font-size: var(--text-md); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.ib-row .tt small { color: var(--dim); font-size: var(--text-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: none; max-width: 45%; }
+.ib-row .age { flex: none; min-width: 26px; text-align: right; color: var(--dim); font-size: var(--text-sm); }
+.ib-row.update .tt b { font-weight: 400; color: var(--sec); }
+.ib-row.update .brief-urgency { stroke: var(--faint); }
+.ib-row.update .brief-urgency .dotc { fill: var(--faint); }
+.ib-row[data-leaving] { opacity: .5; }
+.ib-detail { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: auto; padding: 12px 14px 16px; background: var(--bg-1); }
+.ib-detail > .brief-card, .ib-detail > .need-card { flex: none; }
+.ib-detail > .brief-card { background: transparent; box-shadow: none; padding: 4px 4px 8px; gap: 10px; }
+.ib-detail > .brief-card.u-blocking, .ib-detail > .brief-card.u-soon { box-shadow: none; }
+.ib-detail > .brief-card:focus, .ib-detail > .brief-card.u-blocking:focus, .ib-detail > .brief-card.u-soon:focus { box-shadow: none; }
+.ib-detail > .brief-card:focus-visible { box-shadow: inset 0 0 0 1px var(--line-3); }
+.ib-detail > .brief-card .brief-title { font: 500 15px/1.35 var(--sans); }
+.ib-empty { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 6px; color: var(--faint); font-size: var(--text-sm); }
+.ib-empty b { color: var(--text-2); font-weight: 500; }
+.ib-back { align-self: flex-start; margin-bottom: 6px; }
+.brief-updates-clear { margin-left: auto; }
+.hc-drawer-empty { margin: 0; padding: 8px; color: var(--faint); font-size: var(--text-sm); }
+
+/* History at the end of the list: answered, withdrawn and expired briefs, one line each; Restore when it applies. */
+.brief-history { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 4px; }
+.brief-history summary { display: flex; align-items: center; min-height: var(--row); padding: 0 6px; color: var(--dim); font-size: var(--text-sm); font-weight: 500; cursor: pointer; list-style: none; border-radius: var(--r-s); }
+.brief-history summary::-webkit-details-marker { display: none; }
+.brief-history summary:hover { background: var(--hov-2); }
+.brief-history ul { display: flex; flex-direction: column; gap: 2px; margin: 2px 0 0; padding: 0; list-style: none; }
+.brief-history-row { display: grid; gap: 1px; padding: 4px 8px; border-radius: var(--r-s); font-size: var(--text-sm); }
+.brief-history-row:hover { background: var(--hov); }
+.brief-history-row b { font-weight: 500; color: var(--sec); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brief-history-row span { color: var(--dim); overflow-wrap: anywhere; }
+.brief-history-row[data-elsewhere] span { color: var(--sec); }
+.brief-history-row .brief-restore { justify-self: start; margin-top: 2px; }
+
+/* A need without a brief (a proposed or failed step, a held lease, a stalled worker, a daemon item) in the same frame. */
+.ib-detail .need-card, .brief-group .need-card { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 4px 4px 8px; background: transparent; }
+.ib-detail .need-card::before, .brief-group .need-card::before { display: none; }
+.ib-detail .need-top { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--faint); font-size: var(--text-sm); }
+.ib-detail .need-kind { color: var(--dim); font: 500 var(--text-sm) var(--mono); }
+.ib-detail .need-card.failed .need-kind { color: var(--bad); }
+.ib-detail .need-top time { margin-left: auto; font: var(--text-sm) var(--mono); color: var(--dim); }
+.ib-detail .need-title { white-space: normal; font: 500 15px/1.35 var(--sans); }
+.ib-detail .need-reason, .ib-detail .need-quote { font-size: 12.5px; line-height: 1.55; color: var(--sec); }
+.ib-detail .need-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.ib-detail .attn-detail { background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
+
+/* Narrow (a phone, the drawer below 700 px): the list, then the selected card with Back. */
+@media (max-width: 699px) {
+  .brief-split { grid-template-columns: minmax(0, 1fr); }
+  .brief-split[data-pane='list'] .ib-detail { display: none; }
+  .brief-split[data-pane='card'] .ib-list { display: none; }
+  .ib-list { border-right: 0; padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); }
+  .ib-row { min-height: 44px; }
+  .ib-detail { padding: 8px 10px calc(12px + env(safe-area-inset-bottom)); }
+  .needs-drawer { padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); box-sizing: border-box; }
+  .needs-drawer .drawer-head .ib { width: 44px; height: 44px; }
+}
+/* The drawer itself is wide enough for two panes. */
+.drawer.needs-drawer { width: min(900px, 96vw); }
+.needs-drawer .drawer-head .kbd-hint { display: inline-flex; align-items: center; gap: 2px; margin-right: 6px; opacity: .8; }
+.needs-drawer .drawer-head .kbd-hint .kbd { height: 17px; min-width: 17px; font-size: 10.5px; }
+
+@media (max-width: 480px) {
+  .brief-card { padding: 9px 10px 10px 11px; }
+}
+/* A narrow card in a wide window (the Plan view's panel, 300-560 px): stacked like on a phone. */
+@container brief (max-width: 360px) {
+  .brief-choice-text { flex-wrap: wrap; }
+  .brief-choice-label, .brief-choice-desc { white-space: normal; }
+  .bc-keys { display: none; }
+}
+
+/* Urgency on needs-you badges and the pill: amber marks only, nothing red. */
+.badge.need[data-urgency='fyi'] { color: var(--dim); border-color: var(--line); background: transparent; }
+button.badge.need { font: inherit; cursor: pointer; }
+button.badge.need:hover { filter: brightness(1.15); }
+.badge.update { color: var(--faint); border-color: var(--line); background: transparent; }
+.sfoot-ib .badge.need, .sfoot-ib .badge.update { position: absolute; top: 1px; right: 1px; min-height: 14px; padding: 0 4px; font-size: 9.5px; pointer-events: none; }
+.sfoot-ib { position: relative; }
+
+/* A pane's open brief: one line over its terminal; More opens its compact card in place. */
+.pane-brief { flex: none; display: flex; flex-direction: column; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--bg-1); box-shadow: inset 2px 0 0 rgba(224, 168, 79, .35); }
+.pane-brief[data-urgency='blocking'] { box-shadow: inset 2px 0 0 var(--want); }
+.pane-brief[data-urgency='fyi'] { box-shadow: none; }
+.pane-brief-line { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 28px; }
+.pane-brief-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); font-weight: 500; }
+.pane-brief-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.pane-brief-note, .pane-brief-error { color: var(--dim); font-size: var(--text-sm); }
+.pane-brief-error { color: var(--bad); max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-brief-cards { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow: auto; }
+
+/* The Plan view's orchestrator: briefs it handed over, with its note. */
+.orch-escalated { display: flex; flex-direction: column; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.orch-escalated-head { margin: 0; color: var(--dim); font-size: var(--text-sm); font-weight: 500; }
+
+/* Settings: quiet hours. */
+.quiet-hours-times { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; color: var(--dim); font-size: var(--text-sm); }
+.quiet-hours-times input { margin-left: 6px; }
+
+/* Dismiss without answering: a quiet icon (the pane banner's line has its own). */
+.brief-dismiss:hover:not(:disabled) { color: var(--text); background: var(--hov-2); }
+@media (pointer: coarse) { .pane-brief-line .brief-dismiss { width: 36px; height: 36px; } }
+
+/* A brief that was answered or dismissed: one line saying so, then the row collapses (use-leaving). */
+.brief-departed-note { color: var(--text); font-weight: 500; }
+.brief-departed[data-here] .brief-departed-note .done-mark { color: var(--ok); }
+.brief-departed .done-mark { color: var(--dim); }
+.leave-row { display: grid; grid-template-rows: 1fr; opacity: 1; transform: none;
+  transition: grid-template-rows var(--leave-ms, 160ms) var(--ease), opacity var(--leave-ms, 160ms) var(--ease), transform var(--leave-ms, 160ms) var(--ease), margin var(--leave-ms, 160ms) var(--ease); }
+.leave-row > .leave-inner { min-height: 0; min-width: 0; }
+.leave-row[data-leave='leaving'] { grid-template-rows: 0fr; opacity: 0; transform: translateX(10px); pointer-events: none; }
+.leave-row[data-leave='leaving'] > .leave-inner { overflow: hidden; }
+.leave-row:focus-visible { outline: 1px solid var(--focus); outline-offset: 1px; border-radius: var(--r-s); }
+/* Same card, new content: a waiting agent replied and stopped again. */
+.leave-row[data-updated] .brief-card, .leave-row[data-updated] .ib-row { animation: brief-updated var(--slow) var(--ease); }
+@keyframes brief-updated { from { box-shadow: inset 0 0 0 1px var(--text-2); } to { box-shadow: inset 0 0 0 1px transparent; } }
+@media (prefers-reduced-motion: reduce) {
+  .leave-row { transition: none; }
+  .leave-row[data-leave='leaving'] { transform: none; }
+  .leave-row[data-updated] .brief-card { animation: none; outline: 1px solid var(--line-4); }
+}
+.brief-updates-head { display: flex; align-items: center; gap: 8px; }
+.brief-updates-head h3 { margin: 0; font: inherit; color: inherit; display: inline-flex; gap: 6px; align-items: baseline; }
+.ib-detail-row { display: block; }
+.ib-detail-row[data-leave='leaving'] { transform: none; }
+
+/* ---- Full cards (the inbox's reading pane, the Plan view's reading sheet), v6 docs/mockups/v6/04-brief.html:
+   choices as numbered rows, not boxes; the recommended one a small muted word after its label. ---- */
+.brief-card:not(.compact) .brief-choices { gap: 0; margin: 0 -12px; }
+.brief-card:not(.compact) .brief-choice { align-items: flex-start; gap: 12px; padding: 9px 12px; border-radius: var(--r); background: none; box-shadow: none; font-size: var(--text-md); }
+.brief-card:not(.compact) .brief-choice:hover:not(:disabled) { background: var(--hov-2); box-shadow: none; }
+.brief-card:not(.compact) .brief-choice[aria-pressed='true'] { background: var(--sel); box-shadow: none; }
+.brief-card:not(.compact) .brief-choice:focus-visible { box-shadow: inset 0 0 0 1px var(--focus); }
+.brief-card:not(.compact) .brief-choice-n { display: grid; place-items: center; width: 18px; min-width: 18px; height: 18px; margin-top: 1px; padding: 0; border: 1px solid var(--line-3); border-radius: var(--r-xs); background: none; box-shadow: none; color: var(--dim); font: 500 var(--text-xs)/1 var(--sans); }
+.brief-card:not(.compact) .brief-choice[aria-pressed='true'] .brief-choice-n { border-color: var(--accent-line); color: var(--text); }
+.brief-card:not(.compact) .brief-choice-text { display: block; }
+.brief-card:not(.compact) .brief-choice-label { white-space: normal; }
+.brief-card:not(.compact) .brief-choice .brief-rec-badge { margin: 0 0 0 4px; color: var(--faint); font-size: var(--text-xs); font-weight: 400; }
+.brief-card:not(.compact) .brief-choice-desc { display: block; margin-top: 2px; color: var(--dim); font-size: var(--text-sm); white-space: normal; }
+
+/* ---- The reading sheet's card (BriefCard variant "sheet"): the sheet is its surface; the title a step larger,
+   the context in the third grey, an optional note, and the footer a bar at the sheet's bottom: key hints, then
+   Dismiss (quiet) and the one primary Send answer. ---- */
+.wide-sheet .brief-card.sheet, .wide-sheet .brief-card.sheet:focus, .wide-sheet .brief-card.sheet:focus-visible { padding: 0; background: none; box-shadow: none; outline: none; gap: 10px; }
+/* The sheet's head names the kind with its mark: the card's meta line keeps who asked, where and when. */
+.brief-card.sheet .bc-h > .brief-urgency, .brief-card.sheet .bc-h > .bc-k { display: none; }
+.brief-card.sheet .brief-title { font: 500 16px/1.35 var(--sans); letter-spacing: -0.012em; }
+.brief-card.sheet .md { color: var(--dim); font-size: var(--text-md); line-height: 1.55; }
+.brief-card.sheet .brief-note-field { margin: 2px 0 6px; }
+.brief-card.sheet .brief-note-field .brief-text-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.brief-card.sheet .brief-text textarea { min-height: 60px; padding: 9px 12px; background: transparent; box-shadow: inset 0 0 0 1px var(--line-2); font-size: var(--text-md); }
+.brief-card.sheet .brief-text textarea:focus { box-shadow: inset 0 0 0 1px var(--line-4); }
+.brief-card.sheet .bc-f { position: sticky; z-index: 1; bottom: 0; flex-wrap: nowrap; gap: 12px; min-height: 54px; margin: 4px -20px 0; padding: 0 16px; border-top: 1px solid var(--line); background: var(--bg-2); }
+.brief-card.sheet .bc-keys { gap: 5px; }
+.brief-card.sheet .brief-actions .btn.brief-btn, .brief-card.sheet .brief-dismiss { height: var(--btn-h); min-height: 0; padding: 0 12px; white-space: nowrap; }
+.brief-card.sheet .btn.ghost.brief-dismiss { color: var(--dim); }
+.brief-card.sheet .btn.ghost.brief-dismiss:hover:not(:disabled) { color: var(--text); background: var(--hov-2); }

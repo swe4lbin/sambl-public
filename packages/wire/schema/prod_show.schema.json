@@ -1,0 +1,221 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ProdCheck": {
+      "description": "A named production command the user added.",
+      "properties": {
+        "added_at": {
+          "default": "",
+          "description": "Epoch ms.",
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "repo": {
+          "description": "The repo it runs in (and, for a release command, whose step it belongs to); `None`: the workspace root, and a release command runs once for the whole release (pre-push before the first repo, deploy and post-push after the last).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout_secs": {
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "when": {
+          "$ref": "#/definitions/ProdWhen"
+        },
+        "write_confirmed": {
+          "description": "The user confirmed a command the lint reads as a write.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "command",
+        "name",
+        "timeout_secs",
+        "when"
+      ],
+      "type": "object"
+    },
+    "ProdRepo": {
+      "description": "A repo a release pushes to: a pinned SHA goes to `origin/<release_branch>`, fast-forward only, repos in `order`.",
+      "properties": {
+        "order": {
+          "default": 0,
+          "description": "Lower pushes first; equal orders keep the order they were added in.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "release_branch": {
+          "type": "string"
+        },
+        "repo": {
+          "default": "",
+          "description": "Path below the workspace root; empty for a single-repo workspace.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "release_branch"
+      ],
+      "type": "object"
+    },
+    "ProdRun": {
+      "description": "One run of a named production command (`ProdCommandRan`).",
+      "properties": {
+        "at": {
+          "description": "Epoch ms it started.",
+          "type": "string"
+        },
+        "brief_id": {
+          "description": "The release brief whose Push ran it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "by": {
+          "description": "\"user\", or the agent that asked (a role's or orchestrator's).",
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "Why it failed, when it did (\"timed out after 5 min\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exit_code": {
+          "description": "`None` when it did not exit by itself (timed out, could not start).",
+          "format": "int32",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "log": {
+          "description": "The log file under the data folder: the output is only there.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "when": {
+          "$ref": "#/definitions/ProdWhen"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "by",
+        "command",
+        "duration_ms",
+        "log",
+        "name",
+        "when",
+        "workspace_id"
+      ],
+      "type": "object"
+    },
+    "ProdWhen": {
+      "description": "When a named production command runs.",
+      "oneOf": [
+        {
+          "description": "A read-only check the user, the workspace's roles and orchestrators run by name (`sambl prod check run`).",
+          "enum": [
+            "read"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Before a release pushes (its repo's, or every release's without one).",
+          "enum": [
+            "pre-push"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "After the push, the deploy itself (when CI does not deploy).",
+          "enum": [
+            "deploy"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "After the push and deploy: `gh run watch`, a health URL.",
+          "enum": [
+            "post-push"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ProductionConfig": {
+      "description": "A workspace's production config (`WorkspaceSettings::production`).",
+      "properties": {
+        "checks": {
+          "items": {
+            "$ref": "#/definitions/ProdCheck"
+          },
+          "type": "array"
+        },
+        "repos": {
+          "items": {
+            "$ref": "#/definitions/ProdRepo"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "description": "`sambl workspace prod show`: the config and each command's last run.",
+  "properties": {
+    "config": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ProductionConfig"
+        }
+      ],
+      "default": {}
+    },
+    "last_runs": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/ProdRun"
+      },
+      "type": "array"
+    },
+    "workspace_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "workspace_id"
+  ],
+  "title": "ProdShow",
+  "type": "object"
+}

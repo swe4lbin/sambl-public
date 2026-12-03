@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "`RemoteCheck`: `<public url>/remote/whoami` fetched without a token.",
+  "properties": {
+    "message": {
+      "type": "string"
+    },
+    "ok": {
+      "description": "It answered 401: the proxy reaches the remote listener.",
+      "type": "boolean"
+    },
+    "status": {
+      "format": "uint16",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "url": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "message",
+    "ok",
+    "url"
+  ],
+  "title": "RemoteCheckResult",
+  "type": "object"
+}
