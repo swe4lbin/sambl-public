@@ -56,7 +56,7 @@ export function PlanBriefSheet({ runId, briefId, onSelect, onClose, style }: {
 }) {
   const briefs = usePool((s) => s.briefs);
   const runs = usePool((s) => s.runs);
-  const open = useMemo(() => splitPlanBriefs(planBriefsOf(briefs, runs, runId), Date.now()).open, [briefs, runs, runId]);
+  const open = useMemo(() => splitPlanBriefs(planBriefsOf(briefs, runs, runId)).open, [briefs, runs, runId]);
   const brief = briefs.find((candidate) => candidate.id === briefId);
   const at = open.findIndex((candidate) => candidate.id === briefId);
   // Answered here, the brief leaves the open list: J goes on to the one that took its place.

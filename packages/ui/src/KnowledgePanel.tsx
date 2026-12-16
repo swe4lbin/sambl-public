@@ -6,7 +6,7 @@ import { stagesForRun } from './plan-status';
 import {
   KNOWLEDGE_BODY_MAX, KNOWLEDGE_TITLE_MAX, KNOWLEDGE_WORKER_CAP, RISKY_LEVELS, SECTION_HINT, SECTION_LABEL, SECTION_ORDER, TEST_COMMAND_LISTS,
   anchorGroups, authorLabel, byPlanFilter, charCount, commandLines, compactCommands, draftProblem, groupBySection, kb, needsReviewLabel, normalizeGlob, pendingLanding, pendingLandingHint, pendingLandingLabel,
-  planFilterOptions, sameCommands, renderedSize, scopeHint, scopeLabel, secretFindings, secretWarning, shortDate, splitList, staleness, type PlanFilter,
+  planFilterOptions, sameCommands, renderedSize, scopeHint, scopeLabel, secretFindings, secretWarning, shortDate, shownCommand, splitList, staleness, type PlanFilter,
   workspaceKnowledge, type KnowledgeAnchors, type KnowledgeDraft, type KnowledgeEntry, type KnowledgeProposal, type KnowledgeSection, type RiskyPath, type TestCommandList, type TestCommands,
 } from './knowledge-model';
 import { TEST_LEVEL_LABEL, TEST_LEVEL_SUMMARY } from './testing-model';
@@ -313,7 +313,7 @@ function CommandLists({ commands, changed }: { commands: TestCommands; changed?:
       {TEST_COMMAND_LISTS.filter(({ key }) => (commands[key] ?? []).length > 0).map(({ key, label, hint }) => (
         <div key={key} className="kn-commands-row" data-list={key}>
           <dt title={hint}>{label}</dt>
-          <dd>{(commands[key] ?? []).map((command, i) => <code key={i}>{command}</code>)}</dd>
+          <dd>{(commands[key] ?? []).map((command, i) => <code key={i} title={shownCommand(command) === command ? undefined : command}>{shownCommand(command)}</code>)}</dd>
         </div>
       ))}
     </dl>

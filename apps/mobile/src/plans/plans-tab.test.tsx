@@ -32,10 +32,11 @@ const plan = (run_id: string, title: string, extra: Partial<AppPlanCard> = {}) =
 const coordinator = (run_id: string, workspace_id: string, workspace_name: string, extra: Partial<AppConversation> = {}) =>
   ({ run_id, title: 'Coordinator', kind: 'role', recipient: 'role:coordinator', workspace_id, workspace_name, ...extra }) as AppConversation;
 
+const DAY = 24 * 3600_000;
 const PLANS = [
-  plan('run-a', 'Billing export', { needs_you: 1 }),
-  plan('run-b', 'Search filters', { attempts_running: 1 }),
-  plan('run-c', 'Nightly import', { workspace_id: SHOP, workspace_name: 'web-shop', check_failed: 'ng test' }),
+  plan('run-a', 'Billing export', { needs_you: 1, kept: true, contact_recorded: true, last_user_contact: { at: String(Date.now() - 3 * DAY - 3_600_000), kind: 'chat' } }),
+  plan('run-b', 'Search filters', { attempts_running: 1, contact_recorded: true }),
+  plan('run-c', 'Nightly import', { workspace_id: SHOP, workspace_name: 'web-shop', check_failed: 'ng test', last_user_contact: { at: String(Date.now() - 20 * DAY - 3_600_000), kind: 'brief_answer', backfilled: true } }),
 ];
 const CONVERSATIONS = [
   coordinator('role-web', WEB, 'acme-web', { agent_id: 'agent-cw' }),
@@ -112,6 +113,19 @@ describe('the Coordinators on the Plans tab', () => {
     await fireEvent.press(screen.getByTestId('coordinator-wake-role-shop'));
     await settle();
     expect(daemon.commands.filter((c) => c.kind === 'pane-wake')).toEqual([expect.objectContaining({ kind: 'pane-wake', pane_id: 'pane-cs' })]);
+    await stop();
+  });
+});
+
+describe('plan rows', () => {
+  it('show the last contact as a muted hint, never a made-up time, and a pin on kept plans', async () => {
+    const { stop } = await mount();
+    expect(screen.getByTestId('plan-contact-run-a')).toHaveTextContent('talked 3d ago');
+    expect(screen.getByTestId('plan-contact-run-b')).toHaveTextContent('no recorded contact');
+    expect(screen.getByTestId('plan-contact-run-c')).toHaveTextContent('backfilled 20d ago');
+    expect(ids(/^plan-kept-/)).toEqual(['plan-kept-run-a']);
+    expect(screen.getByTestId('plan-row-run-a').props.accessibilityLabel).toMatch(/ Kept\. .*Last contact 3d ago \(chat\)\.$/);
+    expect(screen.getByTestId('plan-row-run-b').props.accessibilityLabel).toMatch(/No recorded contact since the plan began\.$/);
     await stop();
   });
 });

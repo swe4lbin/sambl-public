@@ -8,7 +8,7 @@ import { NeedsDrawer } from './NeedsDrawer';
 import { usePool } from './store';
 import { PanePoolCore } from './pool-core';
 import { DEFAULT_PLAN_SETTINGS } from './runs-model';
-import { commandLines, compactCommands, draftProblem, sameCommands, testCommandsProblem } from './knowledge-model';
+import { commandLines, compactCommands, draftProblem, sameCommands, shownCommand, testCommandsProblem } from './knowledge-model';
 import type { AttentionItem, KnowledgeEntry, KnowledgeProposal, Snapshot } from './wire/snapshot';
 
 vi.mock('./daemon', () => ({
@@ -113,7 +113,17 @@ describe('test-command drafts', () => {
     expect(draftProblem({ ...base, test_commands: null })).toBe('At least one command is required');
     expect(draftProblem({ ...base, test_commands: { full: ['npm test'] } })).toBeNull();
     expect(testCommandsProblem({ e2e: Array.from({ length: 13 }, (_, i) => `s${i}`) })).toContain('keep it to 12');
-    expect(testCommandsProblem({ full: ['x'.repeat(301)] })).toContain('longer than 300');
+    expect(testCommandsProblem({ full: ['x'.repeat(2000)] })).toBeNull();
+    expect(testCommandsProblem({ full: ['x'.repeat(2001)] })).toContain('longer than 2000');
+  });
+
+  it('shows a long command cut, never changing what is stored', () => {
+    expect(shownCommand('npm test')).toBe('npm test');
+    expect(shownCommand('y'.repeat(300))).toBe('y'.repeat(300));
+    const long = `npx vitest run ${'x'.repeat(1985)}`;
+    expect([...shownCommand(long)]).toHaveLength(300);
+    expect(shownCommand(long).endsWith('x…')).toBe(true);
+    expect(compactCommands({ full: [long] })).toEqual({ full: [long] });
   });
 });
 

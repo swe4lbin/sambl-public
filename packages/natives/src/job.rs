@@ -116,6 +116,34 @@ impl ReapJob {
             .collect())
     }
 
+    /// Peak commit of all its members at once since it was made, in bytes
+    /// (Windows accounts it for every job); `None` off Windows or when
+    /// Windows does not say.
+    #[cfg(windows)]
+    pub fn peak_commit(&self) -> Option<u64> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectExtendedLimitInformation, QueryInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        };
+        // SAFETY: plain-data out-parameter of the queried size.
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            (QueryInformationJobObject(
+                raw(&self.job),
+                JobObjectExtendedLimitInformation,
+                &mut limits as *mut _ as *mut _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            ) != 0)
+                .then_some(limits.PeakJobMemoryUsed as u64)
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn peak_commit(&self) -> Option<u64> {
+        None
+    }
+
     /// Kill every member now.
     #[cfg(windows)]
     pub fn terminate(&self) -> Result<(), NativeError> {
@@ -334,6 +362,23 @@ mod tests {
             assert!(Instant::now() < deadline, "job close did not kill cmd");
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    #[test]
+    fn the_job_tells_the_peak_commit_of_its_members() {
+        let mut child = ping();
+        let job = ReapJob::new().unwrap();
+        job.adopt(child.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while job.live().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // cmd and ping commit something, and it stays the peak once they end.
+        let peak = job.peak_commit().expect("a peak");
+        assert!(peak > 0);
+        job.terminate().unwrap();
+        let _ = child.wait();
+        assert!(job.peak_commit().unwrap() >= peak);
     }
 
     fn ping() -> std::process::Child {

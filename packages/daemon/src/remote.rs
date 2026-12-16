@@ -339,6 +339,7 @@ pub(crate) fn access(cmd: &Command) -> Access {
         | C::KnowledgePreview { .. }
         | C::KnowledgeLint { .. }
         | C::KnowledgeShow { .. }
+        | C::KnowledgeSearch { .. }
         // Creates the workspace's Coordinator when missing, nothing else.
         | C::RoleList { .. }
         | C::RoleShow { .. }
@@ -348,10 +349,13 @@ pub(crate) fn access(cmd: &Command) -> Access {
         | C::RunBranchTips { .. }
         | C::RepoBranches { .. }
         | C::ScratchList { .. }
+        | C::Usage { .. }
         | C::CheckStatus { .. }
         | C::CheckLog { .. }
         // A fetch (`fetch`) changes only remote-tracking refs.
         | C::ReleaseStatus { .. }
+        | C::ReleaseLast { .. }
+        | C::PlanArchiveSuggestions { .. }
         | C::DecisionList { .. }
         // Names, commands and logs' paths; never output.
         | C::WorkspaceProdShow { .. }
@@ -370,7 +374,9 @@ pub(crate) fn access(cmd: &Command) -> Access {
         | C::CloudPushApprove { .. }
         // A cloud step's item actions: run it here, start it again.
         | C::StageRunLocally { .. }
+        | C::PlanVerifyLocally { .. }
         | C::CloudStartRetry { .. }
+        | C::CloudRetryUnconfirmed { .. }
         | C::ReleaseProposeSha { .. }
         | C::ReleasePushSha { .. }
         // The user's rule or promise for the Coordinator.
@@ -390,7 +396,9 @@ pub(crate) fn access(cmd: &Command) -> Access {
         // Its own push subscription (`stamp_device`).
         | C::PushSubscribe { .. }
         | C::PushSetEnabled { .. }
-        | C::PushTest { .. } => Access::Phone,
+        | C::PushTest { .. }
+        // A pin: archives and deletes nothing.
+        | C::RunSetKept { .. } => Access::Phone,
         C::SessionSend { .. }
         | C::PlanEditStage { .. }
         | C::PlanRemoveStage { .. }
@@ -400,6 +408,7 @@ pub(crate) fn access(cmd: &Command) -> Access {
         | C::PaneClose { .. }
         | C::PaneSleep { .. }
         | C::PaneWake { .. }
+        | C::PaneMoveAccount { .. }
         | C::PanesWakePrevious
         | C::SessionCreate { .. }
         | C::SessionLand { .. }
@@ -416,6 +425,7 @@ pub(crate) fn access(cmd: &Command) -> Access {
         | C::RunEdit { .. }
         | C::RunStart { .. }
         | C::RunSetArchived { .. }
+        | C::RunsSetArchived { .. }
         | C::WorkspaceSetArchived { .. }
         | C::RunSetSettings { .. }
         | C::RunSetPaused { .. }
@@ -431,20 +441,31 @@ pub(crate) fn access(cmd: &Command) -> Access {
         | C::KnowledgeRelease { .. }
         | C::KnowledgePin { .. }
         | C::WorkspaceSetDiskSettings { .. }
+        | C::WorkspaceSetArchiveSuggest { .. }
         | C::WorkspaceSetSetupCommand { .. }
         | C::SetCheckHost { .. }
         | C::WorkspaceSetCheckHost { .. }
+        // Claude accounts: read-only on the phone.
+        | C::ClaudeAccountAdd { .. }
+        | C::ClaudeAccountEdit { .. }
+        | C::ClaudeAccountRemove { .. }
+        | C::ClaudeAccountSetup { .. }
         | C::CheckHostTest { .. }
         | C::CheckHostKey { .. }
         | C::WorkspaceSetClaudeTrust { .. }
+        | C::WorkspaceSetClaudeUsageStatusLine { .. }
+        | C::WorkspaceSetClaudeAccount { .. }
         | C::WorkspaceSetCloudWorkers { .. }
         | C::WorkspaceSetCloudDenyPaths { .. }
+        | C::WorkspaceSetCloudAllowPaths { .. }
+        | C::WorkspaceSetCloudDefaults { .. }
         | C::CloudPushAskAgain { .. }
         | C::AttemptNudge { .. }
         | C::AttemptRestart { .. }
         | C::RunAddResolutionStage { .. }
         | C::RunAttachArtifact { .. }
         | C::RunSetNotes { .. }
+        | C::PlanSetHandover { .. }
         | C::RunResolveSliderSuggestion { .. }
         | C::AttemptRiskyResolve { .. }
         | C::WorkspaceSetTesting { .. }
@@ -780,7 +801,9 @@ impl Daemon {
             Command::PlanEditStage {
                 run_id, stage_id, ..
             }
-            | Command::PlanRemoveStage { run_id, stage_id } => proposed(run_id, stage_id),
+            | Command::PlanRemoveStage {
+                run_id, stage_id, ..
+            } => proposed(run_id, stage_id),
             _ => false,
         }
     }
@@ -1003,6 +1026,7 @@ mod tests {
                 mode: Default::default(),
                 panes: 1,
                 claude_skip_permissions: None,
+                claude_account: None,
             },
         ];
         for cmd in &commands {
@@ -1145,6 +1169,9 @@ mod tests {
             run_id: RunId("run-1".into()),
             repos: None,
             expect: Vec::new(),
+            skip_verify: None,
+            allow_failed: None,
+            by: None,
         };
         assert_eq!(access(&read), Access::Read);
         assert_eq!(access(&land), Access::Phone);

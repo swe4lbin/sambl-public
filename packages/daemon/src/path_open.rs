@@ -15,7 +15,7 @@
 //! - Remote devices may not use it (`remote::access`): it acts on the PC.
 
 use crate::{Daemon, DaemonError};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 /// Extensions a link opens with the default app; the rest are revealed.
@@ -222,7 +222,7 @@ pub(crate) fn resolve(text: &str, base: Option<&str>) -> Result<PathBuf, String>
     for candidate in candidates {
         match as_path(candidate, base) {
             Ok(path) => {
-                let path = std::path::absolute(&path).unwrap_or(path);
+                let path = without_dots(&std::path::absolute(&path).unwrap_or(path));
                 if path.exists() {
                     return Ok(path);
                 }
@@ -233,6 +233,23 @@ pub(crate) fn resolve(text: &str, base: Option<&str>) -> Result<PathBuf, String>
         }
     }
     Err(first_error.unwrap_or_else(|| format!("{text}: no such file or folder on this computer")))
+}
+
+/// `path` with its `.` and `..` taken out as text, the way
+/// `std::path::absolute` already does on Windows (on unix it keeps them).
+fn without_dots(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            // `..` at the root stays at the root.
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// [`resolve`], then a relative path in each of `repos` in turn: in a
@@ -475,13 +492,19 @@ mod tests {
         std::fs::write(root.join("site").join("brand").join("README.md"), "").unwrap();
         std::fs::write(plan.join("i18n").join("new.ts"), "").unwrap();
         let root_text = root.to_string_lossy().into_owned();
+        // Written another way than the base the UI sends: only Windows
+        // paths ignore case.
+        let run_root = if cfg!(windows) {
+            root_text.replace('\\', "/").to_uppercase()
+        } else {
+            root_text.clone()
+        };
         let run: sambl_wire::Run = serde_json::from_value(serde_json::json!({
             "id": "run-1",
             "title": "plan",
             "status": "running",
             "pipeline": { "stages": [] },
-            // Written another way than the base the UI sends.
-            "root": root_text.replace('\\', "/").to_uppercase(),
+            "root": run_root,
             "branches": [
                 { "repo": "app", "base_branch": "main", "plan_branch": "sambl/plan/run-1",
                   "worktree": plan.to_string_lossy(), "forked_from": "abc" },
@@ -491,9 +514,7 @@ mod tests {
         }))
         .unwrap();
         let repos = repo_folders(std::slice::from_ref(&run), &root_text);
-        if cfg!(windows) {
-            assert_eq!(repos.len(), 3, "{repos:?}");
-        }
+        assert_eq!(repos.len(), 3, "{repos:?}");
         let found = |text: &str| resolve_in(text, Some(&root_text), &repos);
         assert!(found("tests/a.test.ts:12").unwrap().ends_with("a.test.ts"));
         assert!(found("brand/README.md").unwrap().ends_with("README.md"));
@@ -510,6 +531,27 @@ mod tests {
         assert!(missing.contains("no such file or folder"), "{missing}");
         // Other plans' roots add nothing.
         assert!(repo_folders(std::slice::from_ref(&run), "C:/elsewhere").is_empty());
+    }
+
+    #[test]
+    fn dots_are_taken_out_as_text_on_every_platform() {
+        let root = std::path::absolute("/").unwrap();
+        let path = |parts: &[&str]| {
+            parts
+                .iter()
+                .fold(root.clone(), |path, part| path.join(part))
+        };
+        assert_eq!(
+            without_dots(&path(&["w", "docs", "..", ".", "docs", "a.md"])),
+            path(&["w", "docs", "a.md"])
+        );
+        assert_eq!(without_dots(&path(&["..", "..", "w"])), path(&["w"]));
+        // A trailing `..` or `.` names the folder itself.
+        assert_eq!(without_dots(&path(&["w", "docs", ".."])), path(&["w"]));
+        assert_eq!(
+            without_dots(&path(&["w", "docs", "."])),
+            path(&["w", "docs"])
+        );
     }
 
     #[test]

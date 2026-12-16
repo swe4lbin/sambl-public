@@ -199,7 +199,7 @@ fn claude_role_launch_args_carry_deny_rules_and_the_memory_folder_when_on() {
     );
     // One --settings after the hooks are merged in (Claude Code keeps only
     // the last): the deny rules survive the merge.
-    let merged = sambl_harness_claude::with_session_hooks(args, None);
+    let merged = sambl_harness_claude::with_session_hooks(args, None, false);
     assert_eq!(merged.iter().filter(|arg| *arg == "--settings").count(), 1);
     let at = merged.iter().position(|arg| arg == "--settings").unwrap();
     let merged: serde_json::Value = serde_json::from_str(&merged[at + 1]).unwrap();

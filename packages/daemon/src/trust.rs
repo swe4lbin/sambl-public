@@ -76,7 +76,11 @@ pub(crate) fn parse_prompt(screen: &str) -> Option<TrustPrompt> {
     } else {
         no_row.filter(|row| marked(*row, NO))
     };
-    let complete = lines[yes_row..].iter().any(|line| line.contains(FOOTER));
+    // Any case: Claude Code 2.1.348 draws "enter to confirm".
+    let footer = FOOTER.to_lowercase();
+    let complete = lines[yes_row..]
+        .iter()
+        .any(|line| line.to_lowercase().contains(&footer));
     Some(TrustPrompt {
         yes_row,
         selected,
@@ -564,6 +568,28 @@ mod tests {
             .replace("  Yes, I", "\u{276F} Yes, I");
         let prompt = parse_prompt(&yes).unwrap();
         assert_eq!(prompt.selected, Some(prompt.yes_row));
+    }
+
+    /// As Claude Code 2.1.348 drew it in a session worktree (permission-briefs
+    /// e2e, 2026-12-15): the repository line, a longer Yes and a lowercase
+    /// footer.
+    const PROMPT_2_1_348: &str = " Accessing workspace:\n\n C:\\Users\\me\\AppData\\Local\\Temp\\wt\\sambl-plans\\8d1d7c7ad0\\session-1\n\n Quick safety check: Is this a project you created or one you trust? (Like your\n own code, a well-known open source project, or work from your team). If not,\n take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here. Trusting this\n folder loads .claude/settings.json. Files here can run code and change\n settings without asking.\n\n Security guide\n\n This folder is part of the repository at:\n \u{2502} C:/Users/me/AppData/Local/Temp/repo\n Saying yes trusts that whole repository, including anything added there\n later, and its settings can run commands.\n\n \u{276F} No, exit\n   Yes, I trust this folder and its repository\n\n enter to confirm \u{00B7} esc to cancel";
+
+    #[test]
+    fn the_2_1_348_prompt_with_its_lowercase_footer_is_complete() {
+        let prompt = parse_prompt(PROMPT_2_1_348).expect("prompt");
+        let lines: Vec<&str> = PROMPT_2_1_348.lines().collect();
+        assert!(lines[prompt.yes_row].contains("Yes, I trust this folder and its repository"));
+        assert_eq!(
+            prompt.selected,
+            Some(prompt.yes_row - 1),
+            "No is preselected"
+        );
+        assert!(prompt.complete);
+        assert_eq!(
+            prompt.folder.as_deref(),
+            Some(r"C:\Users\me\AppData\Local\Temp\wt\sambl-plans\8d1d7c7ad0\session-1")
+        );
     }
 
     #[test]

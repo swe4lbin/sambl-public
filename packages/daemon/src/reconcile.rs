@@ -20,6 +20,10 @@ pub(crate) struct PendingDone {
     pub run_id: RunId,
     pub outcome: AttemptStatus,
     pub summary: String,
+    /// The worker's handover (`worker done --handover`); older records
+    /// have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
     /// Each worker tip that the merge brings into its target.
     pub tips: Vec<DoneTip>,
 }
@@ -131,11 +135,13 @@ impl Daemon {
         attempt: &StageAttempt,
         outcome: AttemptStatus,
         summary: &str,
+        handover: Option<&str>,
     ) -> Result<(), DaemonError> {
         let pending = PendingDone {
             run_id: attempt.run_id.clone(),
             outcome,
             summary: summary.to_string(),
+            handover: handover.map(str::to_string),
             tips: self.done_tips(attempt),
         };
         let value = serde_json::to_string(&pending)
@@ -155,13 +161,14 @@ impl Daemon {
     }
 
     /// The events that finish `attempt` as `outcome`: the orchestrator's
-    /// `worker_done` message, the attempt and its stage. Appended together.
+    /// `worker_done` message (with the attempt's `handover`, if any), the
+    /// attempt and its stage. Appended together.
     pub(crate) fn completion_events(
         &mut self,
         attempt: &StageAttempt,
         stage: &Stage,
         outcome: AttemptStatus,
-        summary: &str,
+        (summary, handover): (&str, Option<&str>),
         exit_reason: Option<String>,
     ) -> (OrchestrationMessage, Vec<Event>) {
         let stage_status = if outcome == AttemptStatus::Succeeded {
@@ -180,7 +187,7 @@ impl Daemon {
             to: "orchestrator".into(),
             message_type: "worker_done".into(),
             subject: format!("{} completed", stage.title),
-            body: summary.to_string(),
+            body: crate::handover::with_handover(summary, handover),
             stage_id: Some(stage.id.clone()),
             attempt_id: Some(attempt.id.clone()),
             created_at: Self::now_millis().to_string(),
@@ -283,9 +290,12 @@ impl Daemon {
             &attempt,
             &stage,
             pending.outcome,
-            &summary,
+            (&summary, pending.handover.as_deref()),
             Some(summary.clone()),
         );
+        if let Some(handover) = &pending.handover {
+            events.push(crate::handover::handover_event(&attempt, Some(handover)));
+        }
         if let Some(agent) = &attempt.agent_id {
             events.push(Event::AgentExited {
                 agent_id: agent.clone(),
@@ -471,6 +481,7 @@ impl Daemon {
                 from: landing.base_sha.clone(),
                 to: base,
                 at: Self::now_millis().to_string(),
+                overrides: Vec::new(),
             })?;
             return Ok(());
         }

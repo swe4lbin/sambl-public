@@ -5,9 +5,9 @@
  * shows the same effective values and sources the daemon uses. The daemon
  * remains the authority: it refuses agents' levels outside the range.
  */
-import type { FinalVerificationMode, FinalVerificationWhen, RealAgentChecks, TestLevel, TestLevelSetter, TestingSettings, TestingSource } from './wire/snapshot';
+import type { FinalVerificationMode, FinalVerificationScope, FinalVerificationWhen, RealAgentChecks, TestLevel, TestLevelSetter, TestingSettings, TestingSource } from './wire/snapshot';
 
-export type { FinalVerificationMode, FinalVerificationWhen, RealAgentChecks, TestLevel, TestLevelSetter, TestingSettings, TestingSource };
+export type { FinalVerificationMode, FinalVerificationScope, FinalVerificationWhen, RealAgentChecks, TestLevel, TestLevelSetter, TestingSettings, TestingSource };
 
 /** Least to most testing. */
 export const TEST_LEVELS: TestLevel[] = ['hotfix', 'change-only', 'affected', 'full'];
@@ -46,7 +46,7 @@ export const BUILT_IN_TESTING = {
   test_level: 'change-only',
   min_test_level: 'hotfix',
   max_test_level: 'full',
-  final_verification: { mode: 'full-suites-e2e', when: 'before-landing' },
+  final_verification: { mode: 'full-suites-e2e', when: 'before-landing', scope: 'incremental' },
   real_agent_checks: 'final-only',
   budgets: { hotfix: 5, change_only: 15, affected: 30, full: 60, final_verification: 120 },
   over_budget_multiple: 3,
@@ -63,6 +63,7 @@ export interface EffectiveTesting {
   max_test_level: Sourced<TestLevel>;
   final_verification_mode: Sourced<FinalVerificationMode>;
   final_verification_when: Sourced<FinalVerificationWhen>;
+  final_verification_scope: Sourced<FinalVerificationScope>;
   real_agent_checks: Sourced<RealAgentChecks>;
   budgets: Record<BudgetKey, Sourced<number>>;
   over_budget_multiple: Sourced<number>;
@@ -118,6 +119,7 @@ export function resolveTesting(layers: TestingLayer[]): EffectiveTesting {
     max_test_level: max,
     final_verification_mode: pick((layer) => layer.final_verification?.mode),
     final_verification_when: pick((layer) => layer.final_verification?.when),
+    final_verification_scope: pick((layer) => layer.final_verification?.scope),
     real_agent_checks: pick((layer) => layer.real_agent_checks),
     budgets,
     over_budget_multiple: pick((layer) => layer.over_budget_multiple),
@@ -190,6 +192,12 @@ export const FINAL_VERIFICATION_LABEL: Record<FinalVerificationMode, string> = {
 export const FINAL_VERIFICATION_WHEN_LABEL: Record<FinalVerificationWhen, string> = {
   'before-landing': 'Before landing',
   'after-landing': 'After landing',
+};
+
+/** A Verify plan run after a pass: skip repos whose tree that pass tested, or run everything. */
+export const FINAL_VERIFICATION_SCOPE_LABEL: Record<FinalVerificationScope, string> = {
+  incremental: 'Only changed repos',
+  full: 'Everything',
 };
 
 export const REAL_AGENT_CHECKS_LABEL: Record<RealAgentChecks, string> = {
@@ -266,7 +274,7 @@ export function presetTesting(preset: PlanPreset): TestingSettings | undefined {
 /** One field of a testing layer, as Settings, workspace settings and Plan settings edit it. */
 export type TestingFieldId =
   | 'test_level' | 'min_test_level' | 'max_test_level'
-  | 'final_verification_mode' | 'final_verification_when' | 'real_agent_checks'
+  | 'final_verification_mode' | 'final_verification_when' | 'final_verification_scope' | 'real_agent_checks'
   | `budget_${BudgetKey}` | 'over_budget_multiple'
   | 'no_output_minutes' | 'command_limit_minutes';
 
@@ -297,6 +305,7 @@ export const TESTING_FIELDS: TestingField[] = [
   { id: 'max_test_level', label: 'Max level', choices: () => TEST_LEVELS, text: levelText },
   { id: 'final_verification_mode', label: 'Final verification', choices: () => ['none', 'full-suites', 'full-suites-e2e'], text: (value) => FINAL_VERIFICATION_LABEL[value as FinalVerificationMode] },
   { id: 'final_verification_when', label: 'Verify', choices: () => ['before-landing', 'after-landing'], text: (value) => FINAL_VERIFICATION_WHEN_LABEL[value as FinalVerificationWhen] },
+  { id: 'final_verification_scope', label: 'Verify again', choices: () => ['incremental', 'full'], text: (value) => FINAL_VERIFICATION_SCOPE_LABEL[value as FinalVerificationScope] },
   { id: 'real_agent_checks', label: 'Real-agent checks', choices: () => ['never', 'final-only', 'every-stage'], text: (value) => REAL_AGENT_CHECKS_LABEL[value as RealAgentChecks] },
   ...BUDGET_KEYS.map((key): TestingField => ({
     id: `budget_${key}`,
@@ -322,6 +331,7 @@ export function layerValue(layer: TestingSettings | null | undefined, id: Testin
   if (id.startsWith('budget_')) return layer.budgets?.[id.slice('budget_'.length) as BudgetKey] ?? undefined;
   if (id === 'final_verification_mode') return layer.final_verification?.mode ?? undefined;
   if (id === 'final_verification_when') return layer.final_verification?.when ?? undefined;
+  if (id === 'final_verification_scope') return layer.final_verification?.scope ?? undefined;
   return layer[id as PlainKey] ?? undefined;
 }
 
@@ -337,10 +347,10 @@ export function withLayerValue(layer: TestingSettings | null | undefined, id: Te
     assign(budgets, id.slice('budget_'.length));
     if (Object.values(budgets).some((minutes) => minutes != null)) next.budgets = budgets;
     else delete next.budgets;
-  } else if (id === 'final_verification_mode' || id === 'final_verification_when') {
+  } else if (id === 'final_verification_mode' || id === 'final_verification_when' || id === 'final_verification_scope') {
     const verification: Record<string, unknown> = { ...next.final_verification };
-    assign(verification, id === 'final_verification_mode' ? 'mode' : 'when');
-    if (verification.mode != null || verification.when != null) next.final_verification = verification;
+    assign(verification, { final_verification_mode: 'mode', final_verification_when: 'when', final_verification_scope: 'scope' }[id]);
+    if (verification.mode != null || verification.when != null || verification.scope != null) next.final_verification = verification;
     else delete next.final_verification;
   } else {
     assign(next as Record<string, unknown>, id);
@@ -351,7 +361,7 @@ export function withLayerValue(layer: TestingSettings | null | undefined, id: Te
 /** A field's effective value and source. */
 export function effectiveValue(effective: EffectiveTesting, id: TestingFieldId): Sourced<string | number> {
   if (id.startsWith('budget_')) return effective.budgets[id.slice('budget_'.length) as BudgetKey];
-  return effective[id as PlainKey | 'final_verification_mode' | 'final_verification_when'];
+  return effective[id as PlainKey | 'final_verification_mode' | 'final_verification_when' | 'final_verification_scope'];
 }
 
 /** "Change only (from workspace)" for any field. */

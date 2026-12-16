@@ -198,10 +198,13 @@ pub(crate) struct Rendered {
     pub full: usize,
     /// Entries listed only in the index.
     pub index_only: usize,
+    /// Entries neither in full nor listed: a cut index, or a worker
+    /// block's search line, only counts them.
+    pub unlisted: usize,
     /// Characters of the bodies part (header included), at most the cap.
     pub body_chars: usize,
     /// Characters of the index part (with the newline before it), within
-    /// `KNOWLEDGE_INDEX_CAP`.
+    /// `KNOWLEDGE_INDEX_CAP`; of a worker block, its search line.
     pub index_chars: usize,
     /// Every applicable entry in fill order, with its tier.
     pub entries: Vec<KnowledgePreviewEntry>,
@@ -238,7 +241,7 @@ fn applicable<'a>(
 }
 
 /// `title`, at most `max` characters: longer ones end in `...`.
-fn shortened(title: &str, max: usize) -> String {
+pub(crate) fn shortened(title: &str, max: usize) -> String {
     let title = title.trim();
     if chars(title) <= max {
         title.to_string()
@@ -248,9 +251,23 @@ fn shortened(title: &str, max: usize) -> String {
     }
 }
 
+/// The title an index line shows: the entry's, or the first line of its
+/// body for an entry saved without one.
+fn index_title(entry: &KnowledgeEntry) -> &str {
+    let title = entry.title.trim();
+    if !title.is_empty() {
+        return title;
+    }
+    entry
+        .body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("(no title)")
+}
+
 /// One index line: `- [kn-3] test: STALE: Karma test command`. The tags
-/// match the bodies' labels; the title is shortened to `title_max` (left
-/// out at 0).
+/// match the bodies' labels; the title is shortened to `title_max`.
 fn index_line(entry: &KnowledgeEntry, freshness: &Freshness, title_max: usize) -> String {
     let mut tags: Vec<String> = Vec::new();
     if let Some(scope) = &entry.scope {
@@ -268,50 +285,101 @@ fn index_line(entry: &KnowledgeEntry, freshness: &Freshness, title_max: usize) -
     } else {
         format!(" {}:", tags.join(", "))
     };
-    let title = if title_max == 0 {
-        String::new()
-    } else {
-        format!(" {}", shortened(&entry.title, title_max))
-    };
     format!(
-        "- [{}] {}:{tags}{title}",
+        "- [{}] {}:{tags} {}",
         entry.id.0,
-        entry.section.as_str()
+        entry.section.as_str(),
+        shortened(index_title(entry), title_max)
     )
 }
 
 /// How the index ends: how to read entries in full.
 pub(crate) const INDEX_SHOW_LINE: &str = "Read entries in full: sambl workspace knowledge show <kn-id>... (several ids at once; retired ones too)";
 
-/// The index part: every entry not shown in full, one line each in fill
-/// order, then [`INDEX_SHOW_LINE`]. Always complete: should the lines not
-/// fit `KNOWLEDGE_INDEX_CAP` (more than about 60 entries, or very long
-/// ids), titles are shortened further, down to none; past that the index
-/// goes over its cap and the command-line fit (`cmdline.rs`) moves the
-/// text to a file if it must.
-fn index_part(rest: &[(&KnowledgeEntry, Freshness, Rank)]) -> String {
+/// How a cut index's line about the entries it leaves out starts.
+pub(crate) const INDEX_MORE_PREFIX: &str = "... and ";
+
+/// The line after a cut index: how many entries it leaves out and how to
+/// find them.
+fn index_more_line(more: usize) -> String {
+    format!(
+        "{INDEX_MORE_PREFIX}{more} more not listed; find them: sambl workspace knowledge search <words>... [--section <s>]"
+    )
+}
+
+/// What a worker block's line about the entries not in full says after
+/// their count: workers get no index (most of a booking brief, and little
+/// use to a worker), only how to find the rest.
+pub(crate) const WORKER_MORE_FIND: &str =
+    "sambl workspace knowledge search <words>... [--section <s>], then show <kn-id>...";
+
+/// The line ending a worker block that leaves entries out.
+pub(crate) fn worker_more_line(more: usize) -> String {
+    format!(
+        "{more} more {}: {WORKER_MORE_FIND}",
+        if more == 1 { "entry" } else { "entries" }
+    )
+}
+
+/// How many entries a [`worker_more_line`] counts, if `line` is one.
+pub(crate) fn worker_more_count(line: &str) -> Option<usize> {
+    let (count, rest) = line.split_once(" more ")?;
+    let rest = rest
+        .strip_prefix("entries: ")
+        .or_else(|| rest.strip_prefix("entry: "))?;
+    (rest == WORKER_MORE_FIND).then(|| count.parse().ok())?
+}
+
+/// Title width of a cut index's lines (see [`index_part`]).
+const INDEX_CUT_TITLE_MAX: usize = 30;
+
+/// The index part: entries not shown in full, one line each in fill order,
+/// then [`INDEX_SHOW_LINE`], and how many of them it lists. Complete when
+/// the lines fit `KNOWLEDGE_INDEX_CAP` with titles shortened to 80, 40 or
+/// 20 characters (about 60 entries at 80); past that it lists the first
+/// ones that fit with titles of [`INDEX_CUT_TITLE_MAX`] and says how many
+/// more there are and how to search them. Every line keeps a title: an id
+/// and section alone told an agent nothing.
+fn index_part(rest: &[(&KnowledgeEntry, Freshness, Rank)]) -> (String, usize) {
     let intro = format!(
         "Index of the other {} {} (not shown in full above; id, section and title):",
         rest.len(),
         if rest.len() == 1 { "entry" } else { "entries" }
     );
-    let build = |title_max: usize| -> String {
+    let build = |title_max: usize, listed: usize| -> String {
         let mut lines = vec![intro.clone()];
         lines.extend(
-            rest.iter()
+            rest[..listed]
+                .iter()
                 .map(|(entry, freshness, _)| index_line(entry, freshness, title_max)),
         );
+        if listed < rest.len() {
+            lines.push(index_more_line(rest.len() - listed));
+        }
         lines.push(INDEX_SHOW_LINE.to_string());
         lines.join("\n")
     };
     for title_max in [KNOWLEDGE_INDEX_TITLE_MAX, 40, 20] {
-        let text = build(title_max);
+        let text = build(title_max, rest.len());
         // The newline before the index counts too.
         if chars(&text) < KNOWLEDGE_INDEX_CAP {
-            return text;
+            return (text, rest.len());
         }
     }
-    build(0)
+    // Cut: lines in fill order while they fit beside the intro, the more
+    // line (its count at most this long) and the show line.
+    let mut used =
+        chars(&intro) + 1 + chars(&index_more_line(rest.len())) + 1 + chars(INDEX_SHOW_LINE);
+    let mut listed = 0;
+    for (entry, freshness, _) in rest {
+        let cost = chars(&index_line(entry, freshness, INDEX_CUT_TITLE_MAX)) + 1;
+        if used + cost >= KNOWLEDGE_INDEX_CAP {
+            break;
+        }
+        used += cost;
+        listed += 1;
+    }
+    (build(INDEX_CUT_TITLE_MAX, listed), listed)
 }
 
 /// The knowledge block injected into a session without a stage (its text;
@@ -371,6 +439,7 @@ pub(crate) fn ranked<'a>(
 /// applicable entry not shown in full, one line each with its PENDING
 /// LANDING / NEEDS REVIEW / STALE tag, within its own
 /// `KNOWLEDGE_INDEX_CAP`; entries shown in full are not repeated there.
+/// A worker block has no index, only [`worker_more_line`].
 /// Empty when nothing applies.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_parts(
@@ -442,17 +511,21 @@ pub(crate) fn render_parts(
         // Only reachable with a cap too small for the header itself.
         bodies = bodies.chars().take(cap).collect();
     }
-    let index = if rest.is_empty() {
-        String::new()
+    let (index, listed) = if rest.is_empty() {
+        (String::new(), 0)
+    } else if audience == Audience::Worker {
+        (format!("\n{}", worker_more_line(rest.len())), 0)
     } else {
-        format!("\n{}", index_part(&rest))
+        let (index, listed) = index_part(&rest);
+        (format!("\n{index}"), listed)
     };
     Rendered {
         body_chars: chars(&bodies),
         index_chars: chars(&index),
         text: format!("{bodies}{index}"),
         full: included.len(),
-        index_only: rest.len(),
+        index_only: listed,
+        unlisted: rest.len() - listed,
         entries: order,
     }
 }
@@ -570,7 +643,11 @@ fn test_commands_title_line(entry: &KnowledgeEntry, commands: &TestCommands) -> 
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
         .map(|(name, list)| {
-            let list: Vec<String> = list.iter().map(|command| format!("`{command}`")).collect();
+            // A long command is cut here, never in what runs.
+            let list: Vec<String> = list
+                .iter()
+                .map(|command| format!("`{}`", sambl_wire::shown_command(command).0))
+                .collect();
             format!("{name}: {}", list.join(", "))
         })
         .collect();
@@ -617,25 +694,71 @@ fn is_placeholder(value: &str) -> bool {
         || lower.contains("placeholder")
 }
 
+/// One thing in a text that looks like a credential: its kind ("API
+/// token"), the line it is on and, for one-line kinds, the byte span of its
+/// value. The span is for looking the value up (the cloud preflight asks
+/// whether origin already has it); the value itself never goes into a
+/// message or a log.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SecretHit {
+    pub label: &'static str,
+    /// The rule that fired ("known token prefix"), for refusals that name
+    /// it; never the value.
+    pub rule: &'static str,
+    /// 1-based.
+    pub line: usize,
+    pub value: Option<std::ops::Range<usize>>,
+}
+
 /// What in `text` looks like a credential; empty when nothing does. Labels
 /// name the kind ("API token"), never the value.
 pub(crate) fn secret_findings(text: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
-    let mut push = |label: &'static str| {
-        if !found.contains(&label) {
-            found.push(label);
+    for hit in secret_hits(text) {
+        if !found.contains(&hit.label) {
+            found.push(hit.label);
         }
-    };
+    }
+    found
+}
+
+/// Every hit of the secret scan in `text`, rule by rule, each rule's in text
+/// order ([`secret_findings`] keeps the kinds).
+pub(crate) fn secret_hits(text: &str) -> Vec<SecretHit> {
+    // (label, rule, byte offset of the hit, value span)
+    let mut found: Vec<(
+        &'static str,
+        &'static str,
+        usize,
+        Option<std::ops::Range<usize>>,
+    )> = Vec::new();
     if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
-        push("private key");
+        let at = text
+            .match_indices("-----BEGIN ")
+            .map(|(index, _)| index)
+            .find(|index| {
+                text[*index..]
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("PRIVATE KEY-----"))
+            })
+            .or_else(|| text.find("-----BEGIN "))
+            .unwrap_or(0);
+        found.push(("private key", RULE_KEY_BLOCK, at, None));
     }
     for prefix in ["AKIA", "ASIA"] {
-        if word_starts(text, prefix).any(|index| {
-            run_len(&text[index + 4..], |c| {
+        for index in word_starts(text, prefix) {
+            let len = run_len(&text[index + 4..], |c| {
                 c.is_ascii_uppercase() || c.is_ascii_digit()
-            }) >= 16
-        }) {
-            push("AWS access key");
+            });
+            if len >= 16 {
+                found.push((
+                    "AWS access key",
+                    RULE_PREFIX,
+                    index,
+                    Some(index..index + 4 + len),
+                ));
+            }
         }
     }
     for prefix in [
@@ -652,14 +775,23 @@ pub(crate) fn secret_findings(text: &str) -> Vec<&'static str> {
         "sk_live_",
         "rk_live_",
     ] {
-        if word_starts(text, prefix)
-            .any(|index| run_len(&text[index + prefix.len()..], is_token_char) >= 20)
-        {
-            push("API token");
+        for index in word_starts(text, prefix) {
+            let len = run_len(&text[index + prefix.len()..], is_token_char);
+            if len >= 20 {
+                found.push((
+                    "API token",
+                    RULE_PREFIX,
+                    index,
+                    Some(index..index + prefix.len() + len),
+                ));
+            }
         }
     }
-    if word_starts(text, "AIza").any(|index| run_len(&text[index + 4..], is_token_char) >= 35) {
-        push("API key");
+    for index in word_starts(text, "AIza") {
+        let len = run_len(&text[index + 4..], is_token_char);
+        if len >= 35 {
+            found.push(("API key", RULE_PREFIX, index, Some(index..index + 4 + len)));
+        }
     }
     for index in word_starts(text, "eyJ") {
         let len = run_len(&text[index..], |c| is_token_char(c) || c == '.');
@@ -668,11 +800,12 @@ pub(crate) fn secret_findings(text: &str) -> Vec<&'static str> {
             && parts[1].starts_with("eyJ")
             && parts.iter().all(|part| part.len() >= 4)
         {
-            push("JWT");
+            found.push(("JWT", RULE_JWT, index, Some(index..index + len)));
         }
     }
     for (index, _) in text.match_indices("://") {
-        let authority: String = text[index + 3..]
+        let start = index + 3;
+        let authority: String = text[start..]
             .chars()
             .take_while(|c| !c.is_whitespace() && !matches!(c, '/' | '`' | '\'' | '"' | ')'))
             .collect();
@@ -680,7 +813,13 @@ pub(crate) fn secret_findings(text: &str) -> Vec<&'static str> {
             if let Some((user, pass)) = userinfo.split_once(':') {
                 if !user.is_empty() && !host.is_empty() && !pass.is_empty() && !is_placeholder(pass)
                 {
-                    push("URL with credentials");
+                    let pass_at = start + user.len() + 1;
+                    found.push((
+                        "URL with credentials",
+                        RULE_URL,
+                        pass_at,
+                        Some(pass_at..pass_at + pass.len()),
+                    ));
                 }
             }
         }
@@ -714,19 +853,288 @@ pub(crate) fn secret_findings(text: &str) -> Vec<&'static str> {
             continue;
         };
         let after = &text[index + 1..];
-        if after.starts_with("//") {
+        // `https://`, and `SessionToken::new`: a path, not a key.
+        if after.starts_with("//") || (separator == ':' && after.starts_with(':')) {
             continue;
         }
-        let after = after.trim_start_matches([' ', '\t', '"', '\'', '`']);
-        let value: String = after
+        let quoted = after
+            .trim_start_matches([' ', '\t'])
+            .starts_with(['"', '\'', '`']);
+        let trimmed = after.trim_start_matches([' ', '\t', '"', '\'', '`']);
+        let value_at = index + 1 + (after.len() - trimmed.len());
+        let value: String = trimmed
             .chars()
             .take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '`' | ',' | ';' | ')'))
             .collect();
-        if chars(&value) >= 6 && !is_placeholder(&value) {
-            push(label);
+        // `config.API_KEY`: the last part names the key.
+        let name = key.rsplit('.').next().unwrap_or_default();
+        let env_key = name.chars().any(|c| c.is_ascii_uppercase())
+            && !name.chars().any(|c| c.is_ascii_lowercase());
+        // A quoted value runs to its closing quote on the same line: UI
+        // label text (`'Forgot password?'`) is not a secret.
+        let open = after
+            .trim_start_matches([' ', '\t'])
+            .chars()
+            .next()
+            .unwrap_or('"');
+        let label_text = quoted
+            && trimmed.find(['\n', open]).is_some_and(|end| {
+                trimmed[end..].starts_with(open) && is_label_text(&trimmed[..end], env_key)
+            });
+        let then = &trimmed[value.len()..];
+        // `KEY= NEXT=x` in a shell line: KEY is empty, NEXT=x the next
+        // assignment.
+        let name_len = run_len(&value, |c| c.is_ascii_alphanumeric() || c == '_');
+        let next_assignment = separator == '='
+            && !quoted
+            && after.starts_with([' ', '\t'])
+            && value.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && !value[..name_len].chars().any(|c| c.is_ascii_lowercase())
+            && value[name_len..].starts_with('=')
+            && !value[name_len..].starts_with("==");
+        if chars(&value) >= 6
+            && !next_assignment
+            && !is_placeholder(&value)
+            && !label_text
+            && is_literal_value(&value, quoted, env_key, then)
+        {
+            found.push((
+                label,
+                RULE_KEY_VALUE,
+                index,
+                Some(value_at..value_at + value.len()),
+            ));
         }
     }
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let newlines: Vec<usize> = text.match_indices('\n').map(|(index, _)| index).collect();
     found
+        .into_iter()
+        .map(|(label, rule, at, value)| SecretHit {
+            label,
+            rule,
+            line: newlines.partition_point(|newline| *newline < at) + 1,
+            value,
+        })
+        .collect()
+}
+
+/// The rules of [`secret_hits`], as refusals name them.
+pub(crate) const RULE_KEY_BLOCK: &str = "private key block";
+pub(crate) const RULE_PREFIX: &str = "known key or token prefix";
+pub(crate) const RULE_JWT: &str = "JWT shape";
+pub(crate) const RULE_URL: &str = "password in a URL";
+pub(crate) const RULE_KEY_VALUE: &str = "secret-named key with a literal value";
+
+/// Whether a word looks random like a key: token characters only, and mixed
+/// case with digits, or 16+ long with digits.
+fn looks_random(word: &str) -> bool {
+    let has = |pred: fn(&char) -> bool| word.chars().any(|c| pred(&c));
+    word.chars().all(is_token_char)
+        && has(char::is_ascii_digit)
+        && ((has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase)) || chars(word) >= 16)
+}
+
+/// Whether the whole text of a quoted value next to a secret-named key is
+/// natural-language UI label text rather than a credential:
+/// - a phrase (words split by whitespace: `'Forgot password?'`, `'Glömt
+///   lösenord'`) none of whose words looks random ([`looks_random`]);
+/// - one word of letters, around punctuation (`'Password:'`), that is
+///   capitalized (`'Hemlig'`, `'Adgangskode'`) or has non-ASCII letters
+///   (`'lösenord'`), unless the key is an env-style UPPER_CASE name. An
+///   all-lowercase ASCII word (`'hunterhunter'`) stays a hit.
+fn is_label_text(text: &str, env_key: bool) -> bool {
+    let words: Vec<&str> = text
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c: char| c.is_ascii_punctuation() || c == '…'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.is_empty() || words.iter().any(|word| looks_random(word)) {
+        return false;
+    }
+    if text.trim().contains(char::is_whitespace) {
+        return true;
+    }
+    let word = words[0];
+    let mut letters = word.chars();
+    !env_key
+        && word.chars().all(char::is_alphabetic)
+        && (!word.is_ascii()
+            || (letters.next().is_some_and(|c| c.is_uppercase())
+                && letters.all(|c| c.is_lowercase())))
+}
+
+/// Whether the value of a `key=value` pair the secret scan matched is a
+/// literal that may be a secret, rather than code or a reference to one.
+/// The shape rules, in order:
+/// - quoted (`"s3cret"`, `'x'`, `` `x` ``): a literal, a hit;
+/// - random-looking (token characters only, and mixed case with digits,
+///   or 16+ long): a hit;
+///   An identifier made of words ([`is_word_identifier`]:
+///   `secret_files_on_origin`, `refreshedAccessToken`) is not random
+///   however long;
+/// - a type name, keyword or constant, or a union of them (`string`,
+///   `string|null`, `boolean`, `undefined`, `Duration`, `None`): code;
+/// - member access, path, call, index or generic (`args.password`,
+///   `answer?.viewToken`, `foo(`, `this.x`, `process.env.X`, `Map<`,
+///   `Vec::new()`, `crate::x`): code;
+/// - an env lookup (`$X`, `${X}`, `%X%`): a reference;
+/// - an operator expression (`++x`, `--x`, `!x`, `&x`): code;
+/// - a file path (`C:/x`, `C:\x`, `/x`, `./x`, `../x`, `~/x`): a location;
+/// - followed by `=` (`const API_KEY: HeaderName = ...`): a type
+///   annotation, code;
+/// - a plain word or identifier of letters and `_` without digits
+///   (`showPassword`, `AuthToken`, `some_ident`), unless the key is an
+///   env-style UPPER_CASE name (`CLIENT_SECRET: abcdefgh`,
+///   `DB_PASSWORD=correct_horse` are hits), where only another env-style
+///   name (`TOKEN_VAR=GITHUB_TOKEN`) is code;
+/// - anything else: a hit.
+///
+/// Before all of these, quoted or not: a plain duration ([`is_duration`]:
+/// `30s`, `"15m"`) or a path by shape ([`is_path_shape`]: `/nonexistent`,
+/// `config/secrets`, `.*/KEY=1m/`) is not a credential.
+///
+/// `then` is the text right after the value.
+fn is_literal_value(value: &str, quoted: bool, env_key: bool, then: &str) -> bool {
+    const TYPES: [&str; 27] = [
+        "string",
+        "number",
+        "boolean",
+        "bigint",
+        "symbol",
+        "object",
+        "any",
+        "unknown",
+        "void",
+        "never",
+        "null",
+        "undefined",
+        "true",
+        "false",
+        "None",
+        "Some",
+        "nil",
+        "NaN",
+        "Infinity",
+        "self",
+        "Self",
+        "String",
+        "Option",
+        "Result",
+        "PathBuf",
+        "Duration",
+        "Instant",
+    ];
+    // A quoted value must end at its closing quote (`"/tmp/x Xk9p.."` is
+    // more than a path).
+    let whole = !quoted || then.starts_with(['"', '\'', '`']);
+    if whole && (is_duration(value) || is_path_shape(value)) {
+        return false;
+    }
+    if quoted {
+        return true;
+    }
+    let has = |pred: fn(&char) -> bool| value.chars().any(|c| pred(&c));
+    let identifier = is_word_identifier(value);
+    let random = value.chars().all(is_token_char)
+        && ((has(char::is_ascii_uppercase)
+            && has(char::is_ascii_lowercase)
+            && has(char::is_ascii_digit))
+            || (chars(value) >= 16 && !identifier));
+    if random {
+        return true;
+    }
+    let ident = value
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .count();
+    let rest = &value[ident..];
+    let type_name = value
+        .split('|')
+        .all(|part| TYPES.contains(&part.trim_end_matches("[]").trim_end_matches('?')));
+    let member = ident > 0
+        && !value.starts_with(|c: char| c.is_ascii_digit())
+        && [".", "?.", "!.", "(", "[", "<", "::"]
+            .iter()
+            .any(|next| rest.starts_with(next));
+    let env = value.starts_with(['$', '%']);
+    let operator = ["++", "--", "!", "(", "=", ">", "?", "&", "||"]
+        .iter()
+        .any(|op| value.starts_with(op));
+    let mut path_chars = value.chars();
+    let drive = path_chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && path_chars.next() == Some(':')
+        && path_chars.next().is_some_and(|c| c == '/' || c == '\\');
+    let path = drive
+        || value.starts_with(['/', '~'])
+        || value.starts_with("./")
+        || value.starts_with("../");
+    let typed = then
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('=')
+        .is_some_and(|rest| !rest.starts_with(['=', '>']));
+    let word = value.chars().all(|c| c.is_alphabetic() || c == '_')
+        && (!env_key || (identifier && !has(char::is_ascii_lowercase)));
+    !(type_name || member || env || operator || path || typed || word)
+}
+
+/// Whether `value` is a plain duration: digits, then a unit `ms`, `s`, `m`,
+/// `h`, `d` or `w` (`30s`, `15m`, `1000ms`, `7d`).
+fn is_duration(value: &str) -> bool {
+    let digits = run_len(value, |c| c.is_ascii_digit());
+    digits > 0 && ["ms", "s", "m", "h", "d", "w"].contains(&&value[digits..])
+}
+
+/// Whether `value` is shaped like a path: it has a `/` or `\` and none of its
+/// runs of token characters is high-entropy, that is random-looking
+/// ([`looks_random`]) or 16+ long in mixed case and not words
+/// ([`is_word_identifier`]). `/nonexistent`, `/dev/null`, `/tmp/acme/x`,
+/// `config/secrets` and the sed pattern `.*/KEY=1m/` are paths;
+/// `Zx81kLmN0pQr/aB3d` is not.
+fn is_path_shape(value: &str) -> bool {
+    let high_entropy = |run: &str| {
+        let has = |pred: fn(&char) -> bool| run.chars().any(|c| pred(&c));
+        looks_random(run)
+            || (chars(run) >= 16
+                && has(char::is_ascii_uppercase)
+                && has(char::is_ascii_lowercase)
+                && !is_word_identifier(run))
+    };
+    value.contains(['/', '\\']) && !value.split(|c: char| !is_token_char(c)).any(high_entropy)
+}
+
+/// Whether `value` reads as a code identifier made of words: ASCII letters
+/// and `_` only, two or more parts split at `_` and at camelCase humps
+/// (`secret_files_on_origin`, `refreshedAccessToken`, `HTTP_TOKEN`), and
+/// no one-letter hump inside a camelCase part (`QWxhZGRp` is base64, not
+/// words).
+fn is_word_identifier(value: &str) -> bool {
+    if !value.chars().all(|c| c.is_ascii_alphabetic() || c == '_') {
+        return false;
+    }
+    let mut parts = 0;
+    for part in value.split('_').filter(|part| !part.is_empty()) {
+        let bytes = part.as_bytes();
+        let mut humps = Vec::new();
+        let mut start = 0;
+        for at in 1..bytes.len() {
+            let upper_after_lower = bytes[at - 1].is_ascii_lowercase();
+            let acronym_end = bytes[at - 1].is_ascii_uppercase()
+                && bytes.get(at + 1).is_some_and(u8::is_ascii_lowercase);
+            if bytes[at].is_ascii_uppercase() && (upper_after_lower || acronym_end) {
+                humps.push(at - start);
+                start = at;
+            }
+        }
+        humps.push(bytes.len() - start);
+        if humps.len() > 1 && humps.iter().any(|len| *len < 2) {
+            return false;
+        }
+        parts += humps.len();
+    }
+    parts >= 2
 }
 
 pub(crate) fn refuse_secrets(texts: &[&str]) -> Result<(), DaemonError> {
@@ -1357,7 +1765,19 @@ impl Daemon {
                     .find(|settings| settings.workspace_id == workspace_id),
                 &run.settings,
             )),
-            notes: crate::plan_notes::notes_section(&snapshot.runs, run),
+            notes: {
+                let cloud_default = snapshot
+                    .workspace_settings
+                    .iter()
+                    .find(|settings| settings.workspace_id == workspace_id)
+                    .is_some_and(sambl_wire::WorkspaceSettings::cloud_by_default);
+                let notes = crate::plan_notes::notes_section(&snapshot.runs, run);
+                if cloud_default {
+                    format!("{}\n{notes}", crate::cloud_default::CLOUD_DEFAULT_LINE)
+                } else {
+                    notes
+                }
+            },
             fork: Self::fork_context(run),
         }
     }
@@ -1406,7 +1826,8 @@ impl Daemon {
             })
             .transpose()?;
         let notes = plan_notes_text(&snapshot.runs, run);
-        let (rendered, block, body_cap) = match audience {
+        // A worker block has no index (`worker_more_line`): no index budget.
+        let (rendered, block, body_cap, index_cap) = match audience {
             KnowledgeAudience::Worker => {
                 let repos = stage.and_then(|stage| worker_repos(run, stage));
                 let focus = match stage {
@@ -1416,7 +1837,7 @@ impl Daemon {
                 let rendered =
                     self.knowledge_rendered(&snapshot, run, Audience::Worker, repos, &focus);
                 let block = worker_knowledge_text(&rendered.text, None);
-                (rendered, block, KNOWLEDGE_WORKER_CAP)
+                (rendered, block, KNOWLEDGE_WORKER_CAP, 0)
             }
             KnowledgeAudience::Orchestrator => {
                 let block = self.plan_context(&snapshot, run).knowledge;
@@ -1427,7 +1848,12 @@ impl Daemon {
                     None,
                     &Focus::plan(notes),
                 );
-                (rendered, block, KNOWLEDGE_ORCHESTRATOR_CAP)
+                (
+                    rendered,
+                    block,
+                    KNOWLEDGE_ORCHESTRATOR_CAP,
+                    KNOWLEDGE_INDEX_CAP,
+                )
             }
         };
         Ok(KnowledgeBlockPreview {
@@ -1438,7 +1864,7 @@ impl Daemon {
             body_chars: rendered.body_chars,
             body_cap,
             index_chars: rendered.index_chars,
-            index_cap: KNOWLEDGE_INDEX_CAP,
+            index_cap,
             entries: rendered.entries,
         })
     }
@@ -1730,7 +2156,7 @@ impl Daemon {
             .run_id
             .as_ref()
             .and_then(|source| find_run(&snapshot.runs, source))
-            .map(|run| run.settings)
+            .map(|run| run.settings.clone())
             .unwrap_or_default();
         let auto_accept = source_settings.effective_auto_accept_knowledge(&snapshot.settings);
         let held = auto_accept && proposal.target.is_none() && !duplicates.is_empty();
@@ -2690,6 +3116,96 @@ mod tests {
         }
     }
 
+    /// The key=value rule looks at the value's shape: code and references
+    /// pass, literals in the same places are still refused (run-430106).
+    #[test]
+    fn secret_findings_skip_code_values_and_keep_literals() {
+        let code = [
+            "  token: string;",
+            "  token: string | null;",
+            "  password: string|null,",
+            "  apiKey: boolean = false;",
+            "  secret?: unknown; token: undefined",
+            "const token = ++this.loadSeq;",
+            "const password = args.password;",
+            "this.showPassword = !this.showPassword;",
+            "showPassword = !showPassword",
+            "viewToken: answer?.viewToken,",
+            "const tokenSpy = jasmine.createSpy('token');",
+            "password: process.env.E2E_PASSWORD!,",
+            "E2E_PASSWORD: process.env.E2E_PASSWORD,",
+            "token = this.auth.token;",
+            "const tokens = new Map<string, number>(); tokenMap: Map<string>",
+            "X_CLIENT_SECRET=C:/Users/dev/secrets/client.json",
+            "SECRET_FILE=C:\\work\\secrets\\client.json",
+            "TOKEN_PATH=/etc/acme/token.json",
+            "secretsDir: ./config/secrets",
+            "PASSWORD_FILE=~/acme/password.txt",
+            "password: $DB_PASS",
+            "password=%DB_PASS%",
+            "token = refreshed",
+            "const resetToken = newToken;",
+            "passwordLabel: translate(",
+            "authToken: AuthToken",
+            "false hits like token: string and showPassword = !showPassword",
+        ];
+        for text in code {
+            assert!(
+                secret_findings(text).is_empty(),
+                "{text:?} is code, got {:?}",
+                secret_findings(text)
+            );
+        }
+        let literals = [
+            ("  token: 'Xk9pL2mQ8vR4tY';", "token"),
+            ("  token: \"string\";", "token"),
+            ("const token = \"plainwords\";", "token"),
+            ("const password = `hunterhunter`;", "password"),
+            ("this.showPassword = Hunter22Pass;", "password"),
+            ("viewToken: aB3dE5fG7hJ9,", "token"),
+            ("X_CLIENT_SECRET=Zx81kLmN0pQr", "secret"),
+            ("token = abcdefghijklmnopqrst", "token"),
+            ("CLIENT_SECRET: abcdefgh", "secret"),
+            ("DB_PASSWORD=hunter22", "password"),
+            ("password: --Sup3rS3cret9", "password"),
+        ];
+        for (text, label) in literals {
+            assert!(
+                secret_findings(text).contains(&label),
+                "{text:?} should be refused as {label}, got {:?}",
+                secret_findings(text)
+            );
+        }
+    }
+
+    #[test]
+    fn secret_hits_give_lines_and_value_spans() {
+        let text = "fn main() {}\nconst key = 'ghp_0123456789abcdefghij0123456789ABCD';\n\nDB_PASSWORD=hunter22\n-----BEGIN RSA PRIVATE KEY-----\n";
+        let hits = secret_hits(text);
+        let shown: Vec<(&str, usize, Option<&str>)> = hits
+            .iter()
+            .map(|hit| {
+                (
+                    hit.label,
+                    hit.line,
+                    hit.value.clone().map(|span| &text[span]),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("private key", 5, None),
+                (
+                    "API token",
+                    2,
+                    Some("ghp_0123456789abcdefghij0123456789ABCD")
+                ),
+                ("password", 4, Some("hunter22")),
+            ]
+        );
+    }
+
     /// The UI's editor warns with the same scan; both run this fixture.
     #[test]
     fn secret_findings_agree_with_the_shared_ui_fixture() {
@@ -2846,7 +3362,8 @@ mod tests {
         pending.origin.as_mut().unwrap().landed_at = Some(NOW.to_string());
         assert!(fresh(&pending).contains("STALE (path tools/dev.cjs missing): On the branch"));
 
-        // The cap: whole entries while they fit, the rest in the index.
+        // The cap: whole entries while they fit, the rest in the index
+        // (an orchestrator's; a worker's has one search line instead).
         let many: Vec<KnowledgeEntry> = (0..40)
             .map(|n| {
                 let mut e = entry(
@@ -2862,7 +3379,7 @@ mod tests {
         for cap in [KNOWLEDGE_WORKER_CAP, KNOWLEDGE_ORCHESTRATOR_CAP, 1_000] {
             let parts = render_parts(
                 &many,
-                Audience::Worker,
+                Audience::Orchestrator,
                 "w",
                 "",
                 None,
@@ -2884,10 +3401,29 @@ mod tests {
                 assert!(text.contains(&format!("\n- [kn-{n}] test: Suite {n}\n")));
             }
             assert!(text.ends_with(INDEX_SHOW_LINE), "{text}");
+            // The worker block: the same entries in full, then one line.
+            let worker = render_parts(
+                &many,
+                Audience::Worker,
+                "w",
+                "",
+                None,
+                &Focus::default(),
+                cap,
+                NOW,
+            );
+            assert_eq!(worker.full, parts.full);
+            assert_eq!((worker.index_only, worker.unlisted), (0, 40 - parts.full));
+            let more = worker_more_line(40 - parts.full);
+            assert_eq!(worker.index_chars, more.chars().count() + 1);
+            let bodies = &text[..text.find("\nIndex of the other").unwrap()];
+            assert_eq!(worker.text, format!("{bodies}\n{more}"));
+            assert_eq!(worker_more_count(&more), Some(40 - parts.full));
+            assert!(!worker.text.contains("test: Suite"), "{}", worker.text);
         }
         let parts = render_parts(
             &many,
-            Audience::Worker,
+            Audience::Orchestrator,
             "w",
             "",
             None,
@@ -2911,14 +3447,17 @@ mod tests {
             at: NOW.to_string(),
             by: KnowledgeAuthor::user(),
         });
-        let text = render(&mixed, Audience::Worker, "w", "", None, 3_000, NOW);
+        let text = render(&mixed, Audience::Orchestrator, "w", "", None, 3_000, NOW);
         assert!(!text.contains("- [kn-0] STALE"));
         assert!(text.contains("- [kn-0] test: STALE: Suite 0\n"));
         assert!(text.contains("- [kn-1] Suite 1:"));
-        // Everything fits: no index.
-        let text = render(&many[..3], Audience::Worker, "w", "", None, 6_000, NOW);
-        assert!(!text.contains("Index of the other"));
-        assert!(!text.contains(INDEX_SHOW_LINE));
+        // Everything fits: no index, no search line.
+        for audience in [Audience::Worker, Audience::Orchestrator] {
+            let text = render(&many[..3], audience, "w", "", None, 6_000, NOW);
+            assert!(!text.contains("Index of the other"));
+            assert!(!text.contains(INDEX_SHOW_LINE));
+            assert!(!text.contains(WORKER_MORE_FIND));
+        }
         // Nothing applies: nothing is rendered.
         assert_eq!(render(&[], Audience::Worker, "w", "", None, 6_000, NOW), "");
     }
@@ -2960,7 +3499,7 @@ mod tests {
         ];
         let parts = render_parts(
             &entries,
-            Audience::Worker,
+            Audience::Orchestrator,
             "w",
             "",
             None,
@@ -3042,6 +3581,17 @@ mod tests {
                 audience == Audience::Orchestrator || e.section != KnowledgeSection::TestCommands
             };
             let expected = entries.iter().filter(applies).count();
+            if audience == Audience::Worker {
+                assert_eq!(
+                    (parts.index_only, parts.unlisted),
+                    (0, expected - parts.full)
+                );
+                assert!(index_lines(&parts.text).is_empty());
+                assert!(parts
+                    .text
+                    .ends_with(&format!("\n{}", worker_more_line(parts.unlisted))));
+                continue;
+            }
             assert_eq!(parts.full + parts.index_only, expected);
             assert_eq!(index_lines(&parts.text).len(), parts.index_only);
             for e in entries.iter().filter(applies) {
@@ -3057,7 +3607,164 @@ mod tests {
                 assert_eq!(title.chars().count(), KNOWLEDGE_INDEX_TITLE_MAX, "{line}");
                 assert!(title.ends_with("..."));
             }
+            assert_eq!(parts.unlisted, 0);
+            assert!(!parts.text.contains(INDEX_MORE_PREFIX));
         }
+    }
+
+    /// 500+ entries (the booking fixture's 40, repeated with new ids, and
+    /// each tagged): the index once dropped every title to fit, leaving
+    /// `- [kn-77847] environment:`. Now it keeps titles, lists the first
+    /// entries in fill order and ends with how many more and how to find
+    /// them.
+    #[test]
+    fn knowledge_index_over_its_cap_keeps_titles_and_lists_fewer() {
+        let fixture: Vec<KnowledgeEntry> =
+            serde_json::from_str(include_str!("knowledge_booking.fixture.json")).unwrap();
+        let entries: Vec<KnowledgeEntry> = (0..13)
+            .flat_map(|copy| {
+                fixture.iter().map(move |e| {
+                    let mut e = e.clone();
+                    e.id = KnowledgeId(format!("{}{copy:02}", e.id.0));
+                    e.status = KnowledgeStatus::Active;
+                    e.verified_at = NOW.to_string();
+                    if copy % 3 == 0 {
+                        e.stale = Some(StaleMark {
+                            reason: "moved".into(),
+                            at: NOW.to_string(),
+                            by: KnowledgeAuthor::user(),
+                        });
+                    }
+                    e
+                })
+            })
+            .collect();
+        assert!(entries.len() >= 500);
+        for cap in [KNOWLEDGE_ORCHESTRATOR_CAP, KNOWLEDGE_WORKER_CAP] {
+            let parts = render_parts(
+                &entries,
+                Audience::Orchestrator,
+                "w",
+                "",
+                None,
+                &Focus::default(),
+                cap,
+                NOW,
+            );
+            assert!(
+                parts.index_chars <= KNOWLEDGE_INDEX_CAP,
+                "{} > {KNOWLEDGE_INDEX_CAP}",
+                parts.index_chars
+            );
+            let lines = index_lines(&parts.text);
+            assert_eq!(lines.len(), parts.index_only);
+            assert!(parts.index_only >= 100, "{} listed", parts.index_only);
+            assert!(parts.unlisted > 0);
+            for line in &lines {
+                // `- [kn-1] section: TAGS: title`: a title after the colons.
+                let after = line.split_once("] ").unwrap().1;
+                let title = after.rsplit(": ").next().unwrap();
+                assert!(
+                    !title.trim().is_empty() && !title.ends_with(':') && title != after,
+                    "no title: {line}"
+                );
+                assert!(title.chars().count() <= INDEX_CUT_TITLE_MAX, "{line}");
+            }
+            // The listed ones are the first not in full, in fill order.
+            let rest: Vec<&KnowledgePreviewEntry> =
+                parts.entries.iter().filter(|e| !e.full).collect();
+            assert_eq!(rest.len(), parts.index_only + parts.unlisted);
+            for (line, e) in lines.iter().zip(&rest) {
+                assert!(line.starts_with(&format!("- [{}] ", e.id.0)), "{line}");
+            }
+            assert!(
+                parts.text.ends_with(&format!(
+                    "\n{INDEX_MORE_PREFIX}{} more not listed; find them: sambl workspace knowledge search <words>... [--section <s>]\n{INDEX_SHOW_LINE}",
+                    parts.unlisted
+                )),
+                "{}",
+                &parts.text[parts.text.len() - 400..]
+            );
+        }
+    }
+
+    /// A booking-sized workspace (the fixture 13 times, 500+ entries): the
+    /// worker block keeps the same entries in full and drops the index, at
+    /// most `KNOWLEDGE_INDEX_CAP` (9,000) chars, for one line; the cloud
+    /// brief gets the same text with a line it can use.
+    #[test]
+    fn a_booking_sized_worker_block_has_no_index_and_the_same_bodies() {
+        let fixture: Vec<KnowledgeEntry> =
+            serde_json::from_str(include_str!("knowledge_booking.fixture.json")).unwrap();
+        let entries: Vec<KnowledgeEntry> = (0..13)
+            .flat_map(|copy| {
+                fixture.iter().map(move |e| {
+                    let mut e = e.clone();
+                    e.id = KnowledgeId(format!("{}{copy:02}", e.id.0));
+                    e.status = KnowledgeStatus::Active;
+                    e.verified_at = NOW.to_string();
+                    e
+                })
+            })
+            .collect();
+        let worker = render_parts(
+            &entries,
+            Audience::Worker,
+            "w",
+            "",
+            None,
+            &Focus::default(),
+            KNOWLEDGE_WORKER_CAP,
+            NOW,
+        );
+        // What the worker block was: the same bodies and the index.
+        let rest: Vec<(&KnowledgeEntry, Freshness, Rank)> =
+            ranked(&entries, Audience::Worker, "", None, &Focus::default(), NOW)
+                .into_iter()
+                .filter(|(e, _, _)| !worker.entries.iter().any(|p| p.id == e.id && p.full))
+                .collect();
+        let (index, listed) = index_part(&rest);
+        assert!(listed >= 100);
+        let bodies = &worker.text[..worker.text.len() - worker.index_chars];
+        assert_eq!(chars(bodies), worker.body_chars);
+        assert!(worker.full >= 5, "{} in full", worker.full);
+        assert_eq!((worker.index_only, worker.unlisted), (0, rest.len()));
+        assert_eq!(
+            worker.text,
+            format!("{bodies}\n{}", worker_more_line(rest.len()))
+        );
+        assert!(!worker.text.contains("Index of the other"));
+        assert!(!worker.text.contains(INDEX_SHOW_LINE));
+        let before = chars(bodies) + 1 + chars(&index);
+        let after = chars(&worker.text);
+        assert!(before - after >= 8_000, "{before} -> {after}");
+        eprintln!("booking-sized worker block: {before} -> {after} chars");
+        // The cloud brief (cloud workers: a private-build part, build.rs):
+        #[cfg(sambl_cloud)]
+        {
+            // The cloud brief: the same bodies; no sambl command, a line it can use.
+            let cloud = crate::cloud::cloud_knowledge(&worker.text);
+            assert!(cloud.starts_with(bodies), "{cloud}");
+            assert!(!cloud.contains("sambl "), "{cloud}");
+            assert!(cloud.ends_with(&format!(
+                "\n{} more entries are not available here: the entries above are all you get.",
+                rest.len()
+            )));
+        }
+    }
+
+    #[test]
+    fn knowledge_index_line_falls_back_to_the_body_for_an_empty_title() {
+        let e = entry(
+            "kn-1",
+            KnowledgeSection::Run,
+            "  ",
+            "\nStart the api first\nthen web",
+        );
+        assert_eq!(
+            index_line(&e, &Freshness::Fresh, 80),
+            "- [kn-1] run: Start the api first"
+        );
     }
 
     #[test]
@@ -3097,7 +3804,7 @@ mod tests {
         // A cap with room for the header only: everything is in the index.
         let parts = render_parts(
             &entries,
-            Audience::Worker,
+            Audience::Orchestrator,
             "w",
             "",
             None,
@@ -3132,7 +3839,14 @@ mod tests {
                 !worker.contains("kn-1") && !worker.contains("kn-2"),
                 "{worker}"
             );
-            assert!(worker.contains("[kn-3]") && worker.contains("[kn-4]"));
+            if cap == 130 {
+                assert!(
+                    worker.ends_with(&format!("\n{}", worker_more_line(2))),
+                    "{worker}"
+                );
+            } else {
+                assert!(worker.contains("[kn-3]") && worker.contains("[kn-4]"));
+            }
             let orchestrator = render(&entries, Audience::Orchestrator, "w", "", None, cap, NOW);
             for id in ["kn-1", "kn-2", "kn-3", "kn-4"] {
                 assert!(orchestrator.contains(&format!("[{id}]")), "{orchestrator}");
@@ -3145,7 +3859,8 @@ mod tests {
 
     /// The booking workspace's 40 entries (export of 2026-10-01): before the
     /// index, a worker brief held 5 in full, 9 by title and 19 only as a
-    /// count. Now every entry a worker gets reaches its brief.
+    /// count. Then an index listed the rest by title; now a worker gets the
+    /// bodies and one line counting the rest, found with knowledge search.
     #[test]
     fn every_booking_entry_reaches_a_worker_brief() {
         let entries: Vec<KnowledgeEntry> =
@@ -3177,25 +3892,17 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(worker.full + worker.index_only, for_workers.len());
-        for e in &for_workers {
-            assert!(
-                worker.text.contains(&format!("- [{}] ", e.id.0)),
-                "{} ({}) missing from the worker brief",
-                e.id.0,
-                e.title
-            );
-        }
-        // The ones that never reached workers before.
-        for id in ["kn-74498", "kn-77847", "kn-77908"] {
-            assert!(worker.text.contains(&format!("- [{id}] ")), "{id}");
-        }
-        assert!(worker.text.ends_with(INDEX_SHOW_LINE));
+        assert_eq!(worker.full + worker.unlisted, for_workers.len());
+        assert_eq!(worker.index_only, 0);
+        // Not in full: counted by the search line, found by search.
+        assert!(worker
+            .text
+            .ends_with(&format!("\n{}", worker_more_line(worker.unlisted))));
         // Skip-and-continue packs at least the 5 bodies of before.
         assert!(worker.full >= 5, "{} in full", worker.full);
         eprintln!(
-            "booking worker brief: {} in full, {} index-only, bodies {} of {KNOWLEDGE_WORKER_CAP} chars, index {} of {KNOWLEDGE_INDEX_CAP} chars",
-            worker.full, worker.index_only, worker.body_chars, worker.index_chars
+            "booking worker brief: {} in full, {} by search, bodies {} of {KNOWLEDGE_WORKER_CAP} chars, search line {} chars",
+            worker.full, worker.unlisted, worker.body_chars, worker.index_chars
         );
         // The orchestrator gets the test commands too.
         let orchestrator = render(

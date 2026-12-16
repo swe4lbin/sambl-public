@@ -101,6 +101,13 @@
 .sv-cloud-branches { display: grid; gap: 4px; }
 .sv-cloud-branches ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .sv-cloud-branches li { overflow-wrap: anywhere; }
+/* A multi-repo attempt: one group per repo; the approval it waits for is a need, so tinted. */
+.sv-cloud-repo { display: grid; gap: 2px; }
+.sv-cloud-repo + .sv-cloud-repo { margin-top: 4px; }
+.sv-cloud-repo-name { color: var(--text-2); overflow-wrap: anywhere; }
+.sv-cloud-approval { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--need) 30%, transparent); border-radius: var(--r-s); background: var(--need-soft); }
+.sv-cloud-approval p { margin: 0; color: var(--text); overflow-wrap: anywhere; }
+.cloud-origins { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; color: var(--dim); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .pform-runs-on { display: inline-flex; align-items: center; gap: 6px; color: var(--dim); font-size: var(--text-sm); }
 .cloud-approval { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; color: var(--dim); font-size: var(--text-sm); }
 .cloud-deny { display: grid; gap: 6px; }

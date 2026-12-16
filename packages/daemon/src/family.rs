@@ -697,6 +697,33 @@ impl Daemon {
         Ok(seq)
     }
 
+    /// The plans and attention, with the stages and attempts that decide
+    /// the unreleased waits of `waiting` (every plan when `None`): those of
+    /// the plans waited for and their subplans. Every plan's (the whole
+    /// `plans_snapshot`) held the lock for half a second or more on a
+    /// long-used journal, at each archive, restore and dispatch.
+    pub(crate) fn waits_snapshot(&self, waiting: Option<&RunId>) -> Result<Snapshot, DaemonError> {
+        let runs = self.journal.runs()?;
+        let mut decide: Vec<RunId> = Vec::new();
+        let waits = runs
+            .iter()
+            .filter(|run| waiting.is_none_or(|id| run.id == *id))
+            .flat_map(|run| &run.waits);
+        for wait in waits.filter(|wait| wait.released_at.is_none()) {
+            let family = std::iter::once(&wait.run_id).chain(
+                children_of(&runs, &wait.run_id)
+                    .into_iter()
+                    .map(|child| &child.id),
+            );
+            for run_id in family {
+                if !decide.contains(run_id) {
+                    decide.push(run_id.clone());
+                }
+            }
+        }
+        Ok(self.journal.plans_snapshot_of(&decide)?)
+    }
+
     /// Latch every unreleased wait whose condition now holds
     /// (`RunWaitReleased`, plus a notice to the waiting plan's orchestrator),
     /// whatever the plan's start policy or pause. Also keeps one `plan-wait`
@@ -718,7 +745,7 @@ impl Daemon {
         {
             return Ok(Vec::new());
         }
-        let snapshot = self.journal.plans_snapshot()?;
+        let snapshot = self.waits_snapshot(None)?;
         let mut seqs = Vec::new();
         for run in &snapshot.runs {
             let mut archived_targets = Vec::new();

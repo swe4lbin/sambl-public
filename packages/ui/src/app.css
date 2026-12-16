@@ -398,6 +398,12 @@ button:disabled { cursor: not-allowed; opacity: .42; }
 .pane-role-shell { color: var(--faint); }
 .pane-trust { color: var(--ok, var(--dim)); }
 .pane-skip { flex: none; padding: 2px 6px; border-radius: var(--pill); color: var(--need); background: var(--need-soft); font: 9px var(--m); letter-spacing: .02em; white-space: nowrap; }
+/* The Claude account of a pane's session, while more than one is enabled. */
+.account-chip { flex: none; max-width: 14ch; overflow: hidden; text-overflow: ellipsis; padding: 2px 6px; border-radius: var(--pill); color: var(--dim); background: var(--hov2); font: 9px var(--m); letter-spacing: .02em; white-space: nowrap; }
+.account-move { position: relative; flex: none; }
+.account-move-menu { position: absolute; top: 100%; right: 0; z-index: 20; display: flex; flex-direction: column; gap: 4px; padding: 6px; border-radius: 6px; background: var(--bg-3); border: 1px solid var(--line-2); box-shadow: 0 4px 14px rgba(0,0,0,.25); white-space: nowrap; }
+.account-move-chip { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: var(--pill); color: var(--dim); background: var(--hov2); font: 9px var(--m); white-space: nowrap; }
+.account-move-off { border: 0; background: none; color: inherit; cursor: pointer; padding: 0 2px; font: inherit; }
 .tile .state.working { color: var(--run); }
 .tile .state.waiting { color: var(--faint); }
 .tile .state.stopped { color: var(--faint); }
@@ -1053,3 +1059,19 @@ button[aria-busy='true'] { cursor: progress; }
 .check-host-power-badge[data-state="starting"], .check-host-power-badge[data-state="stopping"] { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 34%, transparent); }
 .check-host-power-badge[data-state="error"] { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 34%, transparent); background: var(--bad-soft); }
 .check-host-power-ids { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+/* Settings: Claude accounts (ClaudeAccountsSettings.tsx). Tinted only when one needs you. */
+.ca-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.ca-row { display: grid; gap: 4px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line2); border-radius: var(--rs); }
+.ca-row[data-state="needs-setup"], .ca-row[data-state="duplicate"] { border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.ca-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2); min-width: 0; }
+.ca-label { color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
+.ca-default { font-size: var(--text-xs); }
+.ca-state { color: var(--dim); font-size: var(--text-xs); }
+.ca-state[data-state="needs-setup"], .ca-state[data-state="duplicate"] { color: var(--warn); }
+.ca-folder { font-size: var(--text-xs); overflow-wrap: anywhere; }
+.ca-who { color: var(--dim); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.ca-meter .um-acct { display: grid; gap: 3px; }
+.ca-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ca-rename { display: inline-flex; gap: 6px; min-width: 0; }
+.ca-form { display: grid; gap: 8px; min-width: 0; }
+.ca-form label:not(.launch-check) { display: grid; gap: 4px; min-width: 0; color: var(--dim); font-size: var(--text-sm); font-weight: 500; }

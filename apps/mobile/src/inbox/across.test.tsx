@@ -85,12 +85,12 @@ afterEach(() => {
 });
 
 describe('one Inbox across homes', () => {
-  it('merges both homes in one order (blocking first, then oldest), labels each card with its home, one badge', async () => {
+  it('merges both homes in one order (blocking first, then newest), labels each card with its home, one badge', async () => {
     await setup(
       [brief('desk-soon', 'desk-soon', { urgency: 'soon', created_at: created(1) }), brief('desk-block', 'desk-block', { urgency: 'blocking', created_at: created(5) })],
       [brief('mac-block', 'mac-block', { urgency: 'blocking', created_at: created(2) }), brief('mac-soon', 'mac-soon', { urgency: 'soon', created_at: created(3) })],
     );
-    expect(rowIds()).toEqual(['mac-block', 'desk-block', 'desk-soon', 'mac-soon']);
+    expect(rowIds()).toEqual(['desk-block', 'mac-block', 'mac-soon', 'desk-soon']);
     expect(within(screen.getByTestId('brief-row-mac-block')).getByText(/^Mac mini · /)).toBeTruthy();
     expect(within(screen.getByTestId('brief-row-desk-soon')).getByText(/^Windows PC · /)).toBeTruthy();
     expect(screen.getByTestId('badge')).toHaveTextContent('4:true');

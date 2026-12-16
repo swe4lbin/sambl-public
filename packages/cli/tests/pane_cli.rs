@@ -1,4 +1,4 @@
-//! `sambl pane sleep|wake` and pane states in `sambl snapshot`, against a
+//! `sambl pane sleep|wake|move-account` and pane states in `sambl snapshot`, against a
 //! live daemon over HTTP. The pane is a plain terminal: it sleeps and wakes
 //! like an agent pane, without any agent.
 use sambl_daemon::{http, Daemon};
@@ -95,6 +95,22 @@ fn pane_sleep_and_wake_show_in_snapshot() {
     sambl(&url, &tmp, &["pane", "wake", "--pane", "pane-shell"]);
     let woken = pane_line(&url, &tmp);
     assert!(woken.contains("live (agent-"), "{woken}");
+
+    // Only a Claude Code pane's conversation moves to another account.
+    let not_claude = run(
+        &url,
+        &tmp,
+        &["pane", "move-account", "pane-shell", "--to", "main"],
+    );
+    assert!(!not_claude.status.success());
+    let stderr = String::from_utf8_lossy(&not_claude.stderr);
+    assert!(
+        stderr.contains("pane pane-shell is not a Claude Code pane"),
+        "{stderr}"
+    );
+    let no_account = run(&url, &tmp, &["pane", "move-account", "pane-shell"]);
+    assert!(!no_account.status.success());
+    assert!(String::from_utf8_lossy(&no_account.stderr).contains("needs '--to <value>'"));
 
     let snapshot: serde_json::Value =
         serde_json::from_str(&sambl(&url, &tmp, &["snapshot", "--json"])).unwrap();

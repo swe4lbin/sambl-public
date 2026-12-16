@@ -1,7 +1,8 @@
 /*
  * The Inbox's order and grouping (app-design, "Inbox"): blocking briefs
- * first, oldest first (they have waited longest), then soon, then attention
- * items; fyi briefs go to Updates, never mixed in. Briefs of one plan stack
+ * first, then soon, each newest first (the order of every brief list: the
+ * desktop and web phone, packages/ui briefs-model compareEntries, and the
+ * daemon's /app/inbox); fyi briefs go to Updates, never mixed in. Briefs of one plan stack
  * under a quiet plan head when more than two of that plan are open. Pure, so
  * the screens and the tests share it.
  */
@@ -29,17 +30,24 @@ export const needsYou = (brief: Pick<Brief, 'status' | 'to' | 'urgency'>) => bri
 /** Updates: open fyi briefs (reports, digests). */
 export const isUpdate = (brief: Pick<Brief, 'status' | 'urgency'>) => brief.status === 'open' && brief.urgency === 'fyi';
 
+/** Newest first; a missing or unreadable time sorts after every real one. */
+export function newestFirst(a: number | undefined, b: number | undefined): number {
+  if (a === b) return 0;
+  if (a === undefined) return 1;
+  if (b === undefined) return -1;
+  return b - a;
+}
+
 /**
- * Inbox order: blocking, then soon; within each, agents' briefs before
- * attention items; then briefs left for the desk; then the oldest first.
- * Stable for ties.
+ * Inbox order: blocking, then soon; within each, briefs left for the desk
+ * after the others; then the newest first. 0 for ties: the sorts keep the
+ * given order.
  */
 export function compareBriefs(a: Brief, b: Brief): number {
   return (
     URGENCY_RANK[a.urgency] - URGENCY_RANK[b.urgency] ||
-    Number(isAttention(a)) - Number(isAttention(b)) ||
     Number(!!a.needs_desk) - Number(!!b.needs_desk) ||
-    (parseTime(a.created_at) ?? Infinity) - (parseTime(b.created_at) ?? Infinity)
+    newestFirst(parseTime(a.created_at), parseTime(b.created_at))
   );
 }
 
@@ -72,7 +80,7 @@ export type HomeInboxItem = InboxItem & { homeId: string };
 
 /**
  * One Needs-you list across every paired home (app-design, "Homes": Inbox merges every home's
- * items): all homes' briefs in one order (blocking first, oldest first; ties keep the homes'
+ * items): all homes' briefs in one order (blocking first, newest first; ties keep the homes'
  * order), a plan's stack per home (plans never merge across homes).
  */
 export function inboxItemsAcross(homes: readonly HomeBriefs[]): HomeInboxItem[] {
@@ -107,8 +115,8 @@ export function inboxItemsAcross(homes: readonly HomeBriefs[]): HomeInboxItem[] 
 export function updateIds(briefs: readonly Brief[]): string[] {
   return briefs
     .filter(isUpdate)
-    .map((brief, index) => ({ brief, index, at: parseTime(brief.created_at) ?? 0 }))
-    .sort((a, b) => b.at - a.at || a.index - b.index)
+    .map((brief, index) => ({ brief, index }))
+    .sort((a, b) => newestFirst(parseTime(a.brief.created_at), parseTime(b.brief.created_at)) || a.index - b.index)
     .map(({ brief }) => brief.id);
 }
 

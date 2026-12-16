@@ -26,6 +26,9 @@ fn run(id: &str, root: &str) -> Run {
         ownership: Default::default(),
         kind: RunKind::Plan,
         session: None,
+        last_user_contact: None,
+        contact_recorded: false,
+        kept: false,
     }
 }
 
@@ -52,13 +55,18 @@ fn stage(id: &str) -> Stage {
         risk_accepted: None,
         auto_added: false,
         runs_on: None,
+        cloud_primary: None,
+        local_reason: None,
     }
 }
 
 fn attempt(id: &str, run: &str, stage: &str, status: AttemptStatus) -> StageAttempt {
     StageAttempt {
         briefed_knowledge: Vec::new(),
+        start_commits: Vec::new(),
         cloud: None,
+        handover: None,
+        brief_sections: None,
         id: id.into(),
         run_id: RunId(run.into()),
         stage_id: StageId(stage.into()),
@@ -109,12 +117,15 @@ fn check(id: &str, run: &str, status: CheckState) -> Check {
         skipped: Vec::new(),
         commit: None,
         repo_commits: Vec::new(),
+        trees: Vec::new(),
+        full_requested: false,
         timeout_secs: 60,
         memory_limit: 0,
         log_path: String::new(),
         started_at: "1".into(),
         started_by: "daemon".into(),
         waiting_for: None,
+        no_slot: None,
         host_wait: None,
         status,
         finished_at: None,
@@ -123,6 +134,7 @@ fn check(id: &str, run: &str, status: CheckState) -> Check {
         last_lines: None,
         memory_limit_hit: None,
         checkout_changes: None,
+        not_reusable: None,
         results: Vec::new(),
         remote: None,
     }
@@ -151,12 +163,16 @@ fn spawned(agent: &str, pane: &str, cols: u16) -> Event {
                     skip_permissions: None,
                     permission_mode: None,
                     allowed_tools: Vec::new(),
+                    claude_account: None,
+                    claude_fork_from: None,
                 },
                 cols,
                 rows: 24,
             }),
             sleeping: None,
             trust_accepted: None,
+            usage_limit: None,
+            account_move: None,
         },
     }
 }
@@ -194,7 +210,7 @@ fn panes_json(j: &Journal) -> serde_json::Value {
 }
 
 /// A pane history with resize spam, sleeps and wakes, a pane closed and
-/// spawned again, and one closed for good.
+/// spawned again, and one replaced for good.
 fn pane_history(j: &mut Journal) {
     j.append(&spawned("a1", "p1", 80)).unwrap();
     for cols in [81, 82, 83, 83, 84] {
@@ -213,12 +229,14 @@ fn pane_history(j: &mut Journal) {
     .unwrap();
     j.append(&spawned("a3", "p2", 100)).unwrap();
     j.append(&resized("p2", 101)).unwrap();
-    // p3: closed for good.
+    // p3: gone for good, replaced by p1 (a replacement closes it too).
     j.append(&spawned("a4", "p3", 70)).unwrap();
     j.append(&resized("p3", 71)).unwrap();
     j.append(&slept("p3", "gone")).unwrap();
-    j.append(&Event::PaneClosed {
+    j.append(&Event::PaneReplaced {
         pane_id: PaneId("p3".into()),
+        by: PaneId("p1".into()),
+        at: "7".into(),
     })
     .unwrap();
 }
@@ -457,11 +475,18 @@ fn recent_snapshot_matches_the_filtered_full_snapshot() {
             .unwrap();
         }
         // Dismissed briefs and attention items, open slider suggestions.
+        // Dismissed just now: a recent snapshot drops closed briefs a week
+        // old (`Snapshot::slim_recent`).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            .to_string();
         let dismissed = |brief_id: String| Event::BriefDismissed {
             brief_id,
             by: BriefResponder::Device,
             by_id: Some("device-1".into()),
-            at: "2000".into(),
+            at: now.clone(),
         };
         for n in 0..2 {
             j.append(&Event::BriefCreated {

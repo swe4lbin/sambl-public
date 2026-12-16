@@ -261,6 +261,28 @@ describe('the Overview: the sidebar widened', () => {
   });
 });
 
+describe('plan rows: last contact and keep pin', () => {
+  it('show a muted contact hint (kind in its tooltip) and pin kept plans', () => {
+    act(() => usePool.setState((s) => ({
+      runs: s.runs.map((run) => run.id === 'a' ? { ...run, kept: true, contactRecorded: true, lastUserContact: { at: String(Date.now() - 3 * 86_400_000), kind: 'chat' as const } }
+        : run.id === 'b' ? { ...run, lastUserContact: { at: String(Date.now() - 20 * 86_400_000), kind: 'brief_answer' as const, backfilled: true } }
+        : run.id === 'c' ? { ...run, contactRecorded: true }
+        : run),
+    })));
+    render();
+    const hint = (id: string) => host.querySelector(`.ov-row[data-plan="${id}"] .ov-name .contact-hint`)!;
+    expect(hint('a').textContent).toBe('talked 3d ago');
+    expect(hint('a').getAttribute('title')).toMatch(/^Last contact: chat, /);
+    expect(hint('b').textContent).toBe('backfilled 20d ago');
+    expect(hint('b').getAttribute('title')).toContain('brief answer');
+    expect(hint('c').textContent).toBe('no recorded contact');
+    expect(hint('c').getAttribute('data-contact')).toBe('never');
+    expect(hint('a-sub').getAttribute('data-contact')).toBe('unknown');
+    expect(host.querySelector('.ov-row[data-plan="a"] .pin-mark')?.getAttribute('title')).toContain('Kept');
+    expect(host.querySelector('.ov-row[data-plan="b"] .pin-mark')).toBeNull();
+  });
+});
+
 describe('needs-you rows', () => {
   it('show one row per plan that needs the user, most urgent first, with the need and its own action', async () => {
     render();
@@ -328,6 +350,41 @@ describe('needs-you rows', () => {
     expect([...panel.querySelectorAll('li')].map((item) => item.textContent)).toEqual(['Parser rewritedone and landed']);
     click([...panel.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent === 'Archive 1'));
     expect(usePool.getState().runs.find((run) => run.id === 'a')?.archived).toBe(true);
+  });
+
+  it('archive the checked plans in one batch request when live, then show each plan archived or refused why', async () => {
+    act(() => usePool.setState((s) => ({
+      messages: [],
+      runStages: { ...s.runStages, a: [stage('a1', 'Tokenizer', 'done')], 'a-sub': [stage('d1', 'Draft', 'done')], b: [stage('b1', 'Outline docs', 'done')] },
+      stages: [stage('a1', 'Tokenizer', 'done')],
+      runs: s.runs.map((run) => run.id === 'a' || run.id === 'b' ? { ...run, branches: [branch({ landed: { at: ms(1), from: 'x', to: 'y' } })] } : run),
+    })));
+    vi.mocked(postCmd).mockClear().mockImplementation(async (_base, params) => (params as { kind: string }).kind === 'runs-set-archived'
+      ? { result: { seqs: [7], plans: [{ run_id: 'a' }, { run_id: 'b', refused: 'unknown run b' }] } }
+      : {});
+    render();
+    click(host.querySelector('.ov-ws[data-ws="root:c:/work/app"] .ov-tidy'));
+    const panel = host.querySelector('.ov-tidy-panel')!;
+    click([...panel.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent === 'Archive 2'));
+    await flush();
+    const batches = vi.mocked(postCmd).mock.calls.filter(([, params]) => (params as { kind: string }).kind.includes('archived'));
+    expect(batches).toEqual([['http://daemon.test', { kind: 'runs-set-archived', run_ids: ['a', 'b'], archived: true }]]);
+    const results = host.querySelector('.ov-tidy-results')!;
+    expect([...results.querySelectorAll('li')].map((item) => `${item.getAttribute('data-result')}:${item.textContent}`))
+      .toEqual(['archived:Parser rewritearchived', 'refused:Docs refreshrefused: unknown run b']);
+    click([...host.querySelectorAll<HTMLButtonElement>('.ov-tidy-panel button')].find((button) => button.textContent === 'Close'));
+    expect(host.querySelector('.ov-tidy-results')).toBeNull();
+  });
+
+  it('never offer a kept plan for archiving', () => {
+    act(() => usePool.setState((s) => ({
+      messages: [],
+      runStages: { ...s.runStages, a: [stage('a1', 'Tokenizer', 'done')], 'a-sub': [stage('d1', 'Draft', 'done')] },
+      stages: [stage('a1', 'Tokenizer', 'done')],
+      runs: s.runs.map((run) => run.id === 'a' ? { ...run, kept: true, branches: [branch({ landed: { at: ms(1), from: 'x', to: 'y' } })] } : run),
+    })));
+    render();
+    expect(host.querySelector('.ov-ws[data-ws="root:c:/work/app"] .ov-tidy')).toBeNull();
   });
 
   it('are hidden when nothing needs the user; a plan ready to land and an unread reply get one', () => {

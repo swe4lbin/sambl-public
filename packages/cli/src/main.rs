@@ -7,15 +7,21 @@
 //! message); the daemon's default `GET /snapshot` is the lighter recent view
 //! the UI redraws from, which `snapshot --recent` prints instead.
 
+#[cfg(sambl_autostart)]
+mod autostart;
 mod brief;
 
 use sambl_journal::Journal;
 use sambl_natives::journal_path;
 
 mod check;
+#[cfg(sambl_check_host)]
 mod check_host;
+mod claude_account;
+mod claude_usage;
 mod decision;
 mod fork;
+mod handover;
 mod messages;
 mod notes;
 mod prod;
@@ -26,9 +32,13 @@ mod scratch;
 mod settings;
 mod sliders;
 mod testing;
+mod usage;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // --help and unknown flags are answered here, before any command can
+    // reach the daemon.
+    usage::gate(args.get(1..).unwrap_or(&[]));
     if let Some(why) = roles::role_cli_refusal(&args) {
         fail(&why);
     }
@@ -50,136 +60,16 @@ fn main() {
         Some("settings") => settings::cmd_settings(&args[2..]),
         Some("remote") => cmd_remote(&args[2..]),
         Some("check") => check::cmd_check(&args[2..]),
+        #[cfg(sambl_check_host)]
         Some("check-host") => check_host::cmd_check_host(&args[2..]),
         Some("scratch") => scratch::cmd_scratch(&args[2..]),
+        Some("usage") => claude_usage::cmd_usage(&args[2..]),
+        Some("claude-account") => claude_account::cmd_claude_account(&args[2..]),
         Some("role" | "roles") => roles::cmd_role(&args[2..]),
         Some("release") => release::cmd_release(&args[2..]),
         Some("prod") => prod::cmd_prod(&args[2..]),
         Some("decision" | "decisions") => decision::cmd_decision(&args[2..]),
-        _ => {
-            println!("sambl cli (protocol v{})", sambl_wire::PROTOCOL_VERSION);
-            println!("usage:");
-            println!("  sambl snapshot [--project <path>] [--json] [--recent]  (the full dump; --recent prints the daemon's default GET /snapshot view instead: archived plans' details and older messages left out)");
-            println!("  sambl up [--project <path>] [--root <dir>] [--name <title>] [--json]  (--name titles the plan and names a new workspace; an existing workspace keeps its name)");
-            println!(
-                "  sambl cmd [--project <path>] [--id <n>] [--trace <id>] [--json] '<params-json>'"
-            );
-            println!("  sambl worktree create --repo <r> --path <p> --branch <b> [--project <p>] [--trace <id>] [--json]");
-            println!("  sambl worktree list --repo <r> [common]");
-            println!(
-                "  sambl worktree merge --repo <r> --path <p> --branch <b> --into <i> [common]"
-            );
-            println!("  sambl session new [--root <dir>] [--title <t>] [--agent omp|claude|terminal] [--mode worktree|main] [common]  (a plan-less session; --root defaults to the current directory, no --agent starts a terminal; worktree mode forks sambl/session-<id> from the base branch, main mode works in the root checkout itself)");
-            println!("  sambl session list [--root <dir>] [common]  (every session: mode, branch, live panes, dirty and commits ahead while open)");
-            println!("  sambl session land --session <id> [common]  (worktree mode: land the session branch into its base locally, then close its panes, remove its worktree and archive it)");
-            println!("  sambl session discard --session <id> [common]  (close its panes, remove its worktree and branch, archive it; a main-mode checkout is left as it is)");
-            println!("  sambl session promote [--session <id>] [--title <t>] [common]  (turn the session into a plan with the same ID: its agent pane becomes the orchestrator, a worktree session's uncommitted work is committed and its branch becomes the plan branch, landing into its base; --session defaults to $SAMBL_SESSION_ID, --title to the session's)");
-            println!("  sambl session send --agent <id> --text <t> [--raw] [common]");
-            println!("  sambl pane sleep --pane <id> [common]  (stop the pane's agent and keep its pane, role, run and conversation; its last screen stays visible)");
-            println!("  sambl pane wake --pane <id> [--fresh] [common]  (resume a sleeping pane's conversation in the same pane, then type in the messages queued for it; --fresh starts a new conversation when there is none to resume)");
-            println!("  sambl pane wake --previous [common]  (also `sambl panes wake --previous`: wake, once, the panes that were awake when the daemon last stopped and still sleep since, whatever --after-restart says; panes of archived and paused plans stay asleep; running workers first, then orchestrators, then sessions, a few at a time)");
-            println!("  sambl session tail --agent <id> [--bytes <n>] [common]");
-            println!("  sambl plan list [--root <dir>] [--flat] [common]  (a tree: subplans under their parent, which shows the group's progress; --flat lists one line per plan; --json includes each stage's kind, spec, parallel_group, repos, test_level, test_level_reason, test_level_set_by and runs_on)");
-            println!("  sambl plan create --title <t> [--root <dir>] [--parent <run>] [--wait-for <run>[,<run>]] [--wait-until done|landed] [--base <branch> | --base <repo>=<branch> ...] [--create-local] [--preset normal|hotfix|careful|release] [common]  (--preset writes the testing values of the preset into the plan's settings, all editable afterwards with `sambl plan testing`: normal = follow Settings and the workspace, hotfix = hotfix level only with full suites after landing, careful = at least affected with full + e2e before landing, release = full level for every stage (min and max full) with full + e2e before landing and real-agent checks every stage; --root defaults to the parent's root, else the $SAMBL_RUN_ID plan's root, else the current directory; --base sets the workspace's base when the workspace is new, else the plan's own; --wait-for: sibling plans whose stages must finish (or land) before this plan's stages start)");
-            println!("  sambl plan status --run <id> [--stage <id>] [--json] [common]  (read-only: the plan's title, pause, base branches and open attention items, then each stage in pipeline order with its status, acceptance, parallel group, active attempt and worker, progress, and what a stage that is not running waits for with the command that resolves it; use it instead of parsing `sambl snapshot`)");
-            println!("  {}  (copy the plan in its current state into a new paused plan that goes on separately; prints the new run ID; see sambl plan fork --help)", fork::FORK_USAGE);
-            println!("  sambl plan add --run <id> --kind <k> --title <t> [--spec <s>] [--after <stage>] [--parallel-group <name>] [--repos <rel>,<rel>] [--test-level <level> --test-reason '<one line>'] [--runs-on local|cloud] [--proposed] [common]  (prints the new stage ID and whether it is accepted or proposed, e.g. `stage-12 proposed`; --json prints the response, its result {{seqs, stage_id, accepted}}; --repos: the workspace repos the stage works in, multi-repo workspaces only; --runs-on cloud: the stage's worker is to run as a Claude Code cloud session (default local); it starts once cloud workers are on for the workspace and its pushes are approved, at most cloud_workers.max_parallel at once across plans and never counted against the plan's max workers; while held it waits with the reason, and `plan run-locally` runs it here instead; see docs/cloud-workers.md)");
-            println!("{}", testing::TEST_LEVEL_HELP);
-            println!("  sambl plan edit --run <id> --stage <id> [--kind <k>] [--title <t>] [--spec <s>] [--parallel-group <name>] [--repos <rel>,<rel>] [--test-level <level>|default] [--test-reason '<one line>'] [--runs-on local|cloud] [--allow-empty-spec] [common]  (omitted flags keep their value; --parallel-group \"\" and --repos \"\" clear them; --test-level default returns the stage to the plan's default level; an empty --spec is refused without --allow-empty-spec)");
-            println!("  sambl plan move --run <id> --stage <id> (--after <stage> | --before <stage> | --to <n>) [common]  (reorders a queued or blocked stage; running and finished stages stay put; refused when a stage would come before one that has started (it would start alongside it) or a parallel group's stages would not be adjacent; the same holds for plan add --after and plan edit --parallel-group)");
-            println!("  sambl plan edit --run <id> [--title <t>] [--parent <run>] [--wait-for <run>[,<run>]] [--wait-until done|landed] [common]  (without --stage: the plan itself; --parent \"\" makes it top-level, --wait-for \"\" clears its waits)");
-            println!("  sambl plan update --run <id> --stage <id> --status <s> [--progress <f> --done <n> --total <n>] [common]  (failed or skipped stops the stage's worker; done is refused while a worker owns the stage, which finishes through worker done)");
-            println!("  sambl plan remove|accept --run <id> --stage <id> [common]");
-            println!("  sambl plan run-locally --run <id> --stage <id> [common]  (a cloud step runs here from now on: runs_on becomes local, its cloud attempt that has not started is cancelled and its cloud items cleared, a failed step is queued again; refused while its cloud session runs)");
-            println!("  sambl plan cloud-start --run <id> --attempt <id> [common]  (start a cloud attempt's session again after a usage limit held its start; Sambl never does on its own, since each start may spend usage)");
-            println!("  sambl plan archive|restore --run <id> [common]");
-            println!("  sambl plan pause --run <id> [--stop-workers] [common]  (running steps finish and nothing new starts; --stop-workers also stops running workers, requeues their steps and keeps their branches)");
-            println!("  sambl plan resume --run <id> [common]  (clears the pause; queued steps can start again)");
-            println!("  sambl plan start --run <id> [--request '<what to plan>'] [common]  (launches the plan's orchestrator unless one runs, waking a sleeping one, tells it who started the plan and the request, and starts its runnable stages; a plan with no stages yet gets them planned by its orchestrator. Refused for sessions and archived or paused plans)");
-            println!("  sambl plan base --run <id> --branch <b> [--repo <rel>] [--create-local] [common]  (the plan's base branch, also for a repo whose plan branch exists, refused when that branch holds commits of its old base that <b> lacks; answers with the base per repo; --create-local creates it from origin/<b>, never fetching)");
-            println!("  sambl plan settings --run <id> {} [--json] [common]  (every plan setting with its effective value and where it comes from: plan, global or default; each flag sets the plan's own value, inherit clears an override so the global value applies. granularity: how finely the orchestrator splits work; worker_assignment: fresh worker per stage or reuse one; start_policy: accepted stages start at once (auto) or wait for a start (manual); worktree_policy: workers in the plan checkout (main), each in its own (isolated) or isolated only while another worker runs (auto-when-busy); keep_completed_workers: keep finished workers' panes; agent_cli: omp or claude for the plan's agents; idle sleep minutes for archived panes and the orchestrator, 0 = never; after_restart: which agent panes wake on their own after a daemon restart: workers (running workers only), previous (every pane awake before it: running workers, then orchestrators, then sessions) or none (not even running workers; resuming the plan wakes them), inherit follows the global setting; memory_limit_mb: per pane in MiB, sizes like 8GiB allowed; worker_stall_minutes: idle minutes before a worker counts as stalled, 0 = off; claude_skip_permissions: Claude Code without permission prompts (new sessions only); claude_permission_mode: default starts the plan's Claude Code panes (orchestrator and workers) with --permission-mode default, so Claude Code asks before commands its allowlist does not cover even where the user's own default is auto, inherit follows the global value; skip permissions wins; applies to panes launched or resumed after, nothing is typed into running ones; the Autonomy slider's Ask first and Ask on changes stops set it; auto-accept stages/knowledge as for sambl settings; --max-workers: most workers of the plan at once, none = no plan limit; the daemon starts at most 4 per plan either way; lowering it stops no running worker; testing levels: sambl plan testing. --json: settings, effective, sources)", settings::usage(settings::PLAN_FIELDS));
-            println!("  sambl plan testing --run <id> {} [--json] [common]  (the plan's testing levels: each flag sets the plan's own value, inherit clears it; prints every effective value and where it comes from: built-in, settings, workspace or plan)", testing::TESTING_FLAGS_USAGE);
-            println!("  sambl plan notes --run <id> [--set <text> | --file <path> | --clear] [--json] [common]  (the plan notes: standing instructions every worker of the plan gets in its brief after the stage spec, e.g. files not to edit; --set/--file replace the whole text, --clear removes it, no flag prints them read-only; a subplan also shows its parent's notes; live workers and the orchestrator get a message when they change; workers cannot change them)");
-            println!("  {}  (slider suggestions, shown as a banner in the plan header: --slider/--to/--reason is for the orchestrator of the plan or of its parent (workers and the user are refused) and replaces its open suggestion for that slider; --apply writes the stop's values into the plan settings (the same change as moving the slider) and --dismiss closes it, both for the user; no flag prints the open ones)", sliders::SUGGEST_USAGE);
-            println!("  sambl settings {} [testing flags] [--json] [common]  (every daemon-wide setting with its value and where it comes from: global (stored) or default; Option values go back to the default with auto or off. default_cli: agent CLI of new plans and sessions; idle sleep minutes for archived panes and orchestrators, 0 = never; after_restart: which agent panes wake on their own after a daemon restart: workers (default: running workers only), previous (every pane awake before it) or none (not even running workers; resuming a plan or `sambl pane wake` wakes them); archived plans' panes never wake on their own, paused plans' only their running workers; `sambl pane wake --previous` wakes the panes awake before the last restart once; auto_accept_claude_trust: answer Claude Code's folder trust prompt in workspace and worktree folders (workspaces may override it); memory caps in MiB (or sizes like 8GiB) per orchestrator/session pane, per worker pane (also its checks and setup commands) and for all of them together, 0 = none, auto = the machine's default; build caches (Cargo target, .angular, ...) of idle checkouts are deleted above --cache-trim-mb, 0 = never, once idle --cache-trim-idle-hours; worker_stall_minutes: 0 = off; claude_skip_permissions: Claude Code sessions without permission prompts (new sessions only); claude_permission_mode: default starts Claude Code sessions with --permission-mode default unless a plan sets its own or they skip permissions, inherit (the default) passes no flag so Claude Code uses the user's own default mode, applies to sessions launched or resumed after; claude permission minutes: how long a Claude Code permission prompt waits for its brief before falling back to the terminal (0 = no permission briefs, applies to sessions launched or resumed after); auto-accept stages: stages added with --proposed are accepted at once, still starting per the start policy; auto-accept knowledge: proposals that pass every check become active at once; brief_escalation_minutes: how long a brief stays with the orchestrator before it goes to the user, 0 = at once; notify: desktop notifications when an agent finishes its turn with a question, or with a plain reply, and for new blocking or soon briefs; --quiet-hours 22:00-07:00 silences them (local time), --quiet-hours-blocking lets blocking briefs through on the phone, --fyi-digest sums up fyi briefs; attachment_max_mb: largest pasted or dropped file, 0 = refuse; cloud workers (off by default): --cloud-workers on lets stages chosen with plan add|edit --runs-on cloud run as Claude Code cloud sessions (workspaces may override it), --cloud-max-parallel caps cloud sessions at once across plans, --cloud-poll-seconds sets how often their status is read; testing flags as for plan testing, inherit restores the built-in default. --json: the settings with effective and sources added)", settings::usage(settings::GLOBAL_FIELDS));
-            println!("  sambl remote [status] | tailscale | setup-tailscale [--replace] | check | enable [--listen <ip:port>] [--url <https://host>] | disable | pair | input --device <id> --allow on|off | revoke --device <id> [--json]  (phone access over a private network, off by default; see docs/remote-access.md: enable binds a second listener, default 127.0.0.1:4500, for `tailscale serve` to put HTTPS in front of; --url is the address the phone opens; tailscale shows whether Tailscale is ready and what is missing; setup-tailscale runs `tailscale serve` for the listener, sets the public url to this machine's ts.net name and turns access on (--replace replaces another port-443 serve config); check fetches <public url>/remote/whoami; pair prints a one-time link and code, valid 5 minutes, only for a public url a phone can reach; input lets a device type into terminals and manage agents and workspaces)");
-            println!("  sambl workspace base [--root <dir> | --workspace <id>] --branch <b> [--repo <rel>] [--create-local] [common]  (the base for every plan of the workspace without its own)");
-            println!("  sambl workspace rename [--root <dir> | --workspace <id>] --name <n> [common]  (the display name only: the folder, plan roots and worktrees keep their paths; --name \"\" restores the folder name; defaults to the $SAMBL_RUN_ID plan's workspace, else the current directory)");
-            println!("  sambl workspace show [--root <dir> | --workspace <id>] [--json] [common]  (id, display name, folder, plans, base branches and setup commands; a repo without a setup command shows 'setup   NONE')");
-            println!("  sambl workspace settings [--root <dir> | --workspace <id>] {} [--json] [common]  (every workspace setting with its effective value and where it comes from: workspace, global or default; --min-free-bytes: free space to keep on the worktree volume, sizes like 5GiB, default 5 GiB; --worktree-root: folder for this workspace's plan and worker checkouts (new ones only), default the daemon's root; --auto-accept-claude-trust: override of the global setting, inherit follows it; --cloud-workers: override of the global cloud worker setting (stages chosen with --runs-on cloud), inherit follows it; base branches, name, setup commands, testing, sliders and the check host have their own verbs, named in the output. --json: settings, effective, sources)", settings::usage(settings::WORKSPACE_FIELDS));
-            println!("  sambl workspace cloud [--root <dir> | --workspace <id>] [--deny-paths <p>,<p> | --deny-paths none] [--ask-again] [--json] [common]  (the workspace's cloud workers: on or off, push approval, deny paths. --deny-paths: the workspace's own secret paths the cloud preflight refuses on top of the built-in list, relative to the repo root like a .gitignore line (config/prod.yml, *.secret, private/); none clears them. --ask-again: after Not now on the push approval brief, the next cloud step asks again; never done on its own)");
-            println!("  sambl workspace testing [--root <dir> | --workspace <id>] [testing flags] [--json] [common]  (the workspace's testing levels for its plans; testing flags as for plan testing, inherit follows the global settings)");
-            println!("  sambl workspace sliders [--root <dir> | --workspace <id>] {} [--json] [common]  (where a new plan's sliders start in this workspace; only starting positions, nothing is written into plans; each flag sets one slider, none unsets it so it starts where the settings a new plan inherits put it; no flags prints them)", sliders::SLIDER_FLAGS_USAGE);
-            println!("  sambl workspace setup [--root <dir> | --workspace <id>] [--repo <rel>] --command <cmd> [--timeout <secs>] [common]  (run <cmd> in every new worker checkout of the repo before its worker starts, e.g. \"npm ci --prefer-offline\"; default timeout 900 s; --command \"\" removes it)");
-            println!("  sambl check-host [set|key|test|pin|power|clear] [--json] [common]  (the machine's check host: one Linux box that runs the check commands of every workspace over SSH, see docs/adr/007-remote-check-host.md; every workspace uses it unless it turns it off (sambl workspace check-host off); no verb shows the setting, the login key, the power, the remote disk (what Sambl keeps on the box and what is free; upkeep trims the box hourly while it is up) and the workspaces with an override, \"no check host\" when unset)");
-            println!("  sambl check-host set --destination <user@host> --base-dir <abs dir on the host> [--port <n>] [--slots <n>] [--memory-limit <MiB|size|0|auto>] [--boot-wait <secs|Ns|Nm>] [--identity-file <path>] [--fallback local|wait] [--local-up-to <level>] [--off|--on] [common]  (flags given replace their value, the rest are kept; a new host starts on; --slots: commands at once on the box, shared by every workspace; --memory-limit caps each remote command, 0 = none, auto = (the host's RAM - 1 GiB) / slots; --boot-wait: how long a check waits for an unreachable host before running here, default 5m; --fallback: what a check does while the host cannot be used: local (default) runs its commands here, wait keeps it queued until the host answers (probed every 2 min, its time limit stopped, cancel works), except checks at or below --local-up-to (default hotfix) and --where local ones; Verify plan and after-landing checks wait; --identity-file \"\" goes back to Sambl's own key; --off keeps the settings and runs every check of every workspace here; changing the destination, port or base folder drops the pinned host key)");
-            println!("  sambl check-host power [on|off|status] | [--scaleway <zone>/<server id> | --none] [--auto|--ask] [--idle <min|Nm|Nh|0|default>] [--token-file <file> | --token-stdin] [common]  (who powers the host on and off; no flag shows its state: off, starting, up, stopping or error. --scaleway: a Scaleway Instance, powered on when a stage of a plan in a workspace that uses it starts or a remote check needs it (--auto, the default; --ask: each power-on waits for your approval in a brief) and powered off (keeping its volumes) after --idle minutes with no remote check and no running plan in such a workspace, default 30, 0 = never; it never creates, deletes or resizes servers or volumes; --token-file/--token-stdin: the API key (a file holding it alone or a SCW_SECRET_KEY= line), saved readable by you only in <data dir>/check-hosts/scaleway-token, never as an argument; on/off: power it on or off now)");
-            println!("  sambl check-host key [--generate] | test | pin --fingerprint SHA256:... | clear [common]  (key: the login key's file, public half and the authorized_keys line (with restrict) for the host, --generate makes Sambl's own key; test: connects now and prints what is missing, and an unpinned host key's fingerprint; pin: pins the host key the host offers when its fingerprint is that one, compare it with the provider's console first; clear: removes the check host, every check runs on this PC)");
-            println!("  sambl workspace check-host [show|on|off|set|clear] [--root <dir> | --workspace <id>] [--json] [common]  (also sambl check-host <verb> --root <dir> | --workspace <id>: the workspace's override of the machine's check host; no verb shows on, off or override; off: every check of the workspace runs on this PC (for Windows-only workspaces), on: it uses the host again; set [--on|--off] [--local '<cmd>']... [--clear-local] [--setup '<cmd>' [--repo <rel>]]: --local, once or more, replaces the commands that always run on this PC (exact text or a pattern with *), --clear-local empties them, --setup sets the repo's setup command on the host ('' removes it), when the workspace's own is Windows-only; clear: drops the override; key, test, pin and power act on the machine's host)");
-            println!("  sambl role list [--root <dir> | --workspace <id>] [--json] [common]  (the workspace's standing roles (docs/adr/008-standing-roles.md), the Coordinator (role:coordinator) first, with their state versions; every workspace has a Coordinator, created with its first plan or the first time a role command needs it. The workspace defaults to $SAMBL_WORKSPACE_ID, then the plan of $SAMBL_RUN_ID, then the current folder)");
-            println!("  sambl role show [--role <id>] [--state | --log] [--json] [common]  (a role: charter, subscriptions, batching, model, budgets, keep awake and its refresh rules, its state version and state file; --state prints the current state file (a template before the first save), --log its definition changes and state saves. --role takes role:<slug> or the slug and defaults to $SAMBL_ROLE_ID)");
-            println!("  sambl role create --role <id> --name <n> --charter-file <f> | --charter <text> [--subscribe <event>,...] [--batch-minutes <n>] [--model <m>] [--budget-wakes <n>] [--budget-tokens <n>] [--stale-after-days <n>] [--idle-minutes <n>] [common]  (the user's only; events: plan-landed, plan-created, plan-archived, check-failed[:after-landing|<host>], check-host-down, paths-landed, brief-escalated, daily:<HH:MM>; defaults: 5 min batches, asleep after 2 idle minutes, 20 wakes and 500000 tokens a day, facts stale after 7 days)");
-            println!("  sambl role edit [--role <id>] [--name <n>] [--charter-file <f> | --charter <text>] [--subscribe <event>,... | --subscribe ''] [--batch-minutes <n>] [--model <m>|default] [--budget-wakes <n>] [--budget-tokens <n>] [--stale-after-days <n>] [--idle-minutes <n>] [--keep-awake on|off] [--refresh-at <HH:MM>] [--refresh-tokens <n>] [--refresh-turns <n>] [--memory-dir auto|off|<absolute path>] [common]  (the user's only; flags given replace their value. --memory-dir is the Claude Code auto-memory folder the role shares: auto (the Coordinator's default) is Claude Code's folder for the workspace root, the one its Claude Code orchestrators use; a Claude Code role pane starts with it as autoMemoryDirectory, an omp pane's brief names it and its index; off for other roles by default. --keep-awake on keeps one live pane: started once the daemon serves, restarted after an exit, never idle-slept, refreshed into a fresh conversation daily at --refresh-at (local, default 04:00), once its conversation reached --refresh-tokens tokens (default 100000, at least 30000, as its Claude Code transcript reports at each turn's end) and, as a backstop, after --refresh-turns turns whose size is unknown (default 40; omp reports none); on for the Coordinator by default, off for other roles)");
-            println!("  sambl role save [--role <id>] [--file <f>] [--json] [common]  (saves the role's state file as its next version: --file, else the file the daemon wrote for the role's wake (role show prints its path). Refused unless it has an optional first ## Rules and promises ('- rule|priority|promise · ...' with an indented 'since: YYYY-MM-DD', optional 'source: <id>' and 'due: YYYY-MM-DD'; never stale; changing or dropping one needs a new Decision in the same save), ## Facts (each with an indented 'verified: YYYY-MM-DD', optional 'verify: <command>' and 'stale: <n>d'), ## Decisions ('- YYYY-MM-DD [HH:MM] · ...', append-only: earlier ones stay as they are) and ## Open items, keeps Facts and Open items under 32 KiB together and holds no secret; an unchanged file saves nothing)");
-            println!("  sambl role state [--role <id>] [--history | --decisions] [--json] [common]  (the current state file; --history: every version, newest first, with what it added and removed; --decisions: every decision, oldest first, the archived ones (moved out of the file at a wake past 60) before those in the file)");
-            println!("  sambl role revert [--role <id>] --version <n> [--json] [common]  (the user's only: version n's state becomes the next version; the one way to drop Decisions)");
-            println!("  sambl role claim --plan <run> [--role <id>] [--json] [common]  (plan ownership, ADR-008: a top-level plan's owner is the Coordinator unless a role claims it, a subplan's its parent plan; only the owner changes its waits and pause, and the plan's orchestrator is told. From a role's pane it asks the user to approve in a brief; the user's own claim takes effect at once, --role coordinator gives the plan back)");
-            println!("  sambl release status [--repo <rel>] [--fetch] [--root <dir> | --workspace <id>] [--json] [common]  (the release train, ADR-008: per repo of the workspace, the commits of its base that origin/<base> lacks as last fetched, the landed plans among them, what a push runs (workflows by trigger class, deploys, other CI configs, Prisma migrations) and their after-landing checks; read without network, --fetch fetches origin <base> first (the user's only); the workspace defaults like role list)");
-            println!("  sambl release propose [--repo <rel>] [--root <dir> | --workspace <id>] [--json] [common]  (the Coordinator or the user: one brief for the user per repo with landed work to push, \"Release <repo>: push <base> <old>..<new>\" with Push / Not yet; only the user's Push answer pushes, after the daemon checked both tips are still what the brief showed; never forced, nothing but the base)");
-            println!("  sambl release propose --repo <rel> --sha <sha> [--repo <rel> --sha <sha> ...] [--root <dir> | --workspace <id>] [--json] [common]  (release by SHA, the user, the Coordinator or a release plan's orchestrator; workers are refused: one brief for the user that, on its Push only, per repo in the production config's order fetches origin <release-branch>, refuses unless the SHA is a fast-forward, runs the pre-push commands, pushes <sha>:refs/heads/<release-branch> (never forced), runs the deploy and post-push commands, and stops at the first failure; --sha alone in a single-repo workspace)");
-            println!("  sambl workspace prod set --repo <rel> --release-branch <branch> [--order <n>] | --repo <rel> --remove [--root <dir> | --workspace <id>] [common]  (the user's only, refused from any agent pane: the branch a release by SHA pushes the repo to, repos pushed by --order, lowest first)");
-            println!("  sambl workspace prod check add --name <n> --command '<cmd>' --when read|pre-push|deploy|post-push [--repo <rel>] [--timeout 5m] [--confirm-write] [common]  (the user's only: a named production command; read checks run by name (sambl prod check run), the others in a release by SHA, in --repo's step or, without --repo, once before the first repo (pre-push) or after the last (deploy, post-push). A command that looks like a write (DELETE, DROP, TRUNCATE, UPDATE, INSERT, rm, --force, +refs, rotate) needs --confirm-write; credentials are never stored: commands use the gh login and the user's environment)");
-            println!("  sambl workspace prod check remove --name <n> [common]  (the user's only)");
-            println!("  sambl workspace prod show [--json] [common]  (the production config and each command's last run)");
-            println!("  sambl prod check run <name> [--root <dir> | --workspace <id>] [--json] [common]  (a named read check as a daemon job in the workspace root or its repo, within its time limit; the output goes to a log under the data folder and is shown with secrets masked; the user, the workspace's roles and its plans' orchestrators only, never workers or ad-hoc commands; exits 1 when it failed)");
-            println!("  sambl prod log [--workspace <id>] [--json] [common]  (production runs and pushes, oldest first: who, which brief, how it ended, the log)");
-            println!("  sambl decision record --kind rule|priority|promise|decision --text '...' [--quote '<their words>'] [--source <brief-…|message-…>] [--run <id> | --workspace <id>] [--json] [common]  (a rule, priority, promise or decision the user told you: journaled and sent to the workspace's Coordinator as a user_decision message, whatever it subscribes to; from any agent pane, workers too, or the user. The plan defaults to $SAMBL_RUN_ID (else the source's), the workspace to it. Refused when text or quote looks like a secret. A source the user answered as a brief adds to that brief's record (an addendum); otherwise the same source and kind, or the same kind and text, within 30 days prints 'already recorded as dec-N' and sends nothing. The user's brief answers are recorded by Sambl itself)");
-            println!("  sambl decision list [--workspace <id> | --root <dir> | --all] [--since 7d|12h] [--json] [common]  (recorded decisions, oldest first: id, date, kind, text, who, source and whether it was sent; the workspace defaults like role list)");
-            println!("  sambl workspace knowledge show [--root <dir> | --workspace <id>] [--section <s>] [--plan <run> | --plan ''] [--run <id>] [--pending] [--all] [--json] [common]  (the workspace's accepted knowledge; --pending: proposals waiting for acceptance; --all: retired entries too, and entries scoped to other plans. PLAN <run-id> marks an entry scoped to that plan: only it and its subplans see it (an agent's plan, $SAMBL_RUN_ID or --run, sees other plans' only with --all; the user and roles see all); --plan <run> lists only that plan's, --plan '' only workspace-wide ones. PENDING LANDING marks an entry proposed on a plan branch that has not landed: only that plan and its subplans get it; NEEDS REVIEW marks one a landing review left unreviewed)");
-            println!("  sambl workspace knowledge show <kn-id|kp-id>... [--json] [common]  (those entries and proposals in full, retired entries and resolved proposals too, from any pane; the index at the end of a knowledge block lists the ids)");
-            println!("  sambl workspace knowledge preview --run <id> [--stage <id>] [--audience worker|orchestrator] [--json] [common]  (read-only: exactly the knowledge text that brief would get now, then entries in full, entries index-only and the chars used of each budget, then every entry in fill order with its tier: pinned, referenced (its id in the stage or plan notes), linked (a path, anchor or repo of the stage), similar (words of the stage) or order (section order of the stage kind))");
-            println!("  sambl workspace knowledge propose --section <setup|run|test|test-commands|risky-paths|screenshots|environment|git|planning|other> --title <t> --body <b> --reason <r> [--path <rel>]... [--cli <sambl verb>]... [--setting <key>]... [--command <script or command>]... [--repos <rel>,<rel>] [--plan <run> [--on-land retire|review]] [--replace <kn-id> | --retire <kn-id>] [common]  (--body - reads stdin; active once the orchestrator or the user accepts it; never include secret values. --plan <run>: knowledge only that plan needs until it lands (agents: their own plan or a plan above it); only it and its subplans see it, and when it lands it is retired (--on-land retire) or listed in its landing review to promote or retire (review, the default); at most 15 active per plan, not counted in the workspace's 60. With --replace, what you don't give is kept (section, title, body, paths, repos, anchors, scope); --plan '' widens a plan-scoped entry to the workspace (accepted by the user or that plan's orchestrator). Setup, run and test proposals must declare a --path or an anchor (--cli 'sambl plan edit', --setting memory_limit_mb, --command 'pnpm shots'): a landing that changes one asks for re-verification. Made on a plan branch, the entry stays with that plan until it lands. From a role's pane (ADR-008) the proposal is the role's (role:<slug>) and workspace-wide; --run <plan> makes it from that plan's checkout, --plan <run> scopes it)");
-            println!("  sambl workspace knowledge propose --section risky-paths --glob <repo-relative glob> --min-level <change-only|affected|full> --body <why it is risky> --reason <r> [--title <t>] [--repos <rel>] [common]  (a risky path: when an attempt's diff touches a file under the glob and it ran below the level, the daemon holds its merge and raises it; the title defaults to the glob; `*` and `?` within a segment, `**` across segments, a directory covers everything below it)");
-            println!("  sambl workspace knowledge propose --section test-commands [--hotfix <cmd>]... [--change-only <cmd>]... [--affected <cmd>]... [--full <cmd>]... [--e2e <script>]... [--real-agent <check>]... [--body <notes>] --reason <r> [--title <t>] [--repos <rel>] [--replace <kn-id>] [common]  (what to run per testing level; worker briefs generate their testing section from it. Each level lists its own additions: affected also runs change-only's. Placeholders: {{changed_files}}, {{changed_packages}}, {{test_filter}}. With --replace, lists you don't give are kept; --full '' clears one)");
-            println!("  sambl workspace knowledge miss --run <id> --stage <id> --check <failing check> --file <rel>... [--level <level it ran at>] [--glob <g>] [--min-level <level>] [--repo <rel>] [common]  (final verification: propose a risky path from a failure traced to a stage run at a low level; defaults: the level of the stage's newest attempt, the files' common directory, the next level up)");
-            println!("  sambl workspace knowledge accept <kp-id> [--section <s>] [--title <t>] [--body <b>] [--glob <g>] [--min-level <level>] [--hotfix|--change-only|--affected|--full|--e2e|--real-agent <cmd>]... [--note <n>] [common]  (the user, the orchestrator of the proposing plan or its parent, or a role of the workspace (not on its own proposals); --title/--body/--glob/--min-level and the test-command lists fix the proposal while accepting)");
-            println!("  sambl workspace knowledge reject <kp-id> [--note <n>] [common]");
-            println!("  sambl workspace knowledge lint [--root <dir> | --workspace <id>] [--json] [common]  (read-only: what to merge, shorten, fix or retire: groups of likely duplicates (word overlap of 22% or more, plurals folded), likely dated entries (plan ids, plan letters with lands/landed, branch names, dates over 7 days old), bodies over 1,000 chars, run/setup/test entries without paths or anchors, entries flagged stale, entries no worker brief of an open plan shows in full, and, in a multi-repo workspace, entries without repos whose title names a repo (add --repos))");
-            println!("  sambl workspace knowledge add --section <s> --title <t> --body <b> [--path <rel>]... [--cli <verb>]... [--setting <key>]... [--command <cmd>]... [--repos ...] [--glob <g> --min-level <level>] [--hotfix|--change-only|--affected|--full|--e2e|--real-agent <cmd>]... [--plan <run> [--on-land retire|review]] [--pin] [common]  (the user only; agents propose; --plan scopes the entry to that plan and its subplans; risky-paths entries take --glob and --min-level, the title defaults to the glob; test-commands entries take the command lists, the title defaults to \"Test commands\" and the body (notes) may be empty; --pin: the entry goes in full into every brief, first)");
-            println!("  sambl workspace knowledge edit <kn-id> [--section <s>] [--title <t>] [--body <b>] [--path <rel>]... [--cli <verb>]... [--setting <key>]... [--command <cmd>]... [--glob <g>] [--min-level <level>] [--hotfix|--change-only|--affected|--full|--e2e|--real-agent <cmd>]... [--plan <run> | --plan ''] [--on-land retire|review] [--pin | --unpin] [common]  (the user only; a list given replaces that list; --plan <run> scopes the entry to that plan, --plan '' widens it to the workspace; --pin or --unpin alone changes only the pin, not the content or its version)");
-            println!("  sambl workspace knowledge retire <kn-id> [common]  (the user only)");
-            println!("  sambl workspace knowledge verify <kn-id> [--evidence <what you ran and saw>] | flag <kn-id> --reason <r> [common]  (confirm an entry still works, or flag it stale; entries a landing review lists for re-verification need --evidence)");
-            println!("  sambl workspace knowledge release <kn-id>... --reason <r> [--retire] [common]  (an entry scoped to a plan, or pending its landing, becomes workspace-wide once that plan is closed: every stage done, archived or landed; an open plan's is refused. Allowed to the user, a role of the workspace (the Coordinator) and the orchestrator of that plan or a plan above it, never to workers. --retire retires it instead (an entry that replaced another brings the old version back), as when the Coordinator decides on a plan that closed unlanded; an entry retired because nobody decided in 7 days is still released by this. Journaled with who, when and why)");
-            println!("  sambl workspace knowledge review [--run <id>] [--reopen | --done [--obsolete <workaround>]...] [--json] [common]  (from a role's pane without --run: the workspace's open review; closing records who closed it (role:<slug> from a role). The knowledge review Sambl opens when a plan lands: which entries to re-verify (their declared links match the changes) and which to read, the worker reports and the outcomes so far. --reopen sends the task to the plan's orchestrator again; --done closes it with the outcomes recorded (verify = unchanged, verify --evidence = re-verified, propose --replace = updated, propose --retire = retired) and the workarounds the plan made obsolete; entries left unreviewed are marked needs review)");
-            println!("  sambl branches [--root <dir> | --workspace <id> | --run <id>] [common]  (the branches a plan could be based on, per repo; --root defaults to the current directory; never fetches)");
-            println!("  sambl plan preview --run <id> [--repos <rel>,<rel>] [common]  (what landing would do, per repo: commits, files, the base checkout, what a push of the base runs, unapplied migrations)");
-            println!("  sambl plan land --run <id> --base-sha <sha> --plan-sha <sha> [--repo <rel>] [common]  (the SHAs the preview showed; merges the base into the plan branch, then fast-forwards the base to it; local only, never pushes; cloud workers push only sambl/cloud/* branches)");
-            println!("  sambl plan land --run <id> --expect <rel>=<base-sha>..<plan-sha> ... [--repos <rel>,<rel>] [common]  (multi-repo: every repo is validated first and nothing moves if one fails; --repos lands a subset)");
-            println!("  sambl plan resolve --run <id> [--repo <rel>] [common]  (after a landing conflict: adds a stage that merges the base into the plan branch and resolves the conflicting files; returns the unfinished one if it exists)");
-            println!("  sambl plan risky --run <id> --attempt <id> --allow | --accept-risk [common]  (the user's answer to a merge held for risky paths: --allow sets the step to the level they need, raising a live worker or rerunning the step; --accept-risk merges them at the step's level)");
-            println!(
-                "  sambl message send [--run <id>] [--from <id>] --to <id> --body <text> [--urgent] [--forward <message id>] [common]  (--run/--from default to $SAMBL_RUN_ID/$SAMBL_AGENT_ID; --to is orchestrator, user, an agent ID or a stage ID of the run: a stage ID reaches the stage's current worker, also after it restarts; or coordinator / role:<slug>, a standing role of the run's workspace, which wakes at most once per its batch window unless --urgent; an agent ID that exists nowhere or a stage ID of no plan goes to the Coordinator (\"routed to Coordinator\"); --forward names the message this one passes on (more than 3 hops are held by the loop guard); says \"queued: recipient not running\" when no one got it yet)"
-            );
-            println!("  sambl message show <message-id> [common]  (one message in full: from, to, stage, attempt, time, state, subject and the whole body; a session gets a long one cut after 1500 characters)");
-            println!("  sambl message list [--run <id>] [--to <id>] [--from <id>] [--stage <id>] [--since <message-id>] [--limit N] [common]  (a plan's messages, oldest first, one line each: ID, time, from -> to, type, a short preview; --stage matches messages about or to the stage, --limit keeps the newest N)");
-            println!("  sambl worker heartbeat|progress|done|ask [common]  (worker ask --question <q> [--wait]: a question brief to the orchestrator, see brief ask)");
-            println!("  sambl brief ask --title <t> [--body <markdown>] [--urgency blocking|soon|fyi] [--choice <a> --choice <b> --recommend <b>] [--text] [--file brief.json] [--attach <path>]... [--mermaid <file>] [--to user|orchestrator] [--kind approval|merge|deploy|migration|credentials|login|permission] [--timeout 30m --default <answer>] [--needs-desk] [--wait [--wait-max 9m]] [common]  (raise a brief from $SAMBL_AGENT_ID; a worker's goes to its orchestrator first and to the user if it escalates it or does not answer within the escalation time (default 3m), anyone else's to the user; --attach images are copied by the daemon, so a screenshot in your scratch folder stays viewable; --to user, --kind and --needs-desk send it straight to the user; a blocking one shows your running stage as Blocked until it resolves; --wait prints the answer, or after --wait-max (default 9m) \"still waiting; answer will be delivered to your session\" and exits 0: the answer is then typed into your session)");
-            println!("  sambl brief permission [--timeout 10m]  (Claude Code's PermissionRequest hook in Sambl-launched sessions: reads the hook JSON on stdin, raises a blocking permission brief (Allow once / Always allow this rule / Deny + note) and prints the hook decision; no answer in time leaves the prompt to the terminal)");
-            println!("  sambl brief answer <id> [--choice <c>] [--text <t>] [--check <item>]... [--action <a>] [common]  (the first answer wins; an agent answers as $SAMBL_AGENT_ID)");
-            println!("  sambl brief withdraw <id> [--reason <r>] | escalate <id> [--note <n>] (the orchestrator hands a brief to the user, with a note the user sees next to the question) | list [--run <id>] [--all] [--mine] [--json] [common]  (--mine: only the briefs you asked, from $SAMBL_AGENT_ID or your pane)");
-            println!("  sambl agent waiting [--event stop|idle]  (run by the Stop and idle Notification hooks of Sambl-launched Claude Code sessions: reads the hook JSON on stdin and reports the last assistant message to $SAMBL_DAEMON_URL; always exits 0)");
-            for line in check::CHECK_USAGE {
-                println!("{line}");
-            }
-            for line in scratch::SCRATCH_USAGE {
-                println!("{line}");
-            }
-            println!("  sambl daemon start|status|stop [--project <path>] [--json]  (the background HTTP daemon at $SAMBL_DAEMON_URL, default 127.0.0.1:4499; start appends its output to <data dir>/logs/sambld-<project key>.log, status prints that path and how the last run ended)");
-            println!("  sambl daemon log [--lines <n>] [--project <path>]  (the last n lines of the daemon log, default 50)");
-            println!("  sambl daemon restart --yes [--dry-run] [--script <path>]  (rebuild and restart Sambl with scripts/restart-sambl.cmd, also from inside a pane: started outside the pane's job and process tree, without SAMBL_* variables, elevated when the daemon is; prints the new log its output goes to. Restarts every pane: an agent asks the user first. --dry-run prints what it would run)");
-            println!("  sambl daemon ui-url  (the UI dev server URL with the daemon's API token, for a browser tab; docs/daemon-ops.md \"Security model\")");
-            println!("  sambl worker repo add <rel-path> [--no-wait] [common]  (multi-repo: the daemon creates the repo's plan branch and a checkout in your mirror; waits while a base branch is chosen and while the repo's setup command runs)");
-        }
+        _ => print!("{}", usage::help(&usage::commands(), &[])),
     }
 }
 
@@ -282,13 +172,17 @@ fn pane_line(pane: &sambl_wire::Pane, agents: &[sambl_wire::Agent]) -> String {
 
 /// `sambl pane sleep|wake`: stop a pane's agent while keeping its
 /// conversation, or resume it. `wake --previous`: the panes awake before
-/// the last restart.
+/// the last restart. `move-account`: carry its Claude conversation over
+/// to another account.
 fn cmd_pane(args: &[String]) -> ! {
     let (common, rest) = parse_common(args);
     let sub = rest
         .first()
         .map(String::as_str)
-        .unwrap_or_else(|| fail("pane needs sleep|wake"));
+        .unwrap_or_else(|| fail("pane needs sleep|wake|move-account"));
+    if sub == "move-account" {
+        cmd_pane_move_account(&common, &rest);
+    }
     if sub == "wake" && has_flag(&rest, "--previous") {
         if take_flag(&rest, "--pane", false).is_some() || has_flag(&rest, "--fresh") {
             fail("pane wake --previous takes no --pane or --fresh");
@@ -306,6 +200,56 @@ fn cmd_pane(args: &[String]) -> ! {
         other => fail(&format!("unknown pane subcommand '{other}'")),
     };
     send_frame(&common, params);
+}
+
+/// `sambl pane move-account <pane> --to <account>`: the pane moves now
+/// when it is idle, else at the end of its turn or at its wake; the line
+/// printed says which.
+fn cmd_pane_move_account(common: &Common, rest: &[String]) -> ! {
+    let pane_id = take_flag(rest, "--pane", false)
+        .or_else(|| rest.get(1).filter(|arg| !arg.starts_with("--")).cloned())
+        .unwrap_or_else(|| fail("pane move-account needs <pane> and --to <account>"));
+    let account = take_flag(rest, "--to", true).unwrap_or_default();
+    let params = serde_json::json!({
+        "kind": "pane-move-account",
+        "pane_id": pane_id,
+        "account_id": account,
+    });
+    if common.json {
+        send_frame(common, params);
+    }
+    rpc_result(common, params);
+    let snapshot = lean_snapshot(common, false);
+    let pane = snapshot["panes"]
+        .as_array()
+        .and_then(|panes| panes.iter().find(|pane| pane["id"] == pane_id.as_str()));
+    println!("{}", move_account_line(&pane_id, &account, pane));
+    std::process::exit(0);
+}
+
+/// What `pane move-account` did, from the pane as it is after the command.
+fn move_account_line(pane_id: &str, account: &str, pane: Option<&serde_json::Value>) -> String {
+    let Some(pane) = pane else {
+        return format!("pane {pane_id}: move to {account} asked");
+    };
+    let on = pane["restart"]["profile"]["claude_account"]["id"]
+        .as_str()
+        .unwrap_or(sambl_wire::MAIN_CLAUDE_ACCOUNT);
+    if pane["account_move"].is_object() {
+        let when = if pane["sleeping"].is_object() {
+            "when it wakes"
+        } else {
+            "when its turn ends"
+        };
+        format!("pane {pane_id}: moves to {account} {when} (on {on} until then)")
+    } else if on == account {
+        let session = pane["restart"]["profile"]["native_session"]["value"]
+            .as_str()
+            .unwrap_or_default();
+        format!("pane {pane_id}: on {account} now, session {session}")
+    } else {
+        format!("pane {pane_id}: stays on {on}; no move waits")
+    }
 }
 
 fn load_snapshot(path: &std::path::Path) -> Result<sambl_wire::Snapshot, String> {
@@ -488,6 +432,9 @@ struct HttpResponse {
     /// `X-Sambl-Notice`: a line for the agent running this CLI (its
     /// knowledge digest), printed to stderr as it arrives.
     notice: Option<String>,
+    /// `Retry-After` (seconds) of a 503: the daemon refused the read for
+    /// now (low on memory) and applied nothing.
+    retry_after: Option<u64>,
     body: String,
 }
 
@@ -600,6 +547,27 @@ fn cmd_exchange_with(
     let mut told: Option<std::time::Instant> = None;
     loop {
         let outcome = try_exchange(addr, "POST", "/cmd", body, read_timeout);
+        // Low on memory, the daemon answers whole-table reads with 503 and
+        // `Retry-After`: nothing was applied, so asking again is safe with
+        // or without a request id.
+        let refused_for = outcome
+            .as_ref()
+            .ok()
+            .filter(|response| response.status == 503)
+            .and_then(|response| response.retry_after);
+        if let Some(wait) = refused_for.filter(|_| !patient.passed()) {
+            if told.is_none_or(|at| at.elapsed() >= NO_ANSWER_UPDATE) {
+                eprintln!(
+                    "sambl: daemon http {addr}: the daemon is low on memory and holds this read back; asking again every {wait} s"
+                );
+                told = Some(std::time::Instant::now());
+            }
+            std::thread::sleep(
+                std::time::Duration::from_secs(wait.min(30))
+                    .max(std::time::Duration::from_millis(100)),
+            );
+            continue;
+        }
         let still_running = outcome.as_ref().is_ok_and(|response| {
             serde_json::from_str::<serde_json::Value>(&response.body)
                 .ok()
@@ -802,10 +770,16 @@ fn parse_response(head: &str, body: &str) -> HttpResponse {
         .find(|(name, _)| name.trim().eq_ignore_ascii_case(sambl_wire::NOTICE_HEADER))
         .map(|(_, value)| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let retry_after = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse().ok());
     HttpResponse {
         status,
         protocol,
         notice,
+        retry_after,
         body: body.trim().to_string(),
     }
 }
@@ -1200,7 +1174,10 @@ fn cmd_daemon(args: &[String]) -> ! {
                 fail(&error);
             }
         }
-        "autostart" => daemon_autostart(&rest, &common),
+        #[cfg(sambl_autostart)]
+        "autostart" => autostart::daemon_autostart(&rest, &common),
+        #[cfg(not(sambl_autostart))]
+        "autostart" => fail("sambl daemon autostart is not part of this build (start the daemon with `sambl daemon start`)"),
         // For a browser tab on the UI's dev server: the desktop window gets
         // the token from the shell, a tab only from its URL.
         "ui-url" => match sambl_natives::token::client_token() {
@@ -1260,87 +1237,16 @@ fn cmd_daemon(args: &[String]) -> ! {
                 "daemon http://{addr} still answers after shutdown"
             ));
         }
+        #[cfg(sambl_autostart)]
         _ => fail(
             "usage: sambl daemon start|status|log [--lines <n>]|stop|restart --yes [--dry-run] [--script <path>]|ui-url|autostart [on|off|status] [--project <path>] [--json]",
         ),
+        #[cfg(not(sambl_autostart))]
+        _ => fail(
+            "usage: sambl daemon start|status|log [--lines <n>]|stop|restart --yes [--dry-run] [--script <path>]|ui-url [--project <path>] [--json]",
+        ),
     }
     std::process::exit(0);
-}
-
-/// `sambl daemon autostart on|off|status`: an opt-in entry that runs `sambl
-/// daemon start` at sign-in, so the supervisor is back after a reboot. Only
-/// this command writes it (`sambl_natives::autostart`).
-fn daemon_autostart(rest: &[String], common: &Common) {
-    use sambl_natives::autostart;
-    let key = autostart::run_key();
-    let name = autostart::value_name(&common.project);
-    let verb = rest.first().map(String::as_str).unwrap_or("status");
-    let report = |state: &str, command: Option<&str>, notes: &[String]| {
-        if common.json {
-            println!(
-                "{}",
-                serde_json::json!({"autostart": state, "command": command, "notes": notes})
-            );
-            return;
-        }
-        match command {
-            Some(command) => println!("autostart {state}: at sign-in Windows runs {command}"),
-            None => println!("autostart {state}"),
-        }
-        for note in notes {
-            println!("note: {note}");
-        }
-    };
-    match verb {
-        "on" => {
-            let exe = std::env::current_exe()
-                .unwrap_or_else(|e| fail(&format!("cannot find sambl itself: {e}")));
-            let command = autostart::command_line(&exe, &common.project);
-            autostart::set(&key, &name, &command)
-                .unwrap_or_else(|e| fail(&format!("autostart on: {e}")));
-            let mut notes = Vec::new();
-            if cfg!(debug_assertions) {
-                notes.push(
-                    "this sambl is a debug build, so sign-in starts the debug sambld next to it \
-                     (10-30x slower); run `target\\release\\sambl.exe daemon autostart on` instead \
-                     (docs/daemon-ops.md, \"Release build\")"
-                        .to_string(),
-                );
-            }
-            for (var, what) in [
-                ("SAMBL_DAEMON_URL", "the default 127.0.0.1:4499"),
-                ("SAMBL_DATA_DIR", "the default data dir"),
-            ] {
-                if std::env::var_os(var).is_some() {
-                    notes.push(format!(
-                        "${var} is set here but not at sign-in: autostart uses {what}"
-                    ));
-                }
-            }
-            report("on", Some(&command), &notes);
-        }
-        "off" => {
-            let removed = autostart::remove(&key, &name)
-                .unwrap_or_else(|e| fail(&format!("autostart off: {e}")));
-            let notes = if removed {
-                Vec::new()
-            } else {
-                vec!["it was not on".to_string()]
-            };
-            report("off", None, &notes);
-        }
-        "status" => {
-            match autostart::get(&key, &name)
-                .unwrap_or_else(|e| fail(&format!("autostart status: {e}")))
-            {
-                Some(command) => report("on", Some(&command), &[]),
-                None => report("off", None, &[]),
-            }
-        }
-        other => fail(&format!(
-            "usage: sambl daemon autostart on|off|status [--project <path>] (got '{other}')"
-        )),
-    }
 }
 
 /// Whether the daemon answers, where its log is, and how its last run in
@@ -1370,6 +1276,9 @@ fn print_daemon_status(addr: &str, log: &std::path::Path, json: bool) {
     };
     let abrupt = !up && last_start.is_some() && last_end.is_none();
     let supervisor = sambl_natives::daemon_log::last_supervisor_line(log);
+    // This PC's memory, read here: it shows while the daemon is down too.
+    let machine = sambl_natives::memory::memory_status();
+    let leak = sambl_natives::token_leak::read();
     if json {
         println!(
             "{}",
@@ -1386,6 +1295,14 @@ fn print_daemon_status(addr: &str, log: &std::path::Path, json: bool) {
                 "last_supervisor": supervisor,
                 "protocol_version": protocol.flatten(),
                 "protocol_problem": protocol_problem,
+                "memory": machine.map(|m| serde_json::json!({
+                    "total_ram": m.total_ram,
+                    "ram_free": m.ram_free,
+                    "commit_limit": m.commit_limit,
+                    "commit_free": m.commit_free,
+                })),
+                "leaked_tokens": leak.map(|leak| leak.tokens),
+                "leaked_token_bytes": leak.map(|leak| leak.bytes()),
             })
         );
         return;
@@ -1433,6 +1350,30 @@ fn print_daemon_status(addr: &str, log: &std::path::Path, json: bool) {
     }
     if let Some(line) = supervisor {
         println!("supervisor  {line}");
+    }
+    if let Some(m) = machine {
+        println!(
+            "memory      free commit {} of {}, RAM {} free of {}",
+            approx_size(m.commit_free),
+            approx_size(m.commit_limit),
+            approx_size(m.ram_free),
+            approx_size(m.total_ram)
+        );
+    }
+    if let Some(leak) = leak {
+        println!(
+            "token leak  {} (sambl settings: token_leak_warn_tokens)",
+            settings::token_leak_text(leak.tokens, leak.bytes(), None)
+        );
+    }
+}
+
+/// A size for people, to a tenth of a GiB: "2.9 GiB", "512 MiB".
+fn approx_size(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.1} GiB", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MiB", bytes >> 20)
     }
 }
 
@@ -1547,6 +1488,16 @@ fn take_runs_on(rest: &[String]) -> Option<&'static str> {
         "cloud" => Some("cloud"),
         _ => fail(&format!("bad --runs-on '{value}'; use local or cloud")),
     }
+}
+
+/// `--reason` of `plan run-locally`: why the step runs on this PC; never
+/// left out (nothing moves to local without a reason).
+fn run_locally_reason(rest: &[String]) -> String {
+    take_flag(rest, "--reason", false)
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or_else(|| {
+            fail("plan run-locally needs --reason '<why it cannot run in the cloud>' (for example: needs the Mac test server, needs a device, Windows-only tool, prod read-only query)")
+        })
 }
 
 fn take_repos(rest: &[String]) -> Option<Vec<String>> {
@@ -1669,23 +1620,43 @@ fn cmd_agent(args: &[String]) -> ! {
             let context_tokens = hook["transcript_path"]
                 .as_str()
                 .and_then(|path| transcript_context_tokens(std::path::Path::new(path)));
+            let limit = (event == "limit").then(|| {
+                hook_usage_limit(
+                    &hook,
+                    &message,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| since.as_millis() as u64),
+                    sambl_natives::local_utc_offset_minutes(),
+                )
+            });
+            // Which API error ended the turn: an auth failure marks the
+            // pane's Claude account as needing setup.
+            let error = (event == "failure")
+                .then(|| hook["error"].as_str().map(str::to_string))
+                .flatten();
             if let (Some(base), Some(run_id), Some(agent_id)) = (
                 env("SAMBL_DAEMON_URL"),
                 env("SAMBL_RUN_ID"),
                 env("SAMBL_AGENT_ID"),
             ) {
+                let mut request = serde_json::json!({
+                    "kind": "agent-waiting",
+                    "run_id": run_id,
+                    "agent_id": agent_id,
+                    "attempt_id": env("SAMBL_ATTEMPT_ID"),
+                    "event": event,
+                    "message": message,
+                    "context_tokens": context_tokens,
+                    "limit": limit,
+                });
+                if let Some(error) = error {
+                    request["error"] = error.into();
+                }
                 let frame = build_frame(
                     1,
                     &env("SAMBL_TRACE_ID").unwrap_or_else(sambl_wire::fresh_trace),
-                    &serde_json::json!({
-                        "kind": "agent-waiting",
-                        "run_id": run_id,
-                        "agent_id": agent_id,
-                        "attempt_id": env("SAMBL_ATTEMPT_ID"),
-                        "event": event,
-                        "message": message,
-                        "context_tokens": context_tokens,
-                    }),
+                    &request,
                 );
                 if let Err(error) = post_quietly(&base, frame.trim_end()) {
                     eprintln!("sambl: agent waiting not reported: {error}");
@@ -1694,6 +1665,30 @@ fn cmd_agent(args: &[String]) -> ! {
             std::process::exit(0);
         }
         _ => fail("agent needs waiting or digest"),
+    }
+}
+
+/// The usage limit a `StopFailure` hook (error `rate_limit`) reports: the
+/// transcript tail's newest `quotaLimits`, else what the limit text says
+/// (`last_assistant_message`, else the transcript's newest assistant
+/// text). Never fails: text it cannot read is a hit with an unknown window
+/// and reset.
+fn hook_usage_limit(
+    hook: &serde_json::Value,
+    message: &str,
+    now_ms: u64,
+    local_offset_minutes: i32,
+) -> sambl_wire::UsageLimit {
+    use sambl_harness_claude::limit;
+    let hit = hook["transcript_path"]
+        .as_str()
+        .and_then(|path| transcript_tail(std::path::Path::new(path)))
+        .and_then(|tail| limit::from_transcript(&tail, now_ms))
+        .unwrap_or_else(|| limit::parse_text(message, now_ms, local_offset_minutes));
+    sambl_wire::UsageLimit {
+        window: hit.window,
+        resets_at: hit.resets_at_ms.map(|ms| ms.to_string()),
+        at: String::new(),
     }
 }
 
@@ -1860,6 +1855,7 @@ fn cmd_worker(args: &[String]) -> ! {
             {
                 fail("outcome must be succeeded, failed, or cancelled");
             }
+            let handover = worker_handover(&rest).unwrap_or_else(|error| fail(&error));
             send_frame(
                 &common,
                 serde_json::json!({
@@ -1869,6 +1865,7 @@ fn cmd_worker(args: &[String]) -> ! {
                     "agent_id": agent_id,
                     "outcome": outcome,
                     "summary": take_flag(&rest, "--summary", false).unwrap_or_default(),
+                    "handover": handover,
                 }),
             )
         }
@@ -1891,6 +1888,22 @@ fn cmd_worker(args: &[String]) -> ! {
         }
         "repo" => cmd_worker_repo_add(&common, &rest, run_id, attempt_id, agent_id),
         _ => fail(&format!("unknown worker subcommand '{sub}'")),
+    }
+}
+
+/// `worker done --handover <text>` or `--handover-file <path>`: the
+/// handover for the next steps, `None` when not given or empty. Over
+/// `MAX_HANDOVER_CHARS` it is refused, never cut, so the worker shortens it.
+fn worker_handover(rest: &[String]) -> Result<Option<String>, String> {
+    if has_flag(rest, "--handover")
+        && !has_flag(rest, "--handover-file")
+        && take_flag(rest, "--handover", false).is_none()
+    {
+        return Err("needs '--handover <text>'".into());
+    }
+    match text_or_file(rest, "--handover", "--handover-file") {
+        Some(text) => sambl_wire::checked_handover(&text),
+        None => Ok(None),
     }
 }
 
@@ -2338,7 +2351,7 @@ fn git_in(dir: &str, args: &[&str]) -> Option<String> {
     if dir.is_empty() || !std::path::Path::new(dir).is_dir() {
         return None;
     }
-    let out = std::process::Command::new("git")
+    let out = std::process::Command::new(sambl_natives::git::program())
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -2392,13 +2405,14 @@ fn cmd_plan(args: &[String]) -> ! {
     let sub = rest
         .first()
         .map(String::as_str)
-        .unwrap_or_else(|| fail("plan needs list|status|create|fork|add|edit|update|move|remove|accept|archive|restore|start|pause|resume|base|settings|testing|notes|suggest|preview|land|resolve|risky"));
+        .unwrap_or_else(|| fail("plan needs list|status|create|fork|add|edit|update|move|remove|accept|archive|restore|keep|archive-suggestions|start|pause|resume|base|settings|testing|notes|handover|suggest|preview|land|resolve|risky"));
     // `list` and `create` span plans, so they take no `--run`; `fork`
     // reads its own (and answers `--help` without one).
     match sub {
         "list" => cmd_plan_list(&common, &rest),
         "create" => cmd_plan_create(&common, &rest),
         "fork" => fork::cmd_plan_fork(&common, &rest),
+        "archive-suggestions" => cmd_plan_archive_suggestions(&common, &rest),
         _ => {}
     }
     let run_id = take_flag(&rest, "--run", true);
@@ -2414,8 +2428,21 @@ fn cmd_plan(args: &[String]) -> ! {
     if sub == "notes" {
         notes::cmd_plan_notes(&common, &rest, &run_id.unwrap_or_default());
     }
+    if sub == "handover" {
+        handover::cmd_plan_handover(&common, &rest, &run_id.unwrap_or_default());
+    }
     if sub == "suggest" {
         sliders::cmd_plan_suggest(&common, &rest, &run_id.unwrap_or_default());
+    }
+    if sub == "edit" {
+        refuse_other_edit_mode(&rest);
+    }
+    if sub == "keep" {
+        cmd_plan_keep(
+            &common,
+            &run_id.unwrap_or_default(),
+            !has_flag(&rest, "--off"),
+        );
     }
     let params = match sub {
         "add" => serde_json::json!({
@@ -2423,7 +2450,7 @@ fn cmd_plan(args: &[String]) -> ! {
             "run_id": run_id,
             "stage_kind": take_flag(&rest, "--kind", true),
             "title": take_flag(&rest, "--title", true),
-            "spec": take_flag(&rest, "--spec", false).unwrap_or_default(),
+            "spec": text_or_file(&rest, "--spec", "--spec-file").unwrap_or_default(),
             "after": take_flag(&rest, "--after", false),
             "as_proposed": has_flag(&rest, "--proposed"),
             "parallel_group": take_flag(&rest, "--parallel-group", false),
@@ -2431,6 +2458,8 @@ fn cmd_plan(args: &[String]) -> ! {
             "test_level": testing::stage_test_level(&rest, false).0,
             "test_level_reason": take_flag(&rest, "--test-reason", false),
             "runs_on": take_runs_on(&rest),
+            "cloud_primary": take_flag(&rest, "--cloud-primary", false),
+            "local_reason": take_flag(&rest, "--local-reason", false),
             "by": testing::issuing_agent(),
         }),
         "edit" if !has_flag(&rest, "--stage") => run_edit_params(&rest, run_id),
@@ -2447,12 +2476,16 @@ fn cmd_plan(args: &[String]) -> ! {
             "clear_test_level": testing::stage_test_level(&rest, true).1,
             "test_level_reason": take_flag(&rest, "--test-reason", false),
             "runs_on": take_runs_on(&rest),
+            "cloud_primary": take_flag(&rest, "--cloud-primary", false),
+            "local_reason": take_flag(&rest, "--local-reason", false),
             "by": testing::issuing_agent(),
         }),
         "remove" => serde_json::json!({
             "kind": "plan-remove-stage",
             "run_id": run_id,
             "stage_id": take_flag(&rest, "--stage", true),
+            "reason": take_flag(&rest, "--reason", false),
+            "by": testing::issuing_agent(),
         }),
         "start" => serde_json::json!({
             "kind": "run-start",
@@ -2478,15 +2511,31 @@ fn cmd_plan(args: &[String]) -> ! {
             }),
         ),
         "preview" => cmd_plan_preview(&common, run_id.unwrap_or_default(), take_repos(&rest)),
-        "land" => cmd_plan_land(
-            &common,
-            serde_json::json!({
-                "kind": "run-land",
-                "run_id": run_id,
-                "repos": take_repos(&rest),
-                "expect": land_expectations(&rest),
-            }),
-        ),
+        "land" if has_flag(&rest, "--preview") => {
+            cmd_plan_land_preview(&common, run_id.unwrap_or_default(), &rest)
+        }
+        "land" => {
+            let (skip, allow) = (
+                has_flag(&rest, "--skip-verify"),
+                has_flag(&rest, "--allow-failed"),
+            );
+            let reason = take_flag(&rest, "--reason", false);
+            if (skip || allow) && reason.as_deref().is_none_or(|why| why.trim().is_empty()) {
+                fail("--skip-verify and --allow-failed need --reason '<why>'; it is recorded on the landing");
+            }
+            cmd_plan_land(
+                &common,
+                serde_json::json!({
+                    "kind": "run-land",
+                    "run_id": run_id,
+                    "repos": take_repos(&rest),
+                    "expect": land_expectations(&rest),
+                    "skip_verify": if skip { reason.clone() } else { None },
+                    "allow_failed": if allow { reason } else { None },
+                    "by": testing::issuing_agent(),
+                }),
+            )
+        }
         "resolve" => serde_json::json!({
             "kind": "run-add-resolution-stage",
             "run_id": run_id,
@@ -2504,6 +2553,13 @@ fn cmd_plan(args: &[String]) -> ! {
                 "by": testing::issuing_agent(),
             })
         }
+        "archive" | "restore" if run_id.as_deref().is_some_and(|run| run.contains(',')) => {
+            cmd_plan_archive_many(
+                &common,
+                run_id.as_deref().unwrap_or_default(),
+                sub == "archive",
+            )
+        }
         "archive" | "restore" => serde_json::json!({
             "kind": "run-set-archived",
             "run_id": run_id,
@@ -2519,11 +2575,32 @@ fn cmd_plan(args: &[String]) -> ! {
             "kind": "stage-run-locally",
             "run_id": run_id,
             "stage_id": take_flag(&rest, "--stage", true),
+            "reason": run_locally_reason(&rest),
+        }),
+        "verify-locally" => serde_json::json!({
+            "kind": "plan-verify-locally",
+            "run_id": run_id,
+            "reason": take_flag(&rest, "--reason", false)
+                .filter(|reason| !reason.trim().is_empty())
+                .unwrap_or_else(|| {
+                    fail("plan verify-locally needs --reason '<why the final verification runs on this PC>'")
+                }),
         }),
         "cloud-start" => serde_json::json!({
             "kind": "cloud-start-retry",
             "attempt_id": take_flag(&rest, "--attempt", true),
         }),
+        "cloud-retry" => {
+            if !has_flag(&rest, "--confirm-no-session") {
+                fail("look on https://claude.ai/code for a session of this step first; start it again only when there is none, with --confirm-no-session");
+            }
+            serde_json::json!({
+                "kind": "cloud-retry-unconfirmed",
+                "run_id": run_id,
+                "stage_id": take_flag(&rest, "--stage", true),
+                "confirm_no_session": true,
+            })
+        }
         "update" => {
             let status = take_flag(&rest, "--status", true).unwrap_or_default();
             if !["queued", "running", "blocked", "done", "failed", "skipped"]
@@ -2554,6 +2631,32 @@ fn cmd_plan(args: &[String]) -> ! {
     send_frame(&common, params);
 }
 
+/// `plan edit` edits a stage with `--stage` and the plan itself without:
+/// a flag of the other form would be ignored, so it is refused.
+fn refuse_other_edit_mode(rest: &[String]) {
+    const STAGE_ONLY: [&str; 11] = [
+        "--local-reason",
+        "--kind",
+        "--spec",
+        "--spec-file",
+        "--parallel-group",
+        "--repos",
+        "--test-level",
+        "--test-reason",
+        "--runs-on",
+        "--cloud-primary",
+        "--allow-empty-spec",
+    ];
+    const PLAN_ONLY: [&str; 3] = ["--parent", "--wait-for", "--wait-until"];
+    if has_flag(rest, "--stage") {
+        if let Some(flag) = PLAN_ONLY.iter().find(|flag| has_flag(rest, flag)) {
+            fail(&format!("plan edit --stage edits a stage and takes no {flag}; leave out --stage to edit the plan itself"));
+        }
+    } else if let Some(flag) = STAGE_ONLY.iter().find(|flag| has_flag(rest, flag)) {
+        fail(&format!("{flag} edits a stage and needs --stage <id>; without --stage plan edit changes the plan itself (--title, --parent, --wait-for, --wait-until)"));
+    }
+}
+
 /// `plan add` in text mode: the new stage's ID on its own line.
 fn added_stage_line(result: &serde_json::Value) -> String {
     let state = if result["accepted"].as_bool().unwrap_or(false) {
@@ -2561,10 +2664,177 @@ fn added_stage_line(result: &serde_json::Value) -> String {
     } else {
         "proposed"
     };
-    format!(
+    let line = format!(
         "{} {state}",
         result["stage_id"].as_str().unwrap_or_default()
-    )
+    );
+    // An agent's hand-made Verify stage: why it will not count for Land.
+    match result["hint"].as_str() {
+        Some(hint) => format!(
+            "{line}
+{hint}"
+        ),
+        None => line,
+    }
+}
+
+/// `sambl plan keep --run <id> [--off]`: pin the plan, or take the pin
+/// off.
+fn cmd_plan_keep(common: &Common, run_id: &str, kept: bool) -> ! {
+    let params = serde_json::json!({
+        "kind": "run-set-kept",
+        "run_id": run_id,
+        "kept": kept,
+    });
+    if common.json {
+        send_frame(common, params);
+    }
+    let result = rpc_result(common, params);
+    let changed = result["seqs"]
+        .as_array()
+        .is_some_and(|seqs| !seqs.is_empty());
+    println!("{}", keep_line(run_id, kept, changed));
+    std::process::exit(0);
+}
+
+/// What `plan keep` did, in a line.
+fn keep_line(run_id: &str, kept: bool, changed: bool) -> String {
+    match (kept, changed) {
+        (true, true) => {
+            format!("{run_id} kept: archive suggestions and the daemon's own cleanup skip it")
+        }
+        (true, false) => format!("{run_id} was kept already"),
+        (false, true) => format!("{run_id} no longer kept"),
+        (false, false) => format!("{run_id} was not kept"),
+    }
+}
+
+/// `sambl plan archive-suggestions [--root <dir>] [--days N]`: the plans
+/// the daemon suggests archiving, and the command that would. It archives
+/// nothing itself.
+fn cmd_plan_archive_suggestions(common: &Common, rest: &[String]) -> ! {
+    let workspace_id =
+        take_flag(rest, "--root", false).map(|root| workspace_id_for_root(&absolute_root(&root)));
+    let days = take_flag(rest, "--days", false).map(|days| {
+        days.trim()
+            .parse::<u32>()
+            .unwrap_or_else(|_| fail(&format!("--days: not a number of days: {days}")))
+    });
+    let params = serde_json::json!({
+        "kind": "plan-archive-suggestions",
+        "workspace_id": workspace_id,
+        "days": days,
+    });
+    if common.json {
+        send_frame(common, params);
+    }
+    let found = rpc_result(common, params);
+    print!("{}", format_archive_suggestions(&found, now_millis()));
+    std::process::exit(0);
+}
+
+/// The suggestions a line each with why (last contact, landing, release),
+/// then the batch archive command for all of them.
+fn format_archive_suggestions(found: &serde_json::Value, now: u64) -> String {
+    let empty = Vec::new();
+    let suggestions = found["suggestions"].as_array().unwrap_or(&empty);
+    let window = match found["days"].as_u64() {
+        Some(days) => format!("{days} days"),
+        None => "the workspace's archive_suggest_after_days".to_string(),
+    };
+    if suggestions.is_empty() {
+        return format!("No plans to suggest archiving (no user contact for {window}).\n");
+    }
+    let mut out = format!(
+        "{} plan{} to consider archiving (done, landed, released where there is a release train, not kept, no user contact for {window}):\n",
+        suggestions.len(),
+        if suggestions.len() == 1 { "" } else { "s" },
+    );
+    let mut ids = Vec::new();
+    for suggestion in suggestions {
+        let id = suggestion["run_id"].as_str().unwrap_or("?");
+        ids.push(id);
+        let contact = match contact_label(suggestion, now).as_str() {
+            "never" => "no recorded contact (never)".to_string(),
+            "unknown" => "no recorded contact (unknown, from before recording)".to_string(),
+            label => format!("last contact: {label}"),
+        };
+        let landed = suggestion["landed_at"]
+            .as_str()
+            .and_then(|at| at.parse::<u64>().ok())
+            .map(|at| ago(now, at))
+            .unwrap_or_else(|| "?".into());
+        let released = match suggestion["released"]["state"].as_str() {
+            Some("released") => match suggestion["released"]["at"]
+                .as_str()
+                .and_then(|at| at.parse::<u64>().ok())
+            {
+                Some(at) => format!("released {}", ago(now, at)),
+                None => "released".to_string(),
+            },
+            _ => "released: n/a (no release train)".to_string(),
+        };
+        out.push_str(&format!(
+            "  {id}  {:?}  {contact}; landed {landed}; {released}; after {} days\n",
+            suggestion["title"].as_str().unwrap_or_default(),
+            suggestion["after_days"],
+        ));
+    }
+    out.push_str(&format!(
+        "Archive them with:\n  sambl plan archive --run {}\n",
+        ids.join(",")
+    ));
+    out
+}
+
+/// The plans of `--run a,b,c`, in order: blanks dropped, each once.
+fn archive_run_ids(value: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in value.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        if !ids.iter().any(|known| known == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// A batch archive's (or restore's) result as a line per plan, and whether
+/// every plan was done.
+fn archive_report(result: &serde_json::Value, archived: bool) -> (String, bool) {
+    let done = if archived { "archived" } else { "restored" };
+    let mut text = String::new();
+    let mut all = true;
+    for plan in result["plans"].as_array().into_iter().flatten() {
+        let run = plan["run_id"].as_str().unwrap_or("?");
+        match plan["refused"].as_str() {
+            Some(why) => {
+                all = false;
+                text.push_str(&format!("{run} refused: {why}\n"));
+            }
+            None => text.push_str(&format!("{run} {done}\n")),
+        }
+    }
+    (text, all)
+}
+
+/// `sambl plan archive|restore --run a,b,c`: one `runs-set-archived` for
+/// all, reported per plan; exit 1 when any was refused.
+fn cmd_plan_archive_many(common: &Common, value: &str, archived: bool) -> ! {
+    let run_ids = archive_run_ids(value);
+    if run_ids.is_empty() {
+        fail("needs '--run <id>[,<id>...]'");
+    }
+    let params = serde_json::json!({
+        "kind": "runs-set-archived",
+        "run_ids": run_ids,
+        "archived": archived,
+    });
+    if common.json {
+        send_frame(common, params);
+    }
+    let (text, all) = archive_report(&rpc_result(common, params), archived);
+    print!("{text}");
+    std::process::exit(if all { 0 } else { 1 });
 }
 
 /// `sambl plan base`: set the base, then answer with the plan's base per
@@ -2600,7 +2870,10 @@ fn cmd_plan_base(common: &Common, run_id: String, params: serde_json::Value) -> 
 /// waits for. Read-only: one snapshot read, nothing is journaled.
 fn cmd_plan_status(common: &Common, rest: &[String], run_id: &str) -> ! {
     let stage = take_flag(rest, "--stage", false);
-    let snapshot = lean_snapshot(common, false);
+    let mut snapshot = lean_snapshot(common, false);
+    if plan_status_wants_briefs(&snapshot, run_id) {
+        snapshot = lean_snapshot(common, true);
+    }
     let status = plan_status(&snapshot, run_id, stage.as_deref()).unwrap_or_else(|e| fail(&e));
     if common.json {
         println!("{status}");
@@ -2608,6 +2881,171 @@ fn cmd_plan_status(common: &Common, rest: &[String], run_id: &str) -> ! {
         print!("{}", format_plan_status(&status));
     }
     std::process::exit(0);
+}
+
+/// The daemon's `cloud_mailbox::REPO_APPROVED`: the action of the approval
+/// brief a multi-repo cloud session waits on while the user allows
+/// `add_repo` on claude.ai.
+const REPO_APPROVED: &str = "approved-on-claude";
+
+/// Whether `plan status` needs the briefs too: only a plan with a live
+/// multi-repo cloud attempt, whose session may wait for the user's repo
+/// approval on claude.ai (the lean snapshot leaves briefs out).
+fn plan_status_wants_briefs(snapshot: &serde_json::Value, run_id: &str) -> bool {
+    snapshot["attempts"].as_array().is_some_and(|attempts| {
+        attempts.iter().any(|attempt| {
+            attempt["run_id"] == run_id
+                && matches!(attempt["status"].as_str(), Some("created" | "running"))
+                && attempt["cloud"]["repos"]
+                    .as_array()
+                    .is_some_and(|repos| repos.len() > 1)
+        })
+    })
+}
+
+/// A stage's latest cloud attempt for `plan status`: its session, last
+/// status line, every repo's branches on GitHub (stray `claude/*` ones too)
+/// and the repo approval it waits for on claude.ai, if any.
+fn cloud_status(attempt: &serde_json::Value, briefs: &[serde_json::Value]) -> serde_json::Value {
+    let Ok(cloud) = serde_json::from_value::<sambl_wire::CloudAttempt>(attempt["cloud"].clone())
+    else {
+        return serde_json::Value::Null;
+    };
+    let repos: Vec<serde_json::Value> = cloud
+        .branches_by_repo()
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "repo": entry.repo,
+                "origin": entry.origin,
+                "primary": entry.primary,
+                "branches": entry.branches,
+                "stray_branches": entry.stray,
+            })
+        })
+        .collect();
+    let approval = briefs
+        .iter()
+        .find(|brief| {
+            brief["attempt_id"] == attempt["id"]
+                && brief["status"] == "open"
+                && brief["from"] == "daemon"
+                && brief["kind"] == "approval"
+                && brief["actions"].as_array().is_some_and(|actions| {
+                    actions.iter().any(|action| action["id"] == REPO_APPROVED)
+                })
+        })
+        .map(|brief| {
+            serde_json::json!({
+                "brief_id": brief["id"],
+                "repos": cloud.repos.iter().skip(1).map(|entry| &entry.repo).collect::<Vec<_>>(),
+            })
+        })
+        .unwrap_or(serde_json::Value::Null);
+    // Started with no session named, none reported since: the user may
+    // start it again once claude.ai shows none (`plan cloud-retry`).
+    let unconfirmed = attempt["status"] == "running"
+        && cloud.started_at.is_some()
+        && cloud.session.is_none()
+        && cloud.status_commit.is_none()
+        && cloud.intake.is_none();
+    serde_json::json!({
+        "attempt_id": attempt["id"],
+        "run_id": attempt["run_id"],
+        "stage_id": attempt["stage_id"],
+        "attempt_status": attempt["status"],
+        "session": cloud.session,
+        "url": cloud.url,
+        "status_note": cloud.status_note,
+        "repos": repos,
+        "approval": approval,
+        "start_output": cloud.start_output,
+        "unconfirmed": unconfirmed,
+    })
+}
+
+/// The one or two `plan status` lines of a cloud attempt: its session and
+/// each repo's branches (after the first, only their suffix), then the
+/// repo approval it waits for.
+fn cloud_status_lines(cloud: &serde_json::Value) -> Vec<String> {
+    let empty = Vec::new();
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+    let repos = cloud["repos"].as_array().unwrap_or(&empty);
+    let multi = repos.len() > 1;
+    let shown: Vec<String> = repos
+        .iter()
+        .map(|repo| {
+            let branches: Vec<String> = repo["branches"]
+                .as_array()
+                .unwrap_or(&empty)
+                .iter()
+                .map(text)
+                .collect();
+            let first = branches.first().cloned().unwrap_or_default();
+            let mut names: Vec<String> = branches
+                .iter()
+                .enumerate()
+                .map(|(at, branch)| match branch.strip_prefix(&first) {
+                    Some(suffix) if at > 0 && !suffix.is_empty() => suffix.to_string(),
+                    _ => branch.clone(),
+                })
+                .collect();
+            names.extend(
+                repo["stray_branches"]
+                    .as_array()
+                    .unwrap_or(&empty)
+                    .iter()
+                    .map(|branch| format!("{} (pushed by the session)", text(branch))),
+            );
+            let name = text(&repo["repo"]);
+            match (multi, repo["primary"].as_bool().unwrap_or(false)) {
+                (false, _) => names.join(", "),
+                (true, true) => format!("{name} (primary): {}", names.join(", ")),
+                (true, false) => format!("{name}: {}", names.join(", ")),
+            }
+        })
+        .collect();
+    let session = cloud["url"]
+        .as_str()
+        .or(cloud["session"].as_str())
+        .map_or_else(|| "no session yet".to_string(), str::to_string);
+    let mut first = format!("cloud {session} · branches {}", shown.join(" · "));
+    if let Some(note) = cloud["status_note"].as_str() {
+        first.push_str(&format!(" · last status: {note}"));
+    }
+    let mut lines = vec![first];
+    if cloud["unconfirmed"] == true {
+        lines.push(format!(
+            "its start named no session: look on https://claude.ai/code; none there: sambl plan cloud-retry --run {} --stage {} --confirm-no-session",
+            text(&cloud["run_id"]),
+            text(&cloud["stage_id"])
+        ));
+    }
+    if let Some(path) = cloud["start_output"].as_str() {
+        lines.push(format!("what claude --cloud printed: {path}"));
+    }
+    if let Some(approval) = cloud["approval"].as_object() {
+        let repos: Vec<String> = approval
+            .get("repos")
+            .and_then(|repos| repos.as_array())
+            .unwrap_or(&empty)
+            .iter()
+            .map(text)
+            .collect();
+        lines.push(format!(
+            "waiting for your approval on claude.ai: open {} and allow add_repo for {} (one tap each), then answer Approved on claude.ai ({})",
+            cloud["url"]
+                .as_str()
+                .or(cloud["session"].as_str())
+                .unwrap_or("the session on claude.ai/code"),
+            if repos.is_empty() { "each repo".to_string() } else { repos.join(", ") },
+            approval
+                .get("brief_id")
+                .and_then(|id| id.as_str())
+                .unwrap_or_default()
+        ));
+    }
+    lines
 }
 
 /// The `plan status` of `run_id` (only `stage` when given) from a daemon
@@ -2628,6 +3066,9 @@ fn plan_status(
     let all_stages = snapshot["stages"].as_array().unwrap_or(&empty);
     let attempts = snapshot["attempts"].as_array().unwrap_or(&empty);
     let waits = snapshot["stage_waits"].as_array().unwrap_or(&empty);
+    let checks = snapshot["checks"].as_array().unwrap_or(&empty);
+    // Only in a snapshot asked with briefs (`plan_status_wants_briefs`).
+    let briefs = snapshot["briefs"].as_array().unwrap_or(&empty);
     let ids = run["pipeline"]["stages"].as_array().unwrap_or(&empty);
     if let Some(stage) = stage {
         if !ids.iter().any(|id| id == stage) {
@@ -2661,6 +3102,50 @@ fn plan_status(
                 .find(|wait| wait["run_id"] == run_id && wait["stage_id"] == *id)
                 .map(|wait| wait["wait_reason"].clone())
                 .unwrap_or(serde_json::Value::Null);
+            // A Verify plan stage: which repos its latest check ran or kept.
+            let verification = checks
+                .iter()
+                .rev()
+                .find(|check| {
+                    check["run_id"] == run_id
+                        && check["stage_id"] == *id
+                        && check["purpose"] == "final-verification"
+                })
+                .and_then(|check| serde_json::from_value::<sambl_wire::Check>(check.clone()).ok())
+                .filter(|check| !check.trees.is_empty())
+                .map(|check| {
+                    serde_json::json!({
+                        "check_id": check.id,
+                        "status": check.status.as_str(),
+                        "repos": check.tree_lines(),
+                    })
+                })
+                .unwrap_or(serde_json::Value::Null);
+            let cloud = attempts
+                .iter()
+                .rev()
+                .find(|attempt| {
+                    attempt["run_id"] == run_id
+                        && attempt["stage_id"] == *id
+                        && attempt["cloud"].is_object()
+                })
+                .map(|attempt| cloud_status(attempt, briefs))
+                .unwrap_or(serde_json::Value::Null);
+            // The handover of its latest finished attempt (worker-reported).
+            let finished = attempts
+                .iter()
+                .filter(|attempt| {
+                    attempt["run_id"] == run_id
+                        && attempt["stage_id"] == *id
+                        && !matches!(attempt["status"].as_str(), Some("created" | "running"))
+                })
+                .max_by_key(|attempt| attempt["number"].as_u64().unwrap_or(0));
+            let handover = finished
+                .map(|attempt| attempt["handover"].clone())
+                .unwrap_or(serde_json::Value::Null);
+            let handover_attempt = finished
+                .map(|attempt| attempt["id"].clone())
+                .unwrap_or(serde_json::Value::Null);
             Some(serde_json::json!({
                 "position": index + 1,
                 "id": id,
@@ -2673,6 +3158,12 @@ fn plan_status(
                 "total_items": row["total_items"],
                 "attempt": attempt,
                 "wait_reason": wait_reason,
+                "verification": verification,
+                "cloud": cloud,
+                "runs_on": row["runs_on"],
+                "local_reason": row["local_reason"],
+                "handover": handover,
+                "handover_attempt": handover_attempt,
             }))
         })
         .collect();
@@ -2711,21 +3202,71 @@ fn plan_status(
             })
         })
         .collect();
+    // Refusals its landings went past (`--skip-verify`, `--allow-failed`).
+    let landed_past: Vec<serde_json::Value> = run["branches"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .flat_map(|branch| {
+            let repo = branch["repo"].clone();
+            branch["landed"]["overrides"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |line| serde_json::json!({"repo": repo, "override": line}))
+        })
+        .collect();
     Ok(serde_json::json!({
         "run_id": run_id,
         "title": run["title"],
+        "landed_past": landed_past,
         "paused": run["paused"].as_bool().unwrap_or(false),
         "archived": run["archived"].as_bool().unwrap_or(false),
+        "kept": run["kept"].as_bool().unwrap_or(false),
+        "last_user_contact": run["last_user_contact"],
+        "contact_recorded": run["contact_recorded"].as_bool().unwrap_or(false),
         "base_branches": bases,
         "attention": attention,
         "stages": stages,
+        "one_stage": stage.is_some(),
     }))
+}
+
+/// Longest handover line `plan status` shows for a stage of the whole plan.
+const HANDOVER_LINE_CHARS: usize = 120;
+
+/// A stage's handover for `plan status`: in full for one stage (`--stage`),
+/// else its text on one line, cut at `HANDOVER_LINE_CHARS`.
+fn handover_lines(handover: &str, full: bool) -> String {
+    const HEAD: &str = "handover (worker-reported; verify before relying on it):";
+    if full {
+        let body: Vec<String> = handover
+            .trim()
+            .lines()
+            .map(|line| format!("       {line}\n"))
+            .collect();
+        return format!("     {HEAD}\n{}", body.concat());
+    }
+    let line = handover.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = if line.chars().count() > HANDOVER_LINE_CHARS {
+        let cut: String = line.chars().take(HANDOVER_LINE_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        line
+    };
+    format!("     {HEAD} {shown}\n")
 }
 
 /// `plan status` as text: the plan header (title, pause, bases, open
 /// attention items), then one line per stage with its attempt, progress
 /// and, for a stage that is not starting, a `waiting:` line.
 fn format_plan_status(status: &serde_json::Value) -> String {
+    format_plan_status_at(status, now_millis())
+}
+
+/// [`format_plan_status`] with the contact's age as of `now`.
+fn format_plan_status_at(status: &serde_json::Value, now: u64) -> String {
     let empty = Vec::new();
     let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
     let mut out = format!(
@@ -2738,6 +3279,9 @@ fn format_plan_status(status: &serde_json::Value) -> String {
     }
     if status["archived"].as_bool().unwrap_or(false) {
         out.push_str(" · archived");
+    }
+    if status["kept"].as_bool().unwrap_or(false) {
+        out.push_str(" · kept");
     }
     out.push('\n');
     let bases = status["base_branches"].as_array().unwrap_or(&empty);
@@ -2758,6 +3302,21 @@ fn format_plan_status(status: &serde_json::Value) -> String {
             text(&base["base_branch"])
         ));
     }
+    for past in status["landed_past"].as_array().unwrap_or(&empty) {
+        let repo = match past["repo"].as_str().unwrap_or_default() {
+            "" => String::new(),
+            repo => format!("{repo}: "),
+        };
+        out.push_str(&format!(
+            "  landed past: {repo}{}
+",
+            text(&past["override"])
+        ));
+    }
+    out.push_str(&format!(
+        "  last user contact: {}\n",
+        contact_label(status, now)
+    ));
     for item in status["attention"].as_array().unwrap_or(&empty) {
         let kind = item["kind"].as_str().unwrap_or("attention");
         out.push_str(&format!("  needs you [{kind}]: {}\n", text(&item["label"])));
@@ -2781,6 +3340,9 @@ fn format_plan_status(status: &serde_json::Value) -> String {
         );
         if let Some(group) = stage["parallel_group"].as_str() {
             line.push_str(&format!(" · group {group}"));
+        }
+        if let Some(runs_on) = stage["runs_on"].as_str() {
+            line.push_str(&format!(" · {runs_on}"));
         }
         out.push_str(&line);
         out.push('\n');
@@ -2812,8 +3374,42 @@ fn format_plan_status(status: &serde_json::Value) -> String {
         if !detail.is_empty() {
             out.push_str(&format!("     {}\n", detail.join(" · ")));
         }
+        if let Some(reason) = stage["local_reason"].as_str() {
+            out.push_str(&format!("     runs locally: {reason}\n"));
+        }
         if let Some(reason) = stage["wait_reason"].as_str() {
             out.push_str(&format!("     waiting: {reason}\n"));
+        }
+        if let Some(handover) = stage["handover"].as_str() {
+            out.push_str(&handover_lines(
+                handover,
+                status["one_stage"].as_bool().unwrap_or(false),
+            ));
+        }
+        if stage["cloud"].is_object() {
+            for line in cloud_status_lines(&stage["cloud"]) {
+                out.push_str(&format!("     {line}\n"));
+            }
+        }
+        if let Some(verification) = stage["verification"].as_object() {
+            out.push_str(&format!(
+                "     {} ({}):\n",
+                verification
+                    .get("check_id")
+                    .and_then(|id| id.as_str())
+                    .unwrap_or_default(),
+                verification
+                    .get("status")
+                    .and_then(|status| status.as_str())
+                    .unwrap_or_default()
+            ));
+            for line in verification
+                .get("repos")
+                .and_then(|repos| repos.as_array())
+                .unwrap_or(&empty)
+            {
+                out.push_str(&format!("       {}\n", text(line)));
+            }
         }
     }
     out
@@ -2849,6 +3445,92 @@ fn verification_line(repo: &sambl_wire::RepoLandingPreview) -> Option<String> {
             verification.check_id
         ),
     })
+}
+
+/// `sambl plan land --preview`: the preview only, never a landing. SHAs
+/// given as for a landing are checked against it, so the caller learns
+/// whether the same command without `--preview` would go ahead; exit 1
+/// when one does not match.
+fn cmd_plan_land_preview(common: &Common, run_id: String, rest: &[String]) -> ! {
+    let shas_given = ["--expect", "--base-sha", "--plan-sha"]
+        .iter()
+        .any(|flag| has_flag(rest, flag));
+    // Parsed before the daemon is asked, like a landing's.
+    let expect = shas_given.then(|| land_expectations(rest));
+    let result = rpc_result(
+        common,
+        serde_json::json!({"kind": "run-land-preview", "run_id": run_id, "repos": take_repos(rest)}),
+    );
+    if common.json {
+        println!("{result}");
+    }
+    let preview: sambl_wire::LandingPreview = serde_json::from_value(result)
+        .unwrap_or_else(|e| fail(&format!("bad landing preview: {e}")));
+    if !common.json {
+        print!("{}", format_preview(&preview));
+    }
+    let Some(expect) = expect else {
+        std::process::exit(0);
+    };
+    let lines = expectation_lines(&preview, &expect);
+    let matched = lines.iter().all(|(ok, _)| *ok);
+    for (_, line) in &lines {
+        if common.json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+    if matched {
+        println!("nothing landed: run the same command without --preview to land");
+        std::process::exit(0);
+    }
+    fail("nothing landed: the given SHAs do not match the preview")
+}
+
+/// Each `plan land` expectation against the preview: whether its SHAs are
+/// the preview's (a prefix of at least 4 hex digits counts), and a line
+/// saying so.
+fn expectation_lines(
+    preview: &sambl_wire::LandingPreview,
+    expect: &[serde_json::Value],
+) -> Vec<(bool, String)> {
+    let same = |given: &str, actual: &str| {
+        let given = given.trim().to_ascii_lowercase();
+        given.len() >= 4 && actual.to_ascii_lowercase().starts_with(&given)
+    };
+    expect
+        .iter()
+        .map(|expected| {
+            let repo = expected["repo"].as_str().unwrap_or_default();
+            let base = expected["base_sha"].as_str().unwrap_or_default();
+            let plan = expected["plan_sha"].as_str().unwrap_or_default();
+            let label = if repo.is_empty() { "the plan" } else { repo };
+            let found = preview.repos.iter().find(|candidate| candidate.repo == repo).or(
+                match preview.repos.as_slice() {
+                    [only] if repo.is_empty() => Some(only),
+                    _ => None,
+                },
+            );
+            let Some(found) = found else {
+                return (false, format!("{label}: not in the preview"));
+            };
+            if same(base, &found.base_sha) && same(plan, &found.plan_sha) {
+                (
+                    true,
+                    format!("{label}: base {base} and plan {plan} match the preview"),
+                )
+            } else {
+                (
+                    false,
+                    format!(
+                        "{label}: does not match the preview: base is {} (given {base}), plan is {} (given {plan})",
+                        found.base_sha, found.plan_sha
+                    ),
+                )
+            }
+        })
+        .collect()
 }
 
 /// `sambl plan land`: say first when the plan tip moved past its latest
@@ -3013,6 +3695,7 @@ fn cmd_workspace(args: &[String]) -> ! {
     match sub {
         "base" => cmd_workspace_base(&common, &rest),
         "setup" => cmd_workspace_setup(&common, &rest),
+        #[cfg(sambl_check_host)]
         "check-host" => check_host::cmd_workspace_check_host(&common, &rest),
         "rename" => cmd_workspace_rename(&common, &rest),
         "show" => cmd_workspace_show(&common, &rest),
@@ -3026,7 +3709,7 @@ fn cmd_workspace(args: &[String]) -> ! {
     }
 }
 
-/// `sambl workspace knowledge show|preview|lint|propose|accept|reject|add|edit|retire|verify|flag|release|review`.
+/// `sambl workspace knowledge show|search|preview|lint|propose|accept|reject|add|edit|retire|verify|flag|release|review`.
 /// From a role's pane (`$SAMBL_RUN_ID` is the role's `role-<slug>-<hash>`,
 /// no plan) the daemon attributes the command to the role and reads like
 /// the user.
@@ -3038,7 +3721,7 @@ fn cmd_workspace_knowledge(common: &Common, rest: &[String]) -> ! {
         .get(1)
         .map(String::as_str)
         .unwrap_or_else(|| {
-            fail("workspace knowledge needs show, preview, lint, propose, miss, accept, reject, add, edit, retire, verify, flag, release or review")
+            fail("workspace knowledge needs show, search, preview, lint, propose, miss, accept, reject, add, edit, retire, verify, flag, release or review")
         });
     // `accept kp-7`, `edit kn-3`: the id follows the subcommand.
     let id = || {
@@ -3149,6 +3832,66 @@ fn cmd_workspace_knowledge(common: &Common, rest: &[String]) -> ! {
                 );
             }
             std::process::exit(0);
+        }
+        "search" => {
+            // Words are the arguments that are neither flags nor their values.
+            let valued = ["--section", "--limit", "--run", "--root", "--workspace"];
+            let mut words: Vec<&String> = Vec::new();
+            let mut args = rest[2..].iter();
+            while let Some(arg) = args.next() {
+                if valued.contains(&arg.as_str()) {
+                    args.next();
+                } else if !arg.starts_with("--") {
+                    words.push(arg);
+                }
+            }
+            if words.is_empty() {
+                fail("workspace knowledge search needs words: sambl workspace knowledge search <words>...");
+            }
+            let limit = take_flag(rest, "--limit", false).map(|limit| {
+                limit
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|limit| *limit > 0)
+                    .unwrap_or_else(|| {
+                        fail(&format!("bad --limit '{limit}'; give a count of 1 or more"))
+                    })
+            });
+            // Like `show`: an agent's plan sees its own scoped and pending
+            // entries; the user and roles see workspace-wide ones.
+            let viewer = take_flag(rest, "--run", false).or_else(|| {
+                std::env::var("SAMBL_RUN_ID").ok().filter(|run| {
+                    snapshot["runs"]
+                        .as_array()
+                        .is_some_and(|runs| runs.iter().any(|r| r["id"] == run.as_str()))
+                })
+            });
+            let viewer = viewer.filter(|run| !run.starts_with(sambl_wire::ROLE_RUN_PREFIX));
+            let mut request = serde_json::json!({
+                "kind": "knowledge-search",
+                "workspace_id": workspace_id,
+                "words": words,
+            });
+            if let Some(section) = section(false) {
+                request["section"] = section.into();
+            }
+            if let Some(limit) = limit {
+                request["limit"] = limit.into();
+            }
+            if let Some(run) = viewer {
+                request["run_id"] = run.into();
+            }
+            let result = rpc_result(common, request);
+            let root = workspace_root(&snapshot, &workspace_id);
+            let name = workspace_label(&snapshot, &workspace_id, &root);
+            let query = words
+                .iter()
+                .map(|word| word.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            // `done` ends the text with its own newline.
+            let text = format_knowledge_search(&name, &query, &result);
+            done(result.clone(), text.trim_end().to_string())
         }
         "lint" => {
             let result = rpc_result(
@@ -3681,15 +4424,27 @@ fn format_knowledge_preview(preview: &sambl_wire::KnowledgeBlockPreview) -> Stri
     } else {
         preview.block.trim_end().to_string()
     };
-    let mut out = format!(
-        "{block}\n\n-- {} in full, {} index-only; bodies {} of {} chars, index {} of {} chars",
-        preview.full,
-        preview.index_only,
-        preview.body_chars,
-        preview.body_cap,
-        preview.index_chars,
-        preview.index_cap
-    );
+    let mut out = if preview.index_cap == 0 {
+        // A worker block: no index, one line on finding the rest.
+        format!(
+            "{block}\n\n-- {} in full, {} by search only; bodies {} of {} chars, search line {} chars",
+            preview.full,
+            preview.entries.len().saturating_sub(preview.full),
+            preview.body_chars,
+            preview.body_cap,
+            preview.index_chars,
+        )
+    } else {
+        format!(
+            "{block}\n\n-- {} in full, {} index-only; bodies {} of {} chars, index {} of {} chars",
+            preview.full,
+            preview.index_only,
+            preview.body_chars,
+            preview.body_cap,
+            preview.index_chars,
+            preview.index_cap
+        )
+    };
     if !preview.entries.is_empty() {
         out.push_str("\n-- fill order (tier: pinned, referenced, linked, similar or order; why, for entries in full):");
         for entry in &preview.entries {
@@ -3853,7 +4608,13 @@ fn take_all(rest: &[String], flag: &str) -> Vec<String> {
 /// `--body <text>`, or `--body -` to read it from stdin: multi-line bodies
 /// are awkward as literal arguments.
 fn read_body(rest: &[String], required: bool) -> Option<String> {
-    let body = take_flag(rest, "--body", required)?;
+    if has_flag(rest, "--body-file") {
+        return text_or_file(rest, "--body", "--body-file");
+    }
+    if required && take_flag(rest, "--body", false).is_none() {
+        fail("needs '--body <text>' or '--body-file <path>'");
+    }
+    let body = take_flag(rest, "--body", false)?;
     if body != "-" {
         return Some(body);
     }
@@ -4047,6 +4808,47 @@ fn accepted_duplicates_note(
     ))
 }
 
+/// What `knowledge search` prints: each hit's id, section, tags and title,
+/// then the first line of its body, best first.
+fn format_knowledge_search(name: &str, query: &str, result: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let hits = result["hits"].as_array().cloned().unwrap_or_default();
+    let matched = result["matched"].as_u64().unwrap_or(hits.len() as u64);
+    if hits.is_empty() {
+        return format!("No active knowledge entry in {name} matches: {query}\n");
+    }
+    let mut out = format!(
+        "Knowledge in {name} matching \"{query}\": {} of {matched}, best first\n",
+        hits.len()
+    );
+    for hit in &hits {
+        let mut tags = Vec::new();
+        if let Some(run) = hit["scope"].as_str() {
+            tags.push(format!("PLAN {run}"));
+        } else if hit["pending_landing"] == true {
+            tags.push("PENDING LANDING".to_string());
+        }
+        let tags = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" {}:", tags.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "- [{}] {}:{tags} {}",
+            hit["id"].as_str().unwrap_or_default(),
+            hit["section"].as_str().unwrap_or_default(),
+            hit["title"].as_str().unwrap_or_default()
+        );
+        let first = hit["first_line"].as_str().unwrap_or_default();
+        if !first.is_empty() {
+            let _ = writeln!(out, "    {first}");
+        }
+    }
+    out.push_str("Read entries in full: sambl workspace knowledge show <kn-id>...\n");
+    out
+}
+
 /// What `knowledge lint` prints: the pool's size against the soft limits,
 /// then each non-empty list.
 fn format_knowledge_lint(name: &str, report: &sambl_wire::KnowledgeLintReport) -> String {
@@ -4062,7 +4864,7 @@ fn format_knowledge_lint(name: &str, report: &sambl_wire::KnowledgeLintReport) -
         out
     };
     let mut out = format!(
-        "Knowledge lint for {name}: {} active entries, {} chars (soft limits {} entries, {} chars; a worker brief holds {} chars of entries, the rest only as index lines).\n",
+        "Knowledge lint for {name}: {} active entries, {} chars (soft limits {} entries, {} chars; a worker brief holds {} chars of entries, the rest only by search).\n",
         report.active,
         n(report.chars),
         report.soft_entries,
@@ -4963,11 +5765,37 @@ fn on_off(value: bool) -> &'static str {
 
 fn cmd_plan_list(common: &Common, rest: &[String]) -> ! {
     let root = take_flag(rest, "--root", false).map(|root| absolute_root(&root));
+    let sort = take_flag(rest, "--sort", false);
+    if sort.as_deref().is_some_and(|sort| sort != "contact") {
+        fail("unknown --sort; use --sort contact");
+    }
+    let within = take_flag(rest, "--contacted-within", false).map(|value| {
+        contact_window_ms(&value).unwrap_or_else(|| {
+            fail(&format!(
+                "--contacted-within: not a duration: {value} (e.g. 30d, 12h, 45m)"
+            ))
+        })
+    });
+    let never = has_flag(rest, "--never-contacted");
+    if never && within.is_some() {
+        fail("give --contacted-within or --never-contacted, not both");
+    }
+    let kept = match (has_flag(rest, "--kept"), has_flag(rest, "--not-kept")) {
+        (true, true) => fail("give --kept or --not-kept, not both"),
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+    };
     let snapshot = lean_snapshot(common, false);
-    let rows = plan_rows(&snapshot, root.as_deref());
+    let now = now_millis();
+    let mut rows = plan_rows_at(&snapshot, root.as_deref(), now);
+    rows.retain(|row| contact_filter(row, now, within, never) && kept_filter(row, kept));
+    if sort.is_some() {
+        sort_by_contact(&mut rows);
+    }
     if common.json {
         println!("{}", serde_json::Value::Array(rows));
-    } else if has_flag(rest, "--flat") {
+    } else if has_flag(rest, "--flat") || sort.is_some() {
         print!("{}", format_plan_rows(&rows, root.as_deref()));
     } else {
         print!("{}", format_plan_tree(&rows, root.as_deref()));
@@ -5006,8 +5834,30 @@ fn plan_waits(rest: &[String]) -> Option<Vec<serde_json::Value>> {
 /// `plan edit --spec`: an empty (or blank) spec is refused unless
 /// `--allow-empty-spec` is given, so a script that read no spec cannot wipe
 /// one. Absent `--spec` keeps the stage's spec.
+/// `<flag> <text>`, or `<file_flag> <path>` for the text of a UTF-8 file
+/// (`--spec-file`, `--body-file`); both at once are refused.
+fn text_or_file(rest: &[String], flag: &str, file_flag: &str) -> Option<String> {
+    if !has_flag(rest, file_flag) {
+        return take_flag(rest, flag, false);
+    }
+    if has_flag(rest, flag) {
+        fail(&format!("give {flag} or {file_flag}, not both"));
+    }
+    let path = take_flag(rest, file_flag, false)
+        .unwrap_or_else(|| fail(&format!("needs '{file_flag} <path>'")));
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| fail(&format!("{file_flag} {path}: {e}")));
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|_| fail(&format!("{file_flag} {path}: not UTF-8 text")));
+    // Windows editors and PowerShell may start the file with a BOM.
+    Some(
+        text.strip_prefix('\u{feff}')
+            .map(str::to_string)
+            .unwrap_or(text),
+    )
+}
+
 fn edit_spec(rest: &[String]) -> Option<String> {
-    let spec = take_flag(rest, "--spec", false);
+    let spec = text_or_file(rest, "--spec", "--spec-file");
     if spec.is_none() && has_flag(rest, "--spec") {
         fail("needs '--spec <value>'");
     }
@@ -5388,10 +6238,115 @@ fn group_aggregate(members: &[PlanSteps], children: usize) -> serde_json::Value 
     })
 }
 
-/// One row per run: identity, root, status, its stages' statuses, and its
+/// Epoch milliseconds now.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `--contacted-within`: "30d", "2w", "12h", "45m", "90s" (a bare number
+/// is days) in milliseconds.
+fn contact_window_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(split);
+    let number: u64 = number.parse().ok()?;
+    let unit_ms: u64 = match unit.trim() {
+        "" | "d" | "day" | "days" => 86_400_000,
+        "w" | "week" | "weeks" => 7 * 86_400_000,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
+        "m" | "min" | "mins" => 60_000,
+        "s" | "sec" | "secs" => 1_000,
+        _ => return None,
+    };
+    number.checked_mul(unit_ms)
+}
+
+/// When a row's plan was last contacted (epoch ms), if known.
+fn contact_at(row: &serde_json::Value) -> Option<u64> {
+    row["last_user_contact"]["at"]
+        .as_str()
+        .and_then(|at| at.parse().ok())
+}
+
+/// `--contacted-within` keeps plans contacted no longer ago than `within`
+/// (backfilled contact too); `--never-contacted` keeps plans with no known
+/// contact (never or unknown).
+fn contact_filter(row: &serde_json::Value, now: u64, within: Option<u64>, never: bool) -> bool {
+    let at = contact_at(row);
+    if never {
+        return at.is_none();
+    }
+    within.is_none_or(|within| at.is_some_and(|at| now.saturating_sub(within) <= at))
+}
+
+/// `--kept` keeps pinned plans (`Some(true)`), `--not-kept` the others.
+fn kept_filter(row: &serde_json::Value, kept: Option<bool>) -> bool {
+    kept.is_none_or(|kept| (row["kept"] == true) == kept)
+}
+
+/// `--sort contact`: newest contact first, plans without one last (in
+/// their listed order).
+fn sort_by_contact(rows: &mut [serde_json::Value]) {
+    rows.sort_by_key(|row| std::cmp::Reverse(contact_at(row)));
+}
+
+/// How long ago `at` was, short: "5m ago", "3h ago", "12d ago" ("just
+/// now" under a minute).
+fn ago(now: u64, at: u64) -> String {
+    let minutes = now.saturating_sub(at) / 60_000;
+    match minutes {
+        0 => "just now".into(),
+        1..60 => format!("{minutes}m ago"),
+        60..2_880 => format!("{}h ago", minutes / 60),
+        _ => format!("{}d ago", minutes / 1_440),
+    }
+}
+
+/// The plan's last user contact in a few words: "talked 3d ago (chat)",
+/// "backfilled 20d ago (brief answer)", "never" (recorded since the plan
+/// began, none yet) or "unknown" (a plan from before contact was recorded).
+fn contact_label(run: &serde_json::Value, now: u64) -> String {
+    let contact = &run["last_user_contact"];
+    let Some(at) = contact["at"].as_str().and_then(|at| at.parse::<u64>().ok()) else {
+        return if run["contact_recorded"] == true {
+            "never".into()
+        } else {
+            "unknown".into()
+        };
+    };
+    let kind = match contact["kind"].as_str().unwrap_or_default() {
+        "pane_input" => "pane input",
+        "brief_answer" => "brief answer",
+        other => other,
+    };
+    let how = if contact["backfilled"] == true {
+        "backfilled"
+    } else {
+        "talked"
+    };
+    format!("{how} {} ({kind})", ago(now, at))
+}
+
+/// [`plan_rows_at`] now.
+#[cfg(test)]
+fn plan_rows(snapshot: &serde_json::Value, root: Option<&str>) -> Vec<serde_json::Value> {
+    plan_rows_at(snapshot, root, now_millis())
+}
+
+/// One row per run: identity, root, status, its stages' statuses, its
+/// last user contact (`contact` says it in words as of `now`), and its
 /// family: `parent`, `children`, `waits`, and for a parent the `aggregate`
 /// of its group. `root` keeps only runs bound to that workspace.
-fn plan_rows(snapshot: &serde_json::Value, root: Option<&str>) -> Vec<serde_json::Value> {
+fn plan_rows_at(
+    snapshot: &serde_json::Value,
+    root: Option<&str>,
+    now: u64,
+) -> Vec<serde_json::Value> {
     let empty = Vec::new();
     let stages = snapshot["stages"].as_array().unwrap_or(&empty);
     let all_runs = snapshot["runs"].as_array().unwrap_or(&empty);
@@ -5438,7 +6393,7 @@ fn plan_rows(snapshot: &serde_json::Value, root: Option<&str>) -> Vec<serde_json
                 let count = statuses.get(&status).and_then(|n| n.as_u64()).unwrap_or(0);
                 statuses.insert(status, (count + 1).into());
             }
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "id": run["id"],
                 "title": run["title"],
                 "root": run["root"],
@@ -5460,6 +6415,10 @@ fn plan_rows(snapshot: &serde_json::Value, root: Option<&str>) -> Vec<serde_json
                 "aggregate": aggregate,
                 "archived": run["archived"].as_bool().unwrap_or(false),
                 "paused": run["paused"].as_bool().unwrap_or(false),
+                // Null = none known: `contact` says never or unknown.
+                "last_user_contact": run["last_user_contact"],
+                "contact_recorded": run["contact_recorded"].as_bool().unwrap_or(false),
+                "contact": contact_label(run, now),
                 "auto_accept_stages": effective_setting(snapshot, run, "auto_accept_stages"),
                 "auto_accept_knowledge": effective_setting(snapshot, run, "auto_accept_knowledge"),
                 "stage_count": run_stages.len(),
@@ -5483,8 +6442,13 @@ fn plan_rows(snapshot: &serde_json::Value, root: Option<&str>) -> Vec<serde_json
                     "test_level_set_by": stage["test_level_set_by"],
                     // Null = local.
                     "runs_on": stage["runs_on"],
+                    // Null = the first of its repos.
+                    "cloud_primary": stage["cloud_primary"],
                 })).collect::<Vec<_>>(),
-            })
+            });
+            // The user's keep pin (outside the macro: its recursion limit).
+            row["kept"] = run["kept"].as_bool().unwrap_or(false).into();
+            row
         })
         .collect()
 }
@@ -5557,6 +6521,7 @@ fn plan_row_line(row: &serde_json::Value, indent: &str, show_root: bool) -> Stri
     } else {
         ""
     };
+    let kept = if row["kept"] == true { "  kept" } else { "" };
     let status = text("plan_status");
     // Only a finished paused plan still needs the flag beside its status.
     let paused = if row["paused"] == true && status != "paused" {
@@ -5620,8 +6585,12 @@ fn plan_row_line(row: &serde_json::Value, indent: &str, show_root: bool) -> Stri
             parts.join(", ")
         );
     }
+    let contact = match row["contact"].as_str() {
+        Some(contact) => format!("  · {contact}"),
+        None => String::new(),
+    };
     format!(
-        "{indent}{}  {status}{paused}{archived}  {:?}{root}{forked}{waits}  {stages}{group}\n",
+        "{indent}{}  {status}{paused}{archived}{kept}  {:?}{root}{forked}{waits}  {stages}{group}{contact}\n",
         text("id"),
         text("title"),
     )
@@ -5948,6 +6917,56 @@ mod tests {
         assert_eq!(transcript_context_tokens(&dir.join("missing.jsonl")), None);
     }
 
+    /// The `StopFailure` hook's limit: the transcript's `quotaLimits` when
+    /// its limit line is there (sanitized 2.1.283 fixture), else the text.
+    #[test]
+    fn hook_usage_limit_from_the_transcript_or_the_text() {
+        // 2026-12-13T08:44:35Z; the fixture's reset is 15:00Z.
+        const NOW: u64 = 1_797_151_475_000;
+        let dir = sambl_natives::scratch::TempGuard::unique("cli-hook-limit");
+        let path = dir.join("00000000-0000-4000-8000-000000000001.jsonl");
+        let lines = [
+            serde_json::json!({"type": "assistant", "isSidechain": false,
+                "message": {"model": "claude-opus-5-5", "content": [{"type": "text", "text": "Done."}]}}),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "go on"}}),
+            serde_json::json!({"type": "assistant", "isApiErrorMessage": true, "error": "rate_limit", "apiErrorStatus": 429,
+                "sessionId": "00000000-0000-4000-8000-000000000001", "timestamp": "2026-12-13T08:44:35.558Z",
+                "message": {"id": "00000000-0000-4000-8000-0000000000aa", "model": "<synthetic>",
+                    "content": [{"type": "text", "text": "You've hit your session limit · resets 4pm (Etc/UTC)"}],
+                    "usage": {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+                "quotaLimits": {"status": "rejected", "resetsAt": 1_797_174_000u64, "unifiedRateLimitFallbackAvailable": false,
+                    "rateLimitType": "five_hour", "overageStatus": "rejected",
+                    "overageDisabledReason": "org_level_disabled", "isUsingOverage": false}}),
+        ];
+        let text: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        std::fs::write(&path, text.join("\n") + "\n").unwrap();
+        let hook = serde_json::json!({
+            "session_id": "00000000-0000-4000-8000-000000000001",
+            "transcript_path": path, "cwd": "C:/work/acme-web",
+            "hook_event_name": "StopFailure", "error": "rate_limit",
+            "last_assistant_message": "You've hit your weekly limit · resets Dec 17, 7am (Etc/UTC)"
+        });
+        let message = hook_last_message(&hook);
+        let limit = hook_usage_limit(&hook, &message, NOW, 60);
+        assert_eq!(limit.window, "five_hour", "the transcript's exact window");
+        assert_eq!(limit.resets_at.as_deref(), Some("1797174000000"));
+        assert_eq!(limit.at, "");
+        // No transcript: the hook's text, read in UTC as it says.
+        let hook = serde_json::json!({"hook_event_name": "StopFailure", "error": "rate_limit",
+            "transcript_path": dir.join("missing.jsonl"),
+            "last_assistant_message": "You've hit your weekly limit · resets Dec 17, 7am (Etc/UTC)"});
+        let limit = hook_usage_limit(&hook, &hook_last_message(&hook), NOW, 60);
+        assert_eq!(limit.window, "seven_day");
+        assert_eq!(limit.resets_at.as_deref(), Some("1797490800000"));
+        // Text it cannot read: a hit, window and reset unknown.
+        let hook =
+            serde_json::json!({"error": "rate_limit", "last_assistant_message": "API Error: 429"});
+        assert_eq!(
+            hook_usage_limit(&hook, &hook_last_message(&hook), NOW, 60),
+            sambl_wire::UsageLimit::default()
+        );
+    }
+
     #[test]
     fn host_names_resolve_ipv4_first() {
         let socks = daemon_sockets("localhost:4499").expect("localhost resolves");
@@ -6065,6 +7084,50 @@ mod tests {
             seen.iter().all(|id| *id == seen[0]),
             "one request id: {seen:?}"
         );
+    }
+
+    #[test]
+    fn a_read_refused_for_low_memory_is_asked_again_after_retry_after() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let mut cmds = 0;
+            for stream in listener.incoming() {
+                use std::io::Write;
+                let mut stream = stream.unwrap();
+                let (line, _) = read_request(&mut stream);
+                assert!(line.starts_with("POST /cmd"), "{line}");
+                cmds += 1;
+                if cmds < 3 {
+                    let body = r#"{"error":"low on memory","low_memory":true}"#;
+                    let response = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(response.as_bytes()).unwrap();
+                } else {
+                    answer(
+                        &mut stream,
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"cursor":3}}"#,
+                    );
+                    return cmds;
+                }
+            }
+            cmds
+        });
+        // No request id: a refused read is asked again all the same.
+        let frame = r#"{"jsonrpc":"2.0","id":1,"method":"cmd","params":{"kind":"snapshot"}}"#;
+        let response = cmd_exchange_with(
+            &addr,
+            frame,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
+            &sambl_natives::awake::AwakeClock::system(),
+        )
+        .unwrap();
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains(r#""cursor":3"#), "{}", response.body);
+        assert_eq!(server.join().unwrap(), 3);
     }
 
     /// A daemon that answers `/hello` and `/health` and keeps the first
@@ -6387,6 +7450,9 @@ mod tests {
                     slider_suggestions: Vec::new(),
                     forked_from: None,
                     ownership: Default::default(),
+                    last_user_contact: None,
+                    contact_recorded: false,
+                    kept: false,
                 },
             })
             .unwrap();
@@ -6416,6 +7482,7 @@ mod tests {
             status,
             protocol,
             notice: None,
+            retry_after: None,
             body: body.into(),
         }
     }
@@ -6566,15 +7633,15 @@ mod tests {
         assert!(lines[0].starts_with("run-10  done  \"Acme Admin\"  root C:/q  1 stages (1 done)  2 subplans · 3/6 steps, 50% (running, 1 running, 1 waiting)"), "{text}");
         assert_eq!(
             lines[1],
-            "  run-11  running  \"A\"  3 stages (2 done, 1 running)"
+            "  run-11  running  \"A\"  3 stages (2 done, 1 running)  · unknown"
         );
         assert_eq!(
             lines[2],
-            "  run-12  waiting  \"B\"  waits for run-11 (done)  2 stages (2 queued)"
+            "  run-12  waiting  \"B\"  waits for run-11 (done)  2 stages (2 queued)  · unknown"
         );
         assert_eq!(
             lines[3],
-            "  run-13  ready  archived  \"Old\"  1 stages (1 queued)"
+            "  run-13  ready  archived  \"Old\"  1 stages (1 queued)  · unknown"
         );
         // A finished plan reads `done` in text, as `plan_status` in --json,
         // even though its Run.status is still `running`.
@@ -6627,8 +7694,8 @@ mod tests {
         let text = format_plan_rows(&scoped, Some("C:/work/app"));
         assert_eq!(
             text,
-            "run-1  needs-approval  \"one\"  root C:\\work\\app  3 stages (2 done, 1 queued), 1 proposed\n\
-             run-2  ready  archived  \"two\"  root C:/work/app/  0 stages\n"
+            "run-1  needs-approval  \"one\"  root C:\\work\\app  3 stages (2 done, 1 queued), 1 proposed  · unknown\n\
+             run-2  ready  archived  \"two\"  root C:/work/app/  0 stages  · unknown\n"
         );
         assert_eq!(
             format_plan_rows(&[], Some("C:/none")),
@@ -6663,9 +7730,12 @@ mod tests {
         assert_eq!(effective, [(true, false), (false, false), (true, true)]);
         assert_eq!(rows[0]["stages"][0]["auto_accepted"], true);
         let text = format_plan_rows(&rows, None);
-        assert!(text.contains("1 proposed  auto-accepts stages\n"), "{text}");
         assert!(
-            text.contains("0 stages  auto-accepts stages and knowledge\n"),
+            text.contains("1 proposed  auto-accepts stages  · unknown\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("0 stages  auto-accepts stages and knowledge  · unknown\n"),
             "{text}"
         );
 
@@ -6986,6 +8056,194 @@ mod tests {
         })
     }
 
+    /// Plans with every kind of last user contact, as of [`CONTACT_NOW`]:
+    /// chat 3 days ago, a backfilled brief answer 20 days ago, pane input 2
+    /// hours ago, none since creation (never) and none from before
+    /// recording (unknown).
+    const CONTACT_NOW: u64 = 1_800_000_000_000;
+
+    fn contact_snapshot() -> serde_json::Value {
+        let day = 86_400_000;
+        let run = |id: &str, contact: serde_json::Value, recorded: bool| {
+            serde_json::json!({"id": id, "title": id, "root": "C:/w", "status": "running",
+                "pipeline": {"stages": []}, "last_user_contact": contact,
+                "contact_recorded": recorded})
+        };
+        let contact = |ago: u64, kind: &str, backfilled: bool| {
+            serde_json::json!({"at": (CONTACT_NOW - ago).to_string(), "kind": kind,
+                "backfilled": backfilled})
+        };
+        serde_json::json!({"runs": [
+            run("run-1", contact(3 * day, "chat", false), true),
+            run("run-2", contact(20 * day, "brief_answer", true), false),
+            run("run-3", serde_json::Value::Null, true),
+            run("run-4", serde_json::Value::Null, false),
+            run("run-5", contact(2 * 3_600_000, "pane_input", false), true),
+        ], "stages": []})
+    }
+
+    #[test]
+    fn plan_list_shows_the_last_user_contact_in_a_column() {
+        let rows = plan_rows_at(&contact_snapshot(), None, CONTACT_NOW);
+        let labels: Vec<&str> = rows
+            .iter()
+            .map(|r| r["contact"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "talked 3d ago (chat)",
+                "backfilled 20d ago (brief answer)",
+                "never",
+                "unknown",
+                "talked 2h ago (pane input)",
+            ]
+        );
+        // The JSON carries the field itself.
+        assert_eq!(rows[0]["last_user_contact"]["kind"], "chat");
+        assert_eq!(rows[1]["last_user_contact"]["backfilled"], true);
+        assert!(rows[2]["last_user_contact"].is_null());
+        assert_eq!(rows[2]["contact_recorded"], true);
+        assert_eq!(rows[3]["contact_recorded"], false);
+        let text = format_plan_rows(&rows, None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].ends_with("  · talked 3d ago (chat)"), "{text}");
+        assert!(lines[2].ends_with("  · never"), "{text}");
+        assert!(lines[3].ends_with("  · unknown"), "{text}");
+        assert_eq!(ago(CONTACT_NOW, CONTACT_NOW - 30_000), "just now");
+        assert_eq!(ago(CONTACT_NOW, CONTACT_NOW - 45 * 60_000), "45m ago");
+    }
+
+    #[test]
+    fn plan_list_sorts_and_filters_by_last_user_contact() {
+        let ids = |rows: &[serde_json::Value]| -> Vec<String> {
+            rows.iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut rows = plan_rows_at(&contact_snapshot(), None, CONTACT_NOW);
+        sort_by_contact(&mut rows);
+        // Newest first; no known contact last, in listed order.
+        assert_eq!(ids(&rows), ["run-5", "run-1", "run-2", "run-3", "run-4"]);
+
+        let filtered = |within: Option<u64>, never: bool| {
+            let mut rows = plan_rows_at(&contact_snapshot(), None, CONTACT_NOW);
+            rows.retain(|row| contact_filter(row, CONTACT_NOW, within, never));
+            ids(&rows)
+        };
+        assert_eq!(filtered(contact_window_ms("7d"), false), ["run-1", "run-5"]);
+        assert_eq!(filtered(contact_window_ms("12h"), false), ["run-5"]);
+        // A backfilled contact counts too.
+        assert_eq!(
+            filtered(contact_window_ms("30d"), false),
+            ["run-1", "run-2", "run-5"]
+        );
+        assert_eq!(filtered(None, true), ["run-3", "run-4"]);
+        assert_eq!(filtered(None, false).len(), 5);
+
+        assert_eq!(contact_window_ms("30d"), Some(30 * 86_400_000));
+        assert_eq!(contact_window_ms("2w"), Some(14 * 86_400_000));
+        assert_eq!(contact_window_ms("12h"), Some(12 * 3_600_000));
+        assert_eq!(contact_window_ms("45m"), Some(45 * 60_000));
+        assert_eq!(contact_window_ms("3"), Some(3 * 86_400_000));
+        assert_eq!(contact_window_ms("soon"), None);
+        assert_eq!(contact_window_ms("3y"), None);
+    }
+
+    #[test]
+    fn plan_list_marks_kept_plans_and_filters_on_the_pin() {
+        let mut snapshot = contact_snapshot();
+        snapshot["runs"][1]["kept"] = true.into();
+        let rows = plan_rows_at(&snapshot, None, CONTACT_NOW);
+        assert_eq!(rows[1]["kept"], true);
+        assert_eq!(rows[0]["kept"], false);
+        let text = format_plan_rows(&rows, None);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].contains("  kept  \"run-2\""), "{text}");
+        assert!(!lines[0].contains("kept"), "{text}");
+        let kept = |want: Option<bool>| -> Vec<&str> {
+            rows.iter()
+                .filter(|row| kept_filter(row, want))
+                .map(|row| row["id"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(kept(Some(true)), ["run-2"]);
+        assert_eq!(kept(Some(false)), ["run-1", "run-3", "run-4", "run-5"]);
+        assert_eq!(kept(None).len(), 5);
+
+        let status = plan_status(&snapshot, "run-2", None).unwrap();
+        assert_eq!(status["kept"], true);
+        assert!(format_plan_status_at(&status, CONTACT_NOW)
+            .starts_with("Plan \"run-2\" (run-2) \u{b7} kept\n"));
+        let status = plan_status(&snapshot, "run-1", None).unwrap();
+        assert_eq!(status["kept"], false);
+
+        assert_eq!(
+            keep_line("run-2", true, true),
+            "run-2 kept: archive suggestions and the daemon's own cleanup skip it"
+        );
+        assert_eq!(keep_line("run-2", true, false), "run-2 was kept already");
+        assert_eq!(keep_line("run-2", false, true), "run-2 no longer kept");
+        assert_eq!(keep_line("run-2", false, false), "run-2 was not kept");
+    }
+
+    #[test]
+    fn archive_suggestions_print_why_and_the_batch_archive_command() {
+        let day = 86_400_000;
+        let found = serde_json::json!({"days": 7, "suggestions": [
+            {"run_id": "run-4", "title": "Old", "workspace_id": "root:c:/w", "root": "C:/w",
+             "after_days": 7, "contact_recorded": false,
+             "landed_at": (CONTACT_NOW - 40 * day).to_string(),
+             "released": {"state": "released", "at": (CONTACT_NOW - 35 * day).to_string()}},
+            {"run_id": "run-3", "title": "Never", "workspace_id": "root:c:/w", "root": "C:/w",
+             "after_days": 7, "contact_recorded": true,
+             "landed_at": (CONTACT_NOW - 20 * day).to_string(),
+             "released": {"state": "released"}},
+            {"run_id": "run-2", "title": "Talked", "workspace_id": "root:c:/w", "root": "C:/w",
+             "after_days": 7, "contact_recorded": true,
+             "last_user_contact": {"at": (CONTACT_NOW - 9 * day).to_string(), "kind": "brief_answer", "backfilled": true},
+             "landed_at": (CONTACT_NOW - 10 * day).to_string(),
+             "released": {"state": "not_applicable"}},
+        ]});
+        assert_eq!(
+            format_archive_suggestions(&found, CONTACT_NOW),
+            "3 plans to consider archiving (done, landed, released where there is a release train, not kept, no user contact for 7 days):\n\
+             \x20 run-4  \"Old\"  no recorded contact (unknown, from before recording); landed 40d ago; released 35d ago; after 7 days\n\
+             \x20 run-3  \"Never\"  no recorded contact (never); landed 20d ago; released; after 7 days\n\
+             \x20 run-2  \"Talked\"  last contact: backfilled 9d ago (brief answer); landed 10d ago; released: n/a (no release train); after 7 days\n\
+             Archive them with:\n\
+             \x20 sambl plan archive --run run-4,run-3,run-2\n"
+        );
+        let none = serde_json::json!({"suggestions": []});
+        assert_eq!(
+            format_archive_suggestions(&none, CONTACT_NOW),
+            "No plans to suggest archiving (no user contact for the workspace's archive_suggest_after_days).\n"
+        );
+    }
+
+    #[test]
+    fn plan_status_prints_the_last_user_contact() {
+        let snapshot = contact_snapshot();
+        let line = |run: &str| {
+            let status = plan_status(&snapshot, run, None).unwrap();
+            format_plan_status_at(&status, CONTACT_NOW)
+                .lines()
+                .find(|line| line.starts_with("  last user contact:"))
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(line("run-1"), "  last user contact: talked 3d ago (chat)");
+        assert_eq!(
+            line("run-2"),
+            "  last user contact: backfilled 20d ago (brief answer)"
+        );
+        assert_eq!(line("run-3"), "  last user contact: never");
+        assert_eq!(line("run-4"), "  last user contact: unknown");
+        let status = plan_status(&snapshot, "run-5", None).unwrap();
+        assert_eq!(status["last_user_contact"]["kind"], "pane_input");
+        assert_eq!(status["contact_recorded"], true);
+    }
+
     #[test]
     fn plan_status_lists_stages_in_order_with_attempts_and_waits() {
         let status = plan_status(&status_snapshot(), "run-7", None).unwrap();
@@ -6996,6 +8254,7 @@ mod tests {
                 "Plan \"Status plan\" (run-7) · paused\n",
                 "  base: api: main → sambl/plan/j/run-7\n",
                 "  base: web: dev\n",
+                "  last user contact: unknown\n",
                 "  needs you [base-branch]: Waiting for a base branch for directus-do\n",
                 "  1. stage-1 \"Design\" · done · accepted\n",
                 "  2. stage-2 \"Build UI\" · running · accepted · group ui\n",
@@ -7011,6 +8270,159 @@ mod tests {
         assert_eq!(status["stages"][0]["attempt"], serde_json::Value::Null);
         assert_eq!(status["stages"][0]["wait_reason"], serde_json::Value::Null);
         assert_eq!(status["attention"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plan_status_shows_where_a_step_runs_and_its_local_reason() {
+        let mut snapshot = status_snapshot();
+        snapshot["stages"][0]["runs_on"] = serde_json::json!("local");
+        snapshot["stages"][0]["local_reason"] = serde_json::json!("needs a device");
+        snapshot["stages"][1]["runs_on"] = serde_json::json!("cloud");
+        let status = plan_status(&snapshot, "run-7", None).unwrap();
+        assert_eq!(status["stages"][0]["local_reason"], "needs a device");
+        let text = format_plan_status(&status);
+        assert!(
+            text.contains(
+                "  1. stage-1 \"Design\" · done · accepted · local\n     runs locally: needs a device\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  2. stage-2 \"Build UI\" · running · accepted · group ui · cloud\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn plan_status_shows_which_repos_the_verification_kept() {
+        let mut snapshot = status_snapshot();
+        let step = |repo: &str, command: &str, since: Option<&str>| serde_json::json!({"repo": repo, "command": command, "dir": "C:/p", "unchanged_since": since});
+        snapshot["checks"] = serde_json::json!([{
+            "id": "check-9", "run_id": "run-7", "purpose": "final-verification",
+            "stage_id": "stage-4", "status": "pass", "timeout_secs": 60,
+            "log_path": "C:/l", "started_at": "1", "started_by": "daemon",
+            "commands": [
+                step("web-app", "ng test", None),
+                step("marketing-site", "npm run qa:browsers", Some("check-3")),
+                step("", "stack e2e", None),
+            ],
+            "trees": [
+                {"repo": "web-app", "tree": "1111111111aa", "reason": "changed since check-3 (tree 0000000000 -> 1111111111)"},
+                {"repo": "marketing-site", "tree": "2222222222bb", "unchanged_since": "check-3", "reason": "unchanged since check-3 (tree 2222222222)"},
+            ],
+        }]);
+        let status = plan_status(&snapshot, "run-7", Some("stage-4")).unwrap();
+        assert_eq!(status["stages"][0]["verification"]["check_id"], "check-9");
+        let text = format_plan_status(&status);
+        assert!(
+            text.ends_with(concat!(
+                "     check-9 (pass):\n",
+                "       web-app: changed since check-3 (tree 0000000000 -> 1111111111): 1 command run\n",
+                "       marketing-site: unchanged since check-3 (tree 2222222222): 1 command not run\n",
+                "       commands across the repos (they run when any repo changed): 1 command run\n",
+            )),
+            "{text}"
+        );
+    }
+
+    /// A done stage's handover: one trimmed line in the plan, in full for
+    /// `--stage`, from its latest finished attempt as the wire stores it.
+    #[test]
+    fn plan_status_shows_a_done_stage_handover_trimmed_and_in_full() {
+        let mut snapshot = status_snapshot();
+        let handover = format!("Files: api/retry.rs holds the rule.\n{}", "x".repeat(150));
+        let attempt = |number: u32, status, handover: Option<&str>| {
+            serde_json::to_value(sambl_wire::StageAttempt {
+                id: format!("attempt-1{number}"),
+                run_id: sambl_wire::RunId("run-7".into()),
+                stage_id: sambl_wire::StageId("stage-1".into()),
+                number,
+                status,
+                agent_id: None,
+                started_at: None,
+                finished_at: Some("5".into()),
+                heartbeat_at: None,
+                exit_reason: None,
+                stalled_since: None,
+                worktree: None,
+                setup: Vec::new(),
+                test_level: None,
+                briefed_knowledge: Vec::new(),
+                start_commits: Vec::new(),
+                cloud: None,
+                handover: handover.map(str::to_string),
+                brief_sections: None,
+            })
+            .unwrap()
+        };
+        let attempts = snapshot["attempts"].as_array_mut().unwrap();
+        attempts.push(attempt(
+            2,
+            sambl_wire::AttemptStatus::Succeeded,
+            Some(&handover),
+        ));
+        attempts.push(attempt(
+            1,
+            sambl_wire::AttemptStatus::Failed,
+            Some("old try"),
+        ));
+        let status = plan_status(&snapshot, "run-7", None).unwrap();
+        assert_eq!(status["stages"][0]["handover"], handover.as_str());
+        assert_eq!(status["stages"][0]["handover_attempt"], "attempt-12");
+        assert!(status["stages"][1]["handover"].is_null());
+        let text = format_plan_status(&status);
+        let line = text.lines().find(|line| line.contains("handover")).unwrap();
+        assert!(
+            line.starts_with("     handover (worker-reported; verify before relying on it): Files: api/retry.rs holds the rule. xxx"),
+            "{line}"
+        );
+        assert!(line.ends_with('…'), "{line}");
+        assert_eq!(text.matches("handover").count(), 1, "{text}");
+
+        let status = plan_status(&snapshot, "run-7", Some("stage-1")).unwrap();
+        let text = format_plan_status(&status);
+        assert!(
+            text.ends_with(&format!(
+                "     handover (worker-reported; verify before relying on it):\n       Files: api/retry.rs holds the rule.\n       {}\n",
+                "x".repeat(150)
+            )),
+            "{text}"
+        );
+        let info = handover::handover_info(&snapshot, "run-7", "stage-1").unwrap();
+        assert_eq!(info["attempt_id"], "attempt-12");
+        assert!(handover::format_handover(&info)
+            .starts_with("Handover of stage-1 \"Design\" (attempt attempt-12; worker-reported, verify before relying on it):\nFiles:"));
+        let none = handover::handover_info(&snapshot, "run-7", "stage-2").unwrap();
+        assert_eq!(
+            handover::format_handover(&none),
+            "stage-2 \"Build UI\" has no handover.\n"
+        );
+    }
+
+    #[test]
+    fn worker_done_handover_flags_read_text_or_a_file_and_refuse_over_the_limit() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(worker_handover(&args(&["done"])), Ok(None));
+        assert_eq!(
+            worker_handover(&args(&["done", "--handover", " Check a.rs. "])),
+            Ok(Some("Check a.rs.".into()))
+        );
+        assert!(worker_handover(&args(&["done", "--handover"]))
+            .unwrap_err()
+            .contains("--handover <text>"));
+        let refused =
+            worker_handover(&args(&["done", "--handover", &"é".repeat(1501)])).unwrap_err();
+        assert!(
+            refused.contains("1501 characters; the limit is 1500"),
+            "{refused}"
+        );
+        let dir = sambl_natives::scratch::TempGuard::unique("cli-handover-file");
+        let file = dir.join("handover.txt");
+        std::fs::write(&file, "\u{feff}Ünïcode: check b.rs first.\n").unwrap();
+        assert_eq!(
+            worker_handover(&args(&["done", "--handover-file", file.to_str().unwrap()])),
+            Ok(Some("Ünïcode: check b.rs first.".into()))
+        );
     }
 
     #[test]
@@ -7037,6 +8449,90 @@ mod tests {
     }
 
     #[test]
+    fn plan_status_shows_a_multi_repo_cloud_stage_branches_and_its_approval_wait() {
+        let mut snapshot = status_snapshot();
+        let repo = |name: &str, stray: &[&str]| serde_json::json!({"repo": name, "origin": format!("https://github.com/o/{name}"), "brief_commit": "b", "base_commit": "a", "pushed_at": "1", "stray_branches": stray});
+        snapshot["attempts"][1]["cloud"] = serde_json::json!({
+            "repo": "acme-web", "origin": "https://github.com/o/acme-web",
+            "branch": "sambl/cloud/run-7/attempt-2", "result_branch": "sambl/cloud/run-7/attempt-2-result",
+            "status_branch": "sambl/cloud/run-7/attempt-2-status", "brief_commit": "b", "base_commit": "a", "pushed_at": "1",
+            "session": "session_01x", "url": "https://claude.ai/code/session_01x", "status_note": "attaching acme-api",
+            "repos": [repo("acme-web", &["claude/work-x1"]), repo("acme-api", &[])],
+        });
+        assert!(plan_status_wants_briefs(&snapshot, "run-7"));
+        assert!(!plan_status_wants_briefs(&status_snapshot(), "run-7"));
+        let approval = |status: &str| {
+            serde_json::json!([{
+                "id": "brief-9", "attempt_id": "attempt-2", "status": status, "from": "daemon", "kind": "approval",
+                "actions": [{"id": "approved-on-claude", "label": "Approved on claude.ai"}, {"id": "run-locally", "label": "Run locally"}],
+            }])
+        };
+        snapshot["briefs"] = approval("open");
+        let status = plan_status(&snapshot, "run-7", Some("stage-2")).unwrap();
+        assert_eq!(
+            status["stages"][0]["cloud"]["approval"]["brief_id"],
+            "brief-9"
+        );
+        assert_eq!(
+            status["stages"][0]["cloud"]["repos"][1]["branches"],
+            serde_json::json!([
+                "sambl/cloud/run-7/attempt-2",
+                "sambl/cloud/run-7/attempt-2-result"
+            ])
+        );
+        let text = format_plan_status(&status);
+        assert!(
+            text.ends_with(concat!(
+                "     cloud https://claude.ai/code/session_01x · branches acme-web (primary): sambl/cloud/run-7/attempt-2, -result, -status, claude/work-x1 (pushed by the session) · acme-api: sambl/cloud/run-7/attempt-2, -result · last status: attaching acme-api\n",
+                "     waiting for your approval on claude.ai: open https://claude.ai/code/session_01x and allow add_repo for acme-api (one tap each), then answer Approved on claude.ai (brief-9)\n",
+            )),
+            "{text}"
+        );
+        // Answered: the wait is over; the branches stay listed.
+        snapshot["briefs"] = approval("answered");
+        let text = format_plan_status(&plan_status(&snapshot, "run-7", Some("stage-2")).unwrap());
+        assert!(!text.contains("waiting for your approval"), "{text}");
+        assert!(
+            text.contains("acme-api: sambl/cloud/run-7/attempt-2, -result"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn plan_status_links_an_unconfirmed_starts_output_and_its_retry() {
+        let mut snapshot = status_snapshot();
+        snapshot["attempts"][1]["status"] = "running".into();
+        snapshot["attempts"][1]["cloud"] = serde_json::json!({
+            "repo": "", "origin": "https://github.com/o/acme-web",
+            "branch": "sambl/cloud/run-7/attempt-2", "result_branch": "sambl/cloud/run-7/attempt-2-result",
+            "status_branch": "sambl/cloud/run-7/attempt-2-status", "brief_commit": "b", "base_commit": "a", "pushed_at": "1",
+            "start_begun_at": "2", "started_at": "3",
+            "start_output": "C:/data/cloud-launch/attempts/attempt-2/start-output.txt",
+        });
+        let status = plan_status(&snapshot, "run-7", Some("stage-2")).unwrap();
+        let cloud = &status["stages"][0]["cloud"];
+        assert_eq!(cloud["unconfirmed"], true);
+        assert_eq!(
+            cloud["start_output"],
+            "C:/data/cloud-launch/attempts/attempt-2/start-output.txt"
+        );
+        let text = format_plan_status(&status);
+        assert!(
+            text.ends_with(concat!(
+                "     cloud no session yet · branches sambl/cloud/run-7/attempt-2, -result, -status\n",
+                "     its start named no session: look on https://claude.ai/code; none there: sambl plan cloud-retry --run run-7 --stage stage-2 --confirm-no-session\n",
+                "     what claude --cloud printed: C:/data/cloud-launch/attempts/attempt-2/start-output.txt\n",
+            )),
+            "{text}"
+        );
+        // Its status branch named the session: nothing to retry.
+        snapshot["attempts"][1]["cloud"]["session"] = "session_01x".into();
+        let status = plan_status(&snapshot, "run-7", Some("stage-2")).unwrap();
+        assert_eq!(status["stages"][0]["cloud"]["unconfirmed"], false);
+        assert!(!format_plan_status(&status).contains("cloud-retry"));
+    }
+
+    #[test]
     fn plan_add_prints_the_stage_id_and_acceptance() {
         assert_eq!(
             added_stage_line(
@@ -7049,6 +8545,45 @@ mod tests {
                 &serde_json::json!({"seqs": [4, 5], "stage_id": "stage-13", "accepted": true})
             ),
             "stage-13 accepted"
+        );
+        // An agent's hand-made Verify stage: the daemon's hint follows.
+        assert_eq!(
+            added_stage_line(&serde_json::json!({
+                "seqs": [6], "stage_id": "stage-14", "accepted": true,
+                "hint": "This stage will not count for Land: ..."
+            })),
+            "stage-14 accepted\nThis stage will not count for Land: ..."
+        );
+    }
+
+    #[test]
+    fn archive_run_list_parses_in_order_once_without_blanks() {
+        assert_eq!(
+            archive_run_ids("run-1,run-2, run-3 ,,run-1,"),
+            ["run-1", "run-2", "run-3"]
+        );
+        assert_eq!(archive_run_ids("run-9"), ["run-9"]);
+        assert!(archive_run_ids(" , ").is_empty());
+    }
+
+    #[test]
+    fn archive_batch_reports_each_plan_and_whether_all_were_done() {
+        let result = serde_json::json!({"seqs": [7, 8], "plans": [
+            {"run_id": "run-1"},
+            {"run_id": "run-404", "refused": "unknown run run-404"},
+            {"run_id": "run-2"},
+        ]});
+        assert_eq!(
+            archive_report(&result, true),
+            (
+                "run-1 archived\nrun-404 refused: unknown run run-404\nrun-2 archived\n".into(),
+                false
+            )
+        );
+        let restored = serde_json::json!({"seqs": [9], "plans": [{"run_id": "run-1"}]});
+        assert_eq!(
+            archive_report(&restored, false),
+            ("run-1 restored\n".into(), true)
         );
     }
 
@@ -7181,8 +8716,8 @@ mod tests {
             dated: vec![item("kn-3", "dated 2026-09-30 (10 days ago)")],
             stale: vec![item("kn-4", "flagged: contradicts kn-5")],
             never_full: vec![
-                item("kn-6", "only in the index of every worker brief"),
-                item("kn-7", "only in the index of every worker brief"),
+                item("kn-6", "in full in no worker brief, found only by search"),
+                item("kn-7", "in full in no worker brief, found only by search"),
             ],
             missing_repos: vec![item("kn-8", "title names acme-web: add --repos acme-web")],
             open_plans: 2,
@@ -7191,7 +8726,7 @@ mod tests {
         };
         let text = format_knowledge_lint("booking", &report);
         for expected in [
-            "Knowledge lint for booking: 40 active entries, 41,230 chars (soft limits 25 entries, 18,000 chars; a worker brief holds 6,000 chars of entries, the rest only as index lines).\n",
+            "Knowledge lint for booking: 40 active entries, 41,230 chars (soft limits 25 entries, 18,000 chars; a worker brief holds 6,000 chars of entries, the rest only by search).\n",
             "Likely duplicates (1 groups; merge each into one entry with `propose --replace`, retire the rest):\n- 27% word overlap: [kn-1] \"Title kn-1\", [kn-2] \"Title kn-2\"\n",
             "\n- [kn-3] run: \"Title kn-3\": dated 2026-09-30 (10 days ago)\n",
             "Flagged stale, still active (verify or retire) (1):\n- [kn-4] run: \"Title kn-4\": flagged: contradicts kn-5\n",
@@ -7201,7 +8736,7 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected:?} in\n{text}");
         }
-        assert!(!text.contains("only in the index of every"), "{text}");
+        assert!(!text.contains("in full in no worker brief"), "{text}");
         assert!(
             !text.contains("Long (") && !text.contains("Nothing to fix"),
             "{text}"
@@ -7303,6 +8838,42 @@ mod tests {
         assert_eq!(
             review_counts(&review),
             "2 unchanged, 1 re-verified, 1 unreviewed"
+        );
+    }
+
+    /// `pane move-account` says what happened from the pane after the
+    /// command: on the account now (moved, or a waiting move called off),
+    /// waiting for its turn end or wake, or not moved.
+    #[test]
+    fn move_account_lines_say_whether_the_pane_moved_or_waits() {
+        let moved = serde_json::json!({
+            "restart": {"profile": {
+                "claude_account": {"id": "work"},
+                "native_session": {"value": "s-new"}
+            }}
+        });
+        assert_eq!(
+            move_account_line("pane-1", "work", Some(&moved)),
+            "pane pane-1: on work now, session s-new"
+        );
+        let waiting = serde_json::json!({
+            "restart": {"profile": {}},
+            "account_move": {"to": {"id": "work"}, "at": "1"}
+        });
+        assert_eq!(
+            move_account_line("pane-1", "work", Some(&waiting)),
+            "pane pane-1: moves to work when its turn ends (on main until then)"
+        );
+        let mut asleep = waiting.clone();
+        asleep["sleeping"] = serde_json::json!({"reason": "idle"});
+        assert_eq!(
+            move_account_line("pane-1", "work", Some(&asleep)),
+            "pane pane-1: moves to work when it wakes (on main until then)"
+        );
+        let called_off = serde_json::json!({"restart": {"profile": {}}});
+        assert_eq!(
+            move_account_line("pane-1", "main", Some(&called_off)),
+            "pane pane-1: on main now, session "
         );
     }
 }

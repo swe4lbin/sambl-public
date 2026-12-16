@@ -15,8 +15,11 @@
 //!
 //! Turn ends come from two places:
 //! - Claude Code panes Sambl launched run `sambl agent waiting` from their
-//!   Stop and idle Notification hooks (per-session `--settings`, see
-//!   `sambl_harness_claude::session_hooks_settings`): `AgentWaiting`.
+//!   Stop, StopFailure and idle Notification hooks (per-session
+//!   `--settings`, see `sambl_harness_claude::session_hooks_settings`):
+//!   `AgentWaiting`. A StopFailure for an API error ("failure") ends the
+//!   turn without a reply; one for a usage limit ("limit") raises the
+//!   pane's `usage-limit` item instead (`usage_limit`).
 //! - Other agent CLIs (omp, custom ad-hoc agents; never plain shells): the
 //!   pane printed new words and then went quiet for the debounce (20 s).
 //!   The message is the TL;DR printed last on screen, else the screen's
@@ -428,10 +431,10 @@ impl Daemon {
         &mut self,
         run_id: &RunId,
         agent_id: &AgentId,
-        attempt_id: Option<&str>,
         event: &str,
         message: &str,
         context_tokens: Option<u64>,
+        limit: Option<UsageLimit>,
     ) -> Result<Vec<u64>, DaemonError> {
         let agent = self
             .journal
@@ -444,14 +447,25 @@ impl Daemon {
         if self.live_pty(agent_id).is_none() {
             return Ok(Vec::new());
         }
-        let _ = attempt_id; // The daemon's own attempt record is used.
         self.set_activity(agent_id, &agent.pane_id, Activity::Waiting);
-        if event == "stop" {
+        if ["stop", "failure", "limit"].contains(&event) {
+            // Its transcript grew: the usage scanner may read it now.
+            self.usage_wake();
             // The Stop hook runs inside the turn: what follows (the
             // chat-answers notice too) is typed once it has ended.
+            // StopFailure (an API error ended the turn) ends it too.
             self.turn_ended(agent_id);
         }
+        // A usage limit: its own item, no reply and no waiting item
+        // (`usage_limit`).
+        if event == "limit" {
+            tracing::info!(agent = %agent_id.0, "agent's turn ended on a usage limit");
+            return self.note_usage_limit(agent_id, &agent.pane_id, limit.unwrap_or_default());
+        }
         let mut seqs = Vec::new();
+        if event == "stop" {
+            seqs.extend(self.clear_usage_limit(&agent.pane_id, "a turn that ended")?);
+        }
         // The turn a notice about open briefs started is the daemon's.
         let notice_turn = self
             .waiting

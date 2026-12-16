@@ -93,12 +93,17 @@ pub const ROLE_REFRESH_TOKENS_MIN: u64 = 30_000;
 /// Why a role woke (`RoleWake::reason`): its keep-awake pane started, was
 /// restarted after its agent exited, was refreshed daily, at
 /// `refresh_tokens` conversation size or after `refresh_turns` turns of
-/// unknown size, or the user woke it.
+/// unknown size, or onto another Claude account at a limit, or the user
+/// woke it.
 pub const ROLE_WAKE_STARTED: &str = "started";
 pub const ROLE_WAKE_RESTARTED: &str = "restarted-after-exit";
 pub const ROLE_WAKE_DAILY_REFRESH: &str = "daily-refresh";
 pub const ROLE_WAKE_SIZE_REFRESH: &str = "size-refresh";
 pub const ROLE_WAKE_TURN_REFRESH: &str = "turn-refresh";
+/// Refreshed onto another Claude account because its own is at its limit
+/// or switch threshold (docs/investigations/2026-12-multi-account.md,
+/// "Switching").
+pub const ROLE_WAKE_ACCOUNT_REFRESH: &str = "account-refresh";
 pub const ROLE_WAKE_USER: &str = "user-wake";
 
 /// Prefix of a role pane's run ID (`role-<slug>-<workspace hash>`): a role

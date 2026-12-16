@@ -158,6 +158,13 @@ pub(crate) fn serve_on_shared(listener: TcpListener, shared: Arc<Mutex<Daemon>>)
         d.serving = true;
         // Keep-awake role panes start from the wake pump from now on.
         d.arm_keep_awake_on_serve();
+        // Claude usage readings, on a thread of their own (`usage`).
+        d.start_usage();
+        // The Claude accounts' folders, once before the first snapshot:
+        // from now on the maintenance thread looks (`claude_setup`).
+        if let Err(error) = d.claude_accounts_pass() {
+            tracing::warn!(%error, "first look at the Claude accounts failed");
+        }
         // The wake pump reads the clock every half second from now on, so a
         // long gap between readings means the PC slept (`clock`).
         d.clock.arm();
@@ -283,6 +290,19 @@ fn serve_connection(stream: TcpStream, daemon: Arc<Mutex<Daemon>>, via: Via, spa
             refuse_busy(stream);
         }
     }
+}
+
+/// Answer a whole-table read with 503 and `Retry-After` in low-memory mode.
+fn refuse_low_memory(stream: &mut TcpStream, origin: Option<&str>, keep_alive: bool) -> bool {
+    respond_full(
+        stream,
+        503,
+        "application/json",
+        crate::low_memory::refusal_body().as_bytes(),
+        origin,
+        keep_alive,
+        &format!("Retry-After: {}\r\n", crate::low_memory::RETRY_AFTER_SECS),
+    )
 }
 
 /// Answer 503 without a thread. The request is drained (briefly, on the
@@ -859,20 +879,19 @@ fn handle_one(reader: &mut BufReader<TcpStream>, daemon: &Arc<Mutex<Daemon>>, vi
             } else {
                 View::Recent
             };
+            if view == View::Full && lock(daemon, |d| d.low_memory) {
+                return refuse_low_memory(stream, origin, keep_alive);
+            }
             // Streamed outside the lock: the snapshot is the largest
             // payload the daemon sends.
             let started = std::time::Instant::now();
-            let answered = match shared_snapshot(daemon, view, None) {
-                Ok(snapshot) => respond_json(stream, 200, &*snapshot, origin, keep_alive, ""),
-                Err(error) => respond_json(
-                    stream,
-                    200,
-                    &serde_json::json!({ "error": error }),
-                    origin,
-                    keep_alive,
-                    "",
-                ),
+            let answer = Answer {
+                envelope: None,
+                origin,
+                keep_alive,
+                extra: "",
             };
+            let answered = respond_snapshot(stream, daemon, view, answer, None);
             if let Some(g) = grant.as_ref() {
                 let (full, ms) = (view == View::Full, ms_since(started));
                 tracing::info!(device = %g.device_id, full, ms, "remote snapshot");
@@ -953,6 +972,15 @@ fn handle_one(reader: &mut BufReader<TcpStream>, daemon: &Arc<Mutex<Daemon>>, vi
         }
         ("POST", "/cmd") => {
             let req: Result<sambl_wire::RpcRequest, _> = serde_json::from_slice(&body);
+            // Whole-table reads wait out low-memory mode; nothing is applied,
+            // so the CLI simply asks again after `Retry-After`.
+            if req
+                .as_ref()
+                .is_ok_and(|req| crate::low_memory::refused(&req.params))
+                && lock(daemon, |d| d.low_memory)
+            {
+                return refuse_low_memory(stream, origin, keep_alive);
+            }
             match req {
                 // The snapshot an agent's `sambl plan list` and its like ask
                 // for: read like `GET /snapshot`, shared with a resend of
@@ -967,38 +995,19 @@ fn handle_one(reader: &mut BufReader<TcpStream>, daemon: &Arc<Mutex<Daemon>>, vi
                         }) =>
                 {
                     let view = snapshot_view(&req.params).unwrap_or(View::Full);
-                    let answer = shared_snapshot(daemon, view, req.request_id.as_deref());
                     let notice = agent_notice(daemon, asking_agent, remote.is_some());
-                    match answer {
-                        Ok(snapshot) => respond_json(
-                            stream,
-                            200,
-                            &RpcResult {
-                                jsonrpc: "2.0",
-                                id: req.id,
-                                result: &*snapshot,
-                            },
+                    respond_snapshot(
+                        stream,
+                        daemon,
+                        view,
+                        Answer {
+                            envelope: Some(req.id),
                             origin,
                             keep_alive,
-                            &notice,
-                        ),
-                        Err(message) => respond_json(
-                            stream,
-                            200,
-                            &sambl_wire::RpcResponse {
-                                jsonrpc: "2.0".into(),
-                                id: req.id,
-                                result: None,
-                                error: Some(sambl_wire::RpcError {
-                                    code: -32000,
-                                    message,
-                                }),
-                            },
-                            origin,
-                            keep_alive,
-                            &notice,
-                        ),
-                    }
+                            extra: &notice,
+                        },
+                        req.request_id.as_deref(),
+                    )
                 }
                 Ok(req) => {
                     // Applied once per request id: a resend gets this answer.
@@ -1039,7 +1048,10 @@ fn handle_one(reader: &mut BufReader<TcpStream>, daemon: &Arc<Mutex<Daemon>>, vi
                         match role_refusal(daemon, caller.as_deref(), &req) {
                             Some(refused) => refused,
                             None => {
-                                let res = rpc(daemon, req, grant.as_ref());
+                                // No agent header: the user's own request
+                                // (desktop, phone or shell), which counts
+                                // as contact with the plan it reaches.
+                                let res = rpc(daemon, req, grant.as_ref(), caller.is_none());
                                 if let (Some((role, params)), None) = (role_call, &res.error) {
                                     if let Err(error) =
                                         lock(daemon, |d| d.role_command_done(&role, &params))
@@ -1240,7 +1252,10 @@ fn upload_chat_file(
     if let Err(refusal) = attachments::safe_name(raw_name, upload.content_type.as_deref()) {
         return refuse(reader.get_mut(), refusal);
     }
-    let (target, folder) = match lock(daemon, |d| d.chat_file_target(run)) {
+    let (target, folder, kept) = match lock(daemon, |d| {
+        d.chat_file_target(run)
+            .map(|(target, folder)| (target, folder, d.kept_chat_folders()))
+    }) {
         Ok(found) => found,
         Err(refusal) => return refuse(reader.get_mut(), refusal),
     };
@@ -1251,7 +1266,7 @@ fn upload_chat_file(
     // Old files go outside the daemon lock; the run's folder is made anew
     // if that emptied it.
     if let Some(root) = target.dir.parent() {
-        chat_files::prune(root, std::time::SystemTime::now(), chat_files::KEEP);
+        chat_files::prune(root, std::time::SystemTime::now(), chat_files::KEEP, &kept);
         let _ = std::fs::create_dir_all(&target.dir);
     }
     match attachments::save(
@@ -1917,6 +1932,239 @@ fn shared_snapshot(
     )
 }
 
+/// How a snapshot read is answered: bare (`GET /snapshot`) or in the
+/// JSON-RPC envelope of request `envelope` (`/cmd`).
+struct Answer<'a> {
+    envelope: Option<u64>,
+    origin: Option<&'a str>,
+    keep_alive: bool,
+    extra: &'a str,
+}
+
+impl Answer<'_> {
+    fn send<T: serde::Serialize>(&self, stream: &mut TcpStream, result: &T) -> bool {
+        let Answer {
+            envelope,
+            origin,
+            keep_alive,
+            extra,
+        } = *self;
+        match envelope {
+            Some(id) => respond_json(
+                stream,
+                200,
+                &RpcResult {
+                    jsonrpc: "2.0",
+                    id,
+                    result,
+                },
+                origin,
+                keep_alive,
+                extra,
+            ),
+            None => respond_json(stream, 200, result, origin, keep_alive, extra),
+        }
+    }
+
+    fn fail(&self, stream: &mut TcpStream, message: String) -> bool {
+        match self.envelope {
+            Some(id) => respond_json(
+                stream,
+                200,
+                &sambl_wire::RpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id,
+                    result: None,
+                    error: Some(sambl_wire::RpcError {
+                        code: -32000,
+                        message,
+                    }),
+                },
+                self.origin,
+                self.keep_alive,
+                self.extra,
+            ),
+            None => respond_json(
+                stream,
+                200,
+                &serde_json::json!({ "error": message }),
+                self.origin,
+                self.keep_alive,
+                self.extra,
+            ),
+        }
+    }
+}
+
+/// Answer a snapshot read of `view`. A full snapshot of a journal file is
+/// streamed ([`StreamedFull`]): its messages and checks are decoded a row
+/// at a time while they are written. The other views, and an in-memory
+/// journal (tests), are built whole and shared with the requests the same
+/// build answers ([`shared_snapshot`]).
+fn respond_snapshot(
+    stream: &mut TcpStream,
+    daemon: &Arc<Mutex<Daemon>>,
+    view: View,
+    answer: Answer<'_>,
+    request_id: Option<&str>,
+) -> bool {
+    let reader = (view == View::Full)
+        .then(|| lock(daemon, |d| d.journal_file()))
+        .flatten()
+        .and_then(|path| sambl_journal::Journal::open_reader(&path).ok());
+    let Some(reader) = reader else {
+        return match shared_snapshot(daemon, view, request_id) {
+            Ok(snapshot) => answer.send(stream, &*snapshot),
+            Err(message) => answer.fail(stream, message),
+        };
+    };
+    // One read transaction for the decoded part and both streamed passes
+    // (`respond_json` counts, then writes): every row is as of `cursor`.
+    let streamed = reader.read_consistent(|journal| {
+        let base = journal
+            .snapshot_unstreamed()
+            .map(Daemon::finish_snapshot_read)
+            .map_err(|error| error.to_string())
+            .and_then(|read| {
+                lock(daemon, |d| d.finish_snapshot_state(read)).map_err(|error| error.to_string())
+            });
+        Ok(base.map(|base| {
+            answer.send(
+                stream,
+                &StreamedFull {
+                    base: &base,
+                    journal,
+                },
+            )
+        }))
+    });
+    match streamed {
+        Ok(Ok(answered)) => answered,
+        Ok(Err(message)) => answer.fail(stream, message),
+        Err(error) => answer.fail(stream, error.to_string()),
+    }
+}
+
+/// A full snapshot written as it is read: `base`
+/// ([`sambl_journal::Journal::snapshot_unstreamed`], finished like any
+/// snapshot) with every message and every check decoded one row at a time
+/// in `journal`'s read transaction, so the largest tables (tens of MB of
+/// JSON each on a long-used journal) are never decoded whole. The JSON is
+/// what serializing the whole [`sambl_wire::Snapshot`] gives (test
+/// `a_streamed_full_snapshot_is_the_whole_one`).
+struct StreamedFull<'a> {
+    base: &'a sambl_wire::Snapshot,
+    journal: &'a sambl_journal::Journal,
+}
+
+impl serde::Serialize for StreamedFull<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // Every field, in the derive's order and with its skip rules: a new
+        // field fails to compile here until it is added.
+        let sambl_wire::Snapshot {
+            cursor,
+            runs,
+            workspaces,
+            stages,
+            agents,
+            panes,
+            attention,
+            artifacts,
+            attempts,
+            messages: _,
+            settings,
+            workspace_settings,
+            knowledge,
+            knowledge_proposals,
+            briefs,
+            knowledge_reviews,
+            checks: _,
+            roles,
+            releases,
+            omitted,
+            stage_waits,
+            memory,
+            previous_panes,
+            usage,
+            claude_accounts,
+        } = self.base;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("cursor", cursor)?;
+        map.serialize_entry("runs", runs)?;
+        map.serialize_entry("workspaces", workspaces)?;
+        map.serialize_entry("stages", stages)?;
+        map.serialize_entry("agents", agents)?;
+        map.serialize_entry("panes", panes)?;
+        map.serialize_entry("attention", attention)?;
+        map.serialize_entry("artifacts", artifacts)?;
+        map.serialize_entry("attempts", attempts)?;
+        let messages = |visit: &mut dyn FnMut(sambl_wire::OrchestrationMessage) -> bool| {
+            self.journal.visit_messages(visit)
+        };
+        map.serialize_entry("messages", &Rows(&messages))?;
+        map.serialize_entry("settings", settings)?;
+        map.serialize_entry("workspace_settings", workspace_settings)?;
+        map.serialize_entry("knowledge", knowledge)?;
+        map.serialize_entry("knowledge_proposals", knowledge_proposals)?;
+        map.serialize_entry("briefs", briefs)?;
+        map.serialize_entry("knowledge_reviews", knowledge_reviews)?;
+        let checks =
+            |visit: &mut dyn FnMut(sambl_wire::Check) -> bool| self.journal.visit_checks(visit);
+        map.serialize_entry("checks", &Rows(&checks))?;
+        map.serialize_entry("roles", roles)?;
+        if !releases.is_empty() {
+            map.serialize_entry("releases", releases)?;
+        }
+        if let Some(omitted) = omitted {
+            map.serialize_entry("omitted", omitted)?;
+        }
+        if !stage_waits.is_empty() {
+            map.serialize_entry("stage_waits", stage_waits)?;
+        }
+        if let Some(memory) = memory {
+            map.serialize_entry("memory", memory)?;
+        }
+        if let Some(previous_panes) = previous_panes {
+            map.serialize_entry("previous_panes", previous_panes)?;
+        }
+        if let Some(usage) = usage {
+            map.serialize_entry("usage", usage)?;
+        }
+        if !claude_accounts.is_empty() {
+            map.serialize_entry("claude_accounts", claude_accounts)?;
+        }
+        map.end()
+    }
+}
+
+/// A JSON array of a journal table's rows, decoded and written one at a
+/// time by a visitor (`Journal::visit_messages` and its like).
+struct Rows<'a, T>(&'a Visitor<'a, T>);
+
+type Visitor<'a, T> =
+    dyn Fn(&mut dyn FnMut(T) -> bool) -> Result<(), sambl_journal::JournalError> + 'a;
+
+impl<T: serde::Serialize> serde::Serialize for Rows<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+        let mut seq = serializer.serialize_seq(None)?;
+        let mut failed = None;
+        (self.0)(&mut |row: T| match seq.serialize_element(&row) {
+            Ok(()) => true,
+            Err(error) => {
+                failed = Some(error);
+                false
+            }
+        })
+        .map_err(S::Error::custom)?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        seq.end()
+    }
+}
+
 /// The notice header line for a `/cmd` from `agent`'s own CLI on this
 /// machine (`sambl_wire::AGENT_HEADER`): its knowledge digest, if one
 /// waits, taken once; else nothing.
@@ -1973,6 +2221,7 @@ fn read_only(command: &sambl_wire::Command) -> bool {
             | C::CheckStatus { .. }
             | C::KnowledgeLint { .. }
             | C::KnowledgeShow { .. }
+            | C::KnowledgeSearch { .. }
             | C::KnowledgePreview { .. }
             | C::RoleList { .. }
             | C::RoleShow { .. }
@@ -1983,7 +2232,9 @@ fn read_only(command: &sambl_wire::Command) -> bool {
             | C::RunBranchTips { .. }
             | C::RunLandPreview { .. }
             | C::ScratchList { .. }
+            | C::Usage { .. }
             | C::ReleaseStatus { .. }
+            | C::ReleaseLast { .. }
             | C::DecisionList { .. }
             | C::WorkspaceProdShow { .. }
             | C::ProdLog { .. }
@@ -2040,6 +2291,7 @@ fn rpc(
     daemon: &Arc<Mutex<Daemon>>,
     mut req: sambl_wire::RpcRequest,
     grant: Option<&Grant>,
+    from_user: bool,
 ) -> sambl_wire::RpcResponse {
     // A remote device: refuse what its scope lacks, journal every write.
     let audit = match grant {
@@ -2067,7 +2319,7 @@ fn rpc(
         }
         None => None,
     };
-    let res = rpc_dispatch(daemon, req);
+    let res = rpc_dispatch_from(daemon, req, from_user);
     if let Some((grant, cmd, trace)) = audit {
         let error = res.error.as_ref().map(|e| e.message.clone());
         lock(daemon, |d| d.remote_audit(grant, &cmd, true, error, trace));
@@ -2075,9 +2327,20 @@ fn rpc(
     res
 }
 
+#[cfg(test)]
 pub(crate) fn rpc_dispatch(
     daemon: &Arc<Mutex<Daemon>>,
+    req: sambl_wire::RpcRequest,
+) -> sambl_wire::RpcResponse {
+    rpc_dispatch_from(daemon, req, false)
+}
+
+/// [`rpc_dispatch`]; `from_user`: the request is the user's own (no agent
+/// header), so what it does counts as the user's contact (`contact`).
+fn rpc_dispatch_from(
+    daemon: &Arc<Mutex<Daemon>>,
     mut req: sambl_wire::RpcRequest,
+    from_user: bool,
 ) -> sambl_wire::RpcResponse {
     // A brief's local images are copied outside the lock; `create_brief`
     // adopts the copies (`brief_files`).
@@ -2090,7 +2353,7 @@ pub(crate) fn rpc_dispatch(
         }
         _ => None,
     };
-    let res = rpc_dispatch_staged(daemon, req);
+    let res = rpc_dispatch_staged(daemon, req, from_user);
     if let Some(staging) = staged.filter(|_| res.error.is_some()) {
         staging.discard();
     }
@@ -2100,6 +2363,7 @@ pub(crate) fn rpc_dispatch(
 fn rpc_dispatch_staged(
     daemon: &Arc<Mutex<Daemon>>,
     req: sambl_wire::RpcRequest,
+    from_user: bool,
 ) -> sambl_wire::RpcResponse {
     use sambl_wire::Command;
     let reply = |result: Result<serde_json::Value, crate::DaemonError>| {
@@ -2130,6 +2394,19 @@ fn rpc_dispatch_staged(
             } => {
                 let source = lock(daemon, |d| d.tail_source(agent_id));
                 return reply(source.and_then(|source| source.read(*max_bytes, *after)));
+            }
+            // Reads the journal over its own connection, without the lock.
+            command @ Command::KnowledgeSearch { .. } => {
+                let query =
+                    crate::knowledge_search::SearchQuery::of(command).expect("a knowledge search");
+                let found = match lock(daemon, |d| d.journal.reader()) {
+                    Ok(Some(reader)) => crate::knowledge_search::search(&reader, &query),
+                    Ok(None) => lock(daemon, |d| {
+                        crate::knowledge_search::search(&d.journal, &query)
+                    }),
+                    Err(e) => Err(e.into()),
+                };
+                return reply(found);
             }
             // A long poll: re-locks per look, never holding the lock to wait.
             Command::BriefWait {
@@ -2302,6 +2579,21 @@ fn rpc_dispatch_staged(
                         .map(|log| serde_json::to_value(log).unwrap_or(serde_json::Value::Null)),
                 );
             }
+            Command::ReleaseLast { workspace_id, repo } => {
+                return reply(
+                    lock(daemon, |d| d.last_releases(workspace_id, repo.as_deref()))
+                        .map(|last| serde_json::to_value(last).unwrap_or(serde_json::Value::Null)),
+                );
+            }
+            // The journal read off the lock (`keep`).
+            Command::PlanArchiveSuggestions { workspace_id, days } => {
+                return reply(
+                    crate::keep::archive_suggestions_shared(daemon, workspace_id.as_deref(), *days)
+                        .map(|found| {
+                            serde_json::to_value(found).unwrap_or(serde_json::Value::Null)
+                        }),
+                );
+            }
             // Only the user's answer to a release brief pushes.
             Command::ReleasePush { .. } | Command::ReleasePushSha { .. } => {
                 return reply(Err(crate::DaemonError::Rejected(
@@ -2418,6 +2710,17 @@ fn rpc_dispatch_staged(
         let result = crate::archive::set_archived(&mut Shared(daemon), run_id, *archived);
         return reply(result.map(|seqs| serde_json::json!({ "seqs": seqs })));
     }
+    if let (true, Command::RunsSetArchived { run_ids, archived }) =
+        (req.method == "cmd", &req.params)
+    {
+        let trace = req.trace_id.clone().unwrap_or_else(sambl_wire::fresh_trace);
+        let span = tracing::info_span!("rpc", method = %req.method, id = req.id, trace_id = %trace);
+        let _guard = span.enter();
+        let result = crate::archive::set_archived_many(&mut Shared(daemon), run_ids, *archived);
+        return reply(
+            result.map(|done| serde_json::json!({ "seqs": done.seqs, "plans": done.plans })),
+        );
+    }
     // So does an answer that carries one of them out (the land brief's
     // Land, a daemon item's action): first, stepwise, then the answer is
     // recorded under the lock without running it again. Refused, it
@@ -2478,6 +2781,27 @@ fn rpc_dispatch_staged(
         }
         _ => None,
     };
+    // A reused worker's next attempt starts where its checkout is now:
+    // its HEADs are read here, without the lock.
+    let start_heads = match &req.params {
+        Command::WorkerDone {
+            attempt_id,
+            outcome: sambl_wire::AttemptStatus::Succeeded,
+            ..
+        } if req.method == "cmd" => lock(daemon, |d| d.start_heads_job(attempt_id))
+            .map(|job| (job.attempt_id.clone(), job.run())),
+        _ => None,
+    };
+    // A worker's check reuses passes by the work trees of its checkout:
+    // hashing them runs Git, so it is done here, without the lock.
+    let check_trees = match &req.params {
+        Command::CheckStart {
+            run_id, attempt_id, ..
+        } if req.method == "cmd" => {
+            lock(daemon, |d| d.check_trees_job(run_id, attempt_id)).map(|job| job.run())
+        }
+        _ => None,
+    };
     let ops = (req.method == "cmd" && needs_git_ops(&req.params)).then(|| git_ops(daemon));
     let _ops = ops
         .as_ref()
@@ -2498,9 +2822,15 @@ fn rpc_dispatch_staged(
             let _ = d.poll_exits();
         }
         d.set_risky_diff(risky_diff);
+        d.set_start_heads(start_heads);
+        d.set_check_trees(check_trees);
         d.set_brief_ran_ahead(ran_ahead);
+        d.set_user_request(from_user);
         let res = d.handle_rpc(req);
+        d.set_user_request(false);
         d.set_risky_diff(None);
+        d.set_start_heads(None);
+        d.set_check_trees(None);
         d.set_brief_ran_ahead(Vec::new());
         if let Some(brief_id) = &answering {
             d.set_brief_answering(brief_id, false);
@@ -2579,6 +2909,8 @@ impl crate::disk::RemovalClaims for Claims<'_> {
 /// due (`upkeep`).
 fn maintain(daemon: &Arc<Mutex<Daemon>>) {
     locked(daemon, |d| {
+        // Low-memory mode and the emergency reserve (`low_memory`).
+        d.watch_low_memory();
         d.stop_orphaned_setups();
         if let Err(error) = d.poll_exits() {
             tracing::warn!(%error, "background poll failed");
@@ -2591,10 +2923,46 @@ fn maintain(daemon: &Arc<Mutex<Daemon>>) {
         if let Err(error) = d.retry_memory_waits() {
             tracing::warn!(%error, "retrying stages waiting for memory failed");
         }
+        // A long wait for memory raises one brief (`memory_wait`).
+        if let Err(error) = d.sync_memory_wait_brief() {
+            tracing::warn!(%error, "the memory-wait brief failed");
+        }
         if let Err(error) = d.retry_lifted_waits() {
             tracing::warn!(%error, "retrying stages whose wait lifted failed");
         }
+        // Cloud pushes that failed transiently, on their timer
+        // (`cloud_push_retry`).
+        if let Err(error) = d.retry_cloud_pushes() {
+            tracing::warn!(%error, "retrying cloud pushes failed");
+        }
     });
+    // The kernel token leak, every 5 awake minutes: read outside the lock,
+    // the reading and its brief under it (`token_leak`).
+    if lock(daemon, |d| d.token_leak_read_due()) {
+        let reading = crate::token_leak::read_now();
+        locked(daemon, |d| {
+            if let Err(error) = d.apply_token_leak(reading) {
+                tracing::warn!(%error, "the kernel token leak reading failed");
+            }
+        });
+    }
+    // The Claude account folders' readiness, every few seconds: their
+    // `.claude.json` stat (and read, when it changed) outside the lock,
+    // what it means under it (`claude_setup`).
+    if let Some(due) = lock(daemon, |d| d.claude_account_looks_due()) {
+        let looks = due
+            .into_iter()
+            .map(|(path, known)| {
+                let seen = crate::claude_setup::look(&path, known);
+                (path, seen)
+            })
+            .collect();
+        locked(daemon, |d| {
+            if let Err(error) = d.apply_claude_account_looks(looks) {
+                tracing::warn!(%error, "taking the Claude accounts' readiness failed");
+            }
+        });
+    }
     // Cloud workers' status branches and follow-ups: Git and `claude -p`
     // between looks at the daemon (`cloud_mailbox`).
     if let Err(error) = crate::cloud_mailbox::round(&mut Shared(daemon), false) {
@@ -2610,7 +2978,9 @@ fn maintain(daemon: &Arc<Mutex<Daemon>>) {
             }
         });
     }
-    if let Some(sizing) = lock(daemon, |d| d.take_sizing()) {
+    // Low on memory: the upkeep that can wait does (`low_memory`).
+    let calm = !lock(daemon, |d| d.low_memory);
+    if let Some(sizing) = lock(daemon, |d| d.take_sizing()).filter(|_| calm) {
         let sized = sizing.run();
         locked(daemon, |d| {
             if let Err(error) = d.apply_sizing(sized) {
@@ -2620,7 +2990,12 @@ fn maintain(daemon: &Arc<Mutex<Daemon>>) {
     }
     // Knowledge origins: the snapshot and the Git checks (dozens with many
     // entries pending landing) outside the lock, the outcome under it.
-    let origin_sync = lock(daemon, |d| d.take_origin_sync()).and_then(|sync| match sync {
+    let origin_sync = if calm {
+        lock(daemon, |d| d.take_origin_sync())
+    } else {
+        Ok(None)
+    };
+    let origin_sync = origin_sync.and_then(|sync| match sync {
         Some(sync) => {
             let settled = sync.run()?;
             lock(daemon, |d| d.apply_origin_sync(settled)).map(|_| ())
@@ -2632,11 +3007,27 @@ fn maintain(daemon: &Arc<Mutex<Daemon>>) {
     }
     // Land briefs' previews: their Git outside the lock, the brief raised
     // under it once the plan tips still match.
-    for job in lock(daemon, |d| d.take_land_previews()) {
+    let previews = if calm {
+        lock(daemon, |d| d.take_land_previews())
+    } else {
+        Vec::new()
+    };
+    for job in previews {
         let taken = job.run();
         if let Err(error) = locked(daemon, |d| d.apply_land_preview(taken)) {
             tracing::warn!(%error, "raising a land brief failed");
         }
+    }
+    // The user's last contact: the one-time backfill's scan off the lock,
+    // and pane input the throttle held back.
+    if let Some(job) = lock(daemon, |d| d.take_contact_backfill()) {
+        let found = job.run();
+        if let Err(error) = locked(daemon, |d| d.apply_contact_backfill(found)) {
+            tracing::warn!(%error, "backfilling the user's last contact failed");
+        }
+    }
+    if let Err(error) = locked(daemon, |d| d.flush_pane_contacts()) {
+        tracing::warn!(%error, "journaling held-back pane input failed");
     }
     // Plan tips for the daemon's briefs: their ref files read off the lock.
     if let Some(job) = lock(daemon, |d| d.take_plan_tips()) {
@@ -2644,7 +3035,11 @@ fn maintain(daemon: &Arc<Mutex<Daemon>>) {
         lock(daemon, |d| d.apply_plan_tips(read));
     }
     // Release states: tips from ref files under the lock, Git off it.
-    let releases = lock(daemon, |d| d.take_release_jobs());
+    let releases = if calm {
+        lock(daemon, |d| d.take_release_jobs())
+    } else {
+        Vec::new()
+    };
     if !releases.is_empty() {
         let done = releases
             .into_iter()
@@ -3780,6 +4175,127 @@ mod tests {
         assert_eq!(snapshot["cursor"], latest);
     }
 
+    /// `GET /snapshot?full=1` and `/cmd` Snapshot stream the messages and
+    /// checks row by row (`StreamedFull`): the JSON is the whole snapshot's.
+    #[test]
+    fn a_streamed_full_snapshot_is_the_whole_one() {
+        let dir = sambl_natives::scratch::TempGuard::new("streamed-full");
+        let path = dir.join("j.db");
+        {
+            let mut journal = sambl_journal::Journal::open(&path).unwrap();
+            let mut events = Vec::new();
+            for n in 0..30 {
+                events.push(sambl_wire::Event::MessageCreated {
+                    message: serde_json::from_value(serde_json::json!({
+                        "id": format!("message-{n}"), "run_id": format!("run-{}", n % 3),
+                        "from": "worker", "to": "orchestrator", "message_type": "message",
+                        "subject": format!("subject {n}"), "body": "body", "stage_id": null,
+                        "attempt_id": null, "created_at": "1",
+                    }))
+                    .unwrap(),
+                });
+            }
+            for n in 0..12 {
+                events.push(sambl_wire::Event::CheckStarted {
+                    check: serde_json::from_value(serde_json::json!({
+                        "id": format!("check-{n}"), "run_id": "run-1", "purpose": "attempt",
+                        "commands": [{ "command": "cargo test", "dir": "C:/ws" }], "timeout_secs": 60,
+                        "log_path": format!("C:/logs/check-{n}.log"), "started_at": "1",
+                        "started_by": "agent-w",
+                        "status": if n % 4 == 0 { "running" } else { "pass" },
+                        "last_lines": "ok",
+                    }))
+                    .unwrap(),
+                });
+            }
+            journal.append_all(&events).unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(Daemon::open(&path).unwrap()));
+        let serving = Arc::clone(&shared);
+        std::thread::spawn(move || serve_on_shared(listener, serving));
+        let exchange = |req: String| {
+            let (mut stream, mut reader) = connect(addr);
+            stream.write_all(req.as_bytes()).unwrap();
+            let (head, body) = read_response(&mut reader);
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()
+        };
+        // The machine's memory may differ between two reads.
+        let without_memory = |mut snapshot: serde_json::Value| {
+            snapshot.as_object_mut().unwrap().remove("memory");
+            snapshot
+        };
+        let streamed = without_memory(exchange(format!(
+            "GET /snapshot?full=1 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )));
+        let body = r#"{"jsonrpc":"2.0","id":4,"method":"cmd","params":{"kind":"snapshot"}}"#;
+        let mut envelope = exchange(format!(
+            "POST /cmd HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert_eq!(envelope["id"], 4, "{envelope}");
+        let over_cmd = without_memory(envelope["result"].take());
+        let whole = without_memory(
+            serde_json::to_value(shared.lock().unwrap().snapshot().unwrap()).unwrap(),
+        );
+        assert_eq!(streamed["messages"].as_array().map(Vec::len), Some(30));
+        assert_eq!(streamed["checks"].as_array().map(Vec::len), Some(12));
+        assert_eq!(streamed, whole);
+        assert_eq!(over_cmd, whole);
+    }
+
+    /// `/cmd` without an agent header is the user's request: its chat
+    /// message is contact with the plan. One that names an agent is not,
+    /// even when it says it is from the user.
+    #[test]
+    fn only_a_cmd_without_an_agent_header_is_user_contact() {
+        let mut daemon = Daemon::in_memory().unwrap();
+        daemon
+            .journal
+            .append(&sambl_wire::Event::RunCreated {
+                run: serde_json::from_value(serde_json::json!({
+                    "id": "run-1", "title": "plan", "status": "running",
+                    "pipeline": {"stages": []}, "contact_recorded": true,
+                }))
+                .unwrap(),
+            })
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Mutex::new(daemon));
+        let serving = Arc::clone(&shared);
+        std::thread::spawn(move || serve_on_shared(listener, serving));
+        let send = |agent_header: &str| {
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"cmd","params":{"kind":"message-send","run_id":"run-1","from":"user","to":"orchestrator","message_type":"message","subject":"","body":"hi"}}"#;
+            let (head, body) = request(
+                addr,
+                &format!("POST /cmd HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{agent_header}"),
+                body,
+            );
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert!(!body.contains("\"error\""), "{body}");
+        };
+        let contacts = || {
+            let daemon = shared.lock().unwrap();
+            (
+                daemon.journal.count_events("run-user-contact").unwrap(),
+                daemon
+                    .journal
+                    .run(&sambl_wire::RunId("run-1".into()))
+                    .unwrap()
+                    .unwrap()
+                    .last_user_contact
+                    .map(|contact| contact.kind),
+            )
+        };
+        send(&format!("{}: agent-9\r\n", sambl_wire::AGENT_HEADER));
+        assert_eq!(contacts(), (0, None));
+        send("");
+        assert_eq!(contacts(), (1, Some(sambl_wire::UserContactKind::Chat)));
+    }
+
     #[test]
     fn a_stream_from_cursor_zero_replays_a_long_journal_at_once() {
         let dir = sambl_natives::scratch::TempGuard::new("stream-replay");
@@ -4055,12 +4571,12 @@ Connection: close
             trace_id: "t".into(),
             raw,
         };
-        rpc(&daemon, request(send(true)), None);
+        rpc(&daemon, request(send(true)), None, true);
         assert!(
             lock(&daemon, |d| d.last_poll.is_none()),
             "a keystroke polled"
         );
-        rpc(&daemon, request(send(false)), None);
+        rpc(&daemon, request(send(false)), None, true);
         assert!(
             lock(&daemon, |d| d.last_poll.is_some()),
             "a typed line did not poll"
@@ -4611,6 +5127,8 @@ Connection: close
                     skip_permissions: None,
                     permission_mode: None,
                     allowed_tools: Vec::new(),
+                    claude_account: None,
+                    claude_fork_from: None,
                 },
             })
             .unwrap();

@@ -87,7 +87,7 @@ export function Thread({ sync, homeName, runId }: ThreadProps) {
   const state = useSyncSelector(sync, selectState);
   const recipient = conversation?.recipient ?? null;
   const key = pageKey(runId, recipient);
-  const [draft, setDraft, clearDraft] = useDraft(sync.getState().homeId, runId);
+  const { text: draft, change: changeDraft, set: setDraft, take: takeDraft } = useDraft(sync.getState().homeId, runId);
   const composer = useRef<ComposerHandle>(null);
   const list = useRef<FlatList<ThreadItem>>(null);
   // Where "New" goes: the seen mark when the thread opened, not as it moves while reading.
@@ -155,15 +155,31 @@ export function Thread({ sync, homeName, runId }: ThreadProps) {
   }, []);
 
   const files = usePendingAttachments(state.whoami?.attachment_max_mb);
+  // One Send is one message (run-450575): presses queued while the JS thread was busy, or a
+  // double tap, run this several times before the next render. The guard is a ref, set at once,
+  // and the text and files are taken from refs and emptied in the same step, so every further
+  // call finds nothing to send. Send stays disabled until the box is emptied.
+  // Send sends what is on screen: it first ends the keyboard's composition, and the text is read
+  // after the commit that follows (useDraft's take).
+  const taking = useRef(false);
+  const [sending, setSending] = useState(false);
   const send = useCallback(() => {
-    const text = draft.trim();
-    if ((!text && !files.pending.length) || !recipient) return;
-    sync.sendMessage({ runId, to: recipient, text, ...(files.pending.length ? { attachments: files.pending.map(({ id: _id, ...file }) => file) } : {}) });
-    haptic('send');
-    clearDraft();
-    files.clear();
-    toBottom();
-  }, [draft, recipient, sync, runId, clearDraft, toBottom, files]);
+    if (taking.current || !recipient) return;
+    taking.current = true;
+    setSending(true);
+    composer.current?.endComposition();
+    takeDraft((taken) => {
+      const text = taken.trim();
+      const attachments = files.take();
+      composer.current?.clear();
+      taking.current = false;
+      setSending(false);
+      if (!text && !attachments.length) return;
+      sync.sendMessage({ runId, to: recipient, text, ...(attachments.length ? { attachments: attachments.map(({ id: _id, ...file }) => file) } : {}) });
+      haptic('send');
+      toBottom();
+    });
+  }, [recipient, sync, runId, takeDraft, toBottom, files]);
 
   const coordinator = state.data.reads.conversations.data?.conversations.find((c) => c.kind === 'role');
 
@@ -367,8 +383,9 @@ export function Thread({ sync, homeName, runId }: ThreadProps) {
         <Composer
           ref={composer}
           value={draft}
-          onChange={setDraft}
+          onChange={changeDraft}
           onSend={send}
+          sending={sending}
           placeholder={placeholderFor(conversation?.kind)}
           disabled={conversation ? !recipient : false}
           terminalInput={!!state.whoami?.allow_terminal_input}

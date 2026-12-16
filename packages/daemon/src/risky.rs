@@ -698,6 +698,8 @@ impl Daemon {
                     set_by: Some(TestLevelSetter::User),
                 }),
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })?);
         }
         seqs.extend(self.clear_attention(&item_id)?);

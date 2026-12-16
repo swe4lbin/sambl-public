@@ -4,7 +4,7 @@ import type { AttentionItem } from './attention-model';
 import { workspaceKey } from './runs-model';
 import {
   CHECK_STATE_LABEL, appendLog, canRerun, cancelCheck, checkElapsed, checkKind, checkLanes, checkLevel, checkTitle, checksOfRun,
-  fetchCheckLog, formatDuration, isQueued, laneOrder, proposeCheckFix, queueWait, rerunCheck, testCommands,
+  detailsTrimmed, fetchCheck, fetchCheckLog, formatDuration, isQueued, keptPasses, laneOrder, proposeCheckFix, queueWait, rerunCheck, testCommands,
   type Check, type CheckLane, type FixTarget,
 } from './checks-model';
 import { StatusMark, wordLabel, type MarkKind } from './StatusMark';
@@ -43,6 +43,20 @@ function useLiveLog(checkId: string): { text: string; error: string | null } {
     return () => { alive = false; if (timer) clearTimeout(timer); };
   }, [checkId]);
   return { text, error };
+}
+
+/** `check` with its step results and log tail, read whole when the snapshot left them out. */
+function useWholeCheck(check: Check): Check {
+  const [whole, setWhole] = useState<Check | null>(null);
+  const trimmed = detailsTrimmed(check);
+  useEffect(() => {
+    setWhole(null);
+    if (!trimmed) return;
+    let alive = true;
+    fetchCheck(check.id).then((read) => { if (alive && read) setWhole(read); }).catch(() => {});
+    return () => { alive = false; };
+  }, [check.id, trimmed]);
+  return trimmed && whole?.id === check.id ? whole : check;
 }
 
 /** A clock that ticks every second while mounted (elapsed times of running checks). */
@@ -86,7 +100,8 @@ export function queuedText(check: Check): string | null {
   if (wait) {
     return `Waiting for the check host ${wait.host}: ${wait.reason}. Down since ${clockTime(wait.down_since)}, probing it every ${formatDuration(wait.probe_every_secs * 1000)}. It runs there once the host answers, never on this PC; its time limit runs only while it runs.`;
   }
-  // "waiting: memory, 3.0 GiB free, ...; it starts by itself once that is free"
+  // "waiting: memory, 3.0 GiB free, ...; it starts by itself once that is free";
+  // a light check's "(1.5 GiB commit floor + 1.0 GiB for a light check)".
   if (check.waiting_for?.startsWith('waiting: memory, ')) {
     return `Queued: waiting for memory, ${check.waiting_for.slice('waiting: memory, '.length)}.`;
   }
@@ -186,7 +201,11 @@ function DetailNotes({ check }: { check: Check }) {
   return <>
     {check.memory_limit_hit && <small className="check-memory">{check.memory_limit_hit}</small>}
     {check.checkout_changes && <small className="check-checkout">{check.checkout_changes}</small>}
+    {check.no_slot && <small className="check-no-slot">Light: {check.no_slot}</small>}
     {(check.skipped ?? []).map((note) => <small key={note} className="check-skipped">Not run: {note}</small>)}
+    {(check.trees ?? []).map((tree) => <small key={tree.repo ?? ''} className="check-tree" data-kept={tree.unchanged_since ? 'true' : undefined}>
+      {tree.repo || 'Plan'}: {tree.reason}
+    </small>)}
     <CheckPlace check={check} />
   </>;
 }
@@ -222,21 +241,26 @@ function RunningDetail({ check, title, live, now, where }: DetailProps) {
   </article>;
 }
 
-function FinishedDetail({ check, title, live, where }: DetailProps) {
+function FinishedDetail({ check: shown, title, live, where }: DetailProps) {
+  const check = useWholeCheck(shown);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   useEffect(() => { setError(null); setPending(false); }, [check.id]);
-  const rerun = () => {
+  const rerun = (full = false) => {
     setPending(true);
     setError(null);
-    rerunCheck(check.id).catch((failure) => setError(errorText(failure))).finally(() => setPending(false));
+    rerunCheck(check.id, full).catch((failure) => setError(errorText(failure))).finally(() => setPending(false));
   };
+  const kept = keptPasses(check);
   return <article className="check-detail" aria-label={`${title}: ${checkStateWord(check)}`} data-state={check.status}>
     <header className="check-head">
       <StateMark check={check} />
       <b>{checkKind(check)}</b>
       <small className="mono">{check.id} · {CHECK_STATE_LABEL[check.status]} · {formatDuration(checkElapsed(check, Date.now()))}</small>
-      {canRerun(check) && <button type="button" className="btn sm" disabled={!live || pending} onClick={rerun}>Run again</button>}
+      {canRerun(check) && <button type="button" className="btn sm" disabled={!live || pending} onClick={() => rerun()}>Run again</button>}
+      {canRerun(check) && kept > 0 && <button type="button" className="btn sm" disabled={!live || pending}
+        title={`${kept} command${kept === 1 ? ' was' : 's were'} not run: their repos were unchanged since an earlier pass. Run every command.`}
+        onClick={() => rerun(true)}>Run in full</button>}
     </header>
     {where}
     <CheckSteps check={check} />

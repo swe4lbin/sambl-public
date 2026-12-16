@@ -30,13 +30,17 @@
 //! [`push_args`]), the deploy commands, the post-push commands. Release-wide
 //! commands (no repo) run before the first repo and after the last. It
 //! stops at the first failure and reports what was and was not done; there
-//! is no rollback. Git and commands run off the daemon lock, under the Git
-//! operations lock like `ReleasePush`.
+//! is no rollback. Only a release that ran to the end records its repos'
+//! last release (`ReleaseRecorded`, the tree read off the lock). Git and
+//! commands run off the daemon lock, under the Git operations lock like
+//! `ReleasePush`.
 
+use crate::credential_holds::{self, GitJob};
 use crate::multirepo::{join_rel, normalize_repo};
 use crate::prepare::Access;
-use crate::release::{git, git_timed, push_command, rev, same_push, short, NETWORK_TIMEOUT};
+use crate::release::{git, push_command, rev, same_push, short, tree_of, NETWORK_TIMEOUT};
 use crate::role_panes::role_run_id;
+use crate::worktrees::{git_timed, NetworkGitError};
 use crate::{deploy, setup, Daemon, DaemonError};
 use sambl_wire::*;
 use std::path::{Path, PathBuf};
@@ -153,7 +157,7 @@ pub(crate) fn push_args(sha: &str, branch: &str) -> Result<Vec<String>, String> 
 
 /// Whether `ancestor` is an ancestor of `sha` in `dir` (a fast-forward).
 fn is_ancestor(dir: &Path, ancestor: &str, sha: &str) -> Result<bool, String> {
-    let out = crate::worktrees::quiet_command("git")
+    let out = crate::worktrees::git_command()
         .arg("-C")
         .arg(dir)
         .args(["merge-base", "--is-ancestor", ancestor, sha])
@@ -167,11 +171,13 @@ fn is_ancestor(dir: &Path, ancestor: &str, sha: &str) -> Result<bool, String> {
 }
 
 /// Fetch `origin <branch>`; a remote without that branch is no error.
-fn fetch(dir: &Path, branch: &str) -> Result<(), String> {
+fn fetch(dir: &Path, branch: &str) -> Result<(), NetworkGitError> {
     match git_timed(dir, &["fetch", "origin", branch], NETWORK_TIMEOUT) {
         Ok(_) => Ok(()),
-        Err(error) if error.contains("couldn't find remote ref") => Ok(()),
-        Err(error) => Err(format!("git fetch origin {branch} failed: {error}")),
+        Err(error) if error.detail.contains("couldn't find remote ref") => Ok(()),
+        Err(error) => {
+            Err(error.map_detail(|detail| format!("git fetch origin {branch} failed: {detail}")))
+        }
     }
 }
 
@@ -233,6 +239,7 @@ impl ProdJob {
                 result: Err(format!("{} is gone", self.dir.display())),
                 tail: String::new(),
                 exit_code: None,
+                peak: None,
             }
         };
         ProdRun {
@@ -379,6 +386,9 @@ struct Report {
     done: Vec<String>,
     failure: Option<String>,
     seqs: Vec<u64>,
+    /// Each repo pushed: its step, `origin/<branch>` before and the tree
+    /// of its SHA.
+    pushed: Vec<(ReleaseShaStep, String, Option<String>)>,
 }
 
 /// One part of a release by SHA, in the order it runs.
@@ -439,7 +449,18 @@ pub(crate) fn push_sha<A: Access>(
                     ));
                 }
             }
-            Part::Push { step, dir } => match push_step(&step, &dir) {
+            Part::Push { step, dir } => match push_step(&step, &dir).inspect_err(|error| {
+                // A credential failure raises (or joins) the workspace's
+                // credentials brief; the user's Push is its own retry.
+                let label = format!("release push of {}", repo_label(&step.repo));
+                let job = GitJob::of_workspace(workspace_id, label);
+                if let Err(noted) =
+                    credential_holds::note(d, &job, &dir, &Err::<(), _>(error.clone()))
+                        .map(|seqs| report.seqs.extend(seqs))
+                {
+                    tracing::warn!(error = %noted, "credentials brief not raised");
+                }
+            }) {
                 Ok(from) => {
                     report.done.push(format!(
                         "pushed {} of {}: {}..{}",
@@ -452,6 +473,8 @@ pub(crate) fn push_sha<A: Access>(
                         Ok(seqs) => report.seqs.extend(seqs),
                         Err(error) => tracing::warn!(%error, "release push not journaled"),
                     }
+                    let tree = tree_of(&dir, &step.sha);
+                    report.pushed.push((step, from, tree));
                 }
                 Err(why) => report.failure = Some(format!("{what}: {why}")),
             },
@@ -462,34 +485,45 @@ pub(crate) fn push_sha<A: Access>(
 
 /// Fetch, check the fast-forward and push one repo. Answers
 /// `origin/<branch>` before the push.
-fn push_step(step: &ReleaseShaStep, dir: &Path) -> Result<String, String> {
+fn push_step(step: &ReleaseShaStep, dir: &Path) -> Result<String, NetworkGitError> {
+    let args = push_args(&step.sha, &step.release_branch)
+        .map_err(|error| NetworkGitError::other(dir, error))?;
+    fetch(dir, &step.release_branch)?;
+    push_checked(step, dir, &args)
+}
+
+/// [`push_step`] past its fetch.
+fn push_checked(
+    step: &ReleaseShaStep,
+    dir: &Path,
+    args: &[String],
+) -> Result<String, NetworkGitError> {
     let branch = &step.release_branch;
-    let args = push_args(&step.sha, branch)?;
-    fetch(dir, branch)?;
+    let refused = |why: String| NetworkGitError::other(dir, why);
     let current = rev(dir, &format!("refs/remotes/origin/{branch}")).unwrap_or_default();
     if current.is_empty() && !step.from.is_empty() {
-        return Err(format!(
+        return Err(refused(format!(
             "origin/{branch} is gone since the brief (it was at {})",
             short(&step.from)
-        ));
+        )));
     }
     if current.eq_ignore_ascii_case(&step.sha) {
-        return Err(format!(
+        return Err(refused(format!(
             "origin/{branch} is at {} already: nothing pushed",
             short(&step.sha)
-        ));
+        )));
     }
-    if !current.is_empty() && !is_ancestor(dir, &current, &step.sha)? {
-        return Err(format!(
+    if !current.is_empty() && !is_ancestor(dir, &current, &step.sha).map_err(refused)? {
+        return Err(refused(format!(
             "not a fast-forward: origin/{branch} is at {}, which {} does not contain; never forced",
             short(&current),
             short(&step.sha)
-        ));
+        )));
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     git_timed(dir, &args, NETWORK_TIMEOUT)
         .map(|_| current)
-        .map_err(|error| format!("git push failed: {error}"))
+        .map_err(|error| error.map_detail(|detail| format!("git push failed: {detail}")))
 }
 
 // -- Daemon -------------------------------------------------------------------
@@ -1294,6 +1328,18 @@ impl Daemon {
         };
         let Some(failure) = report.failure else {
             tracing::info!(brief = %brief.id, workspace = workspace_id, "release by SHA done");
+            // It ran to the end: each repo's last release.
+            for (step, from, tree) in report.pushed {
+                seqs.extend(self.record_release(
+                    workspace_id,
+                    &step.repo,
+                    &step.release_branch,
+                    &from,
+                    &step.sha,
+                    tree,
+                    &brief.id,
+                )?);
+            }
             seqs.extend(self.tell_coordinator(
                 workspace_id,
                 "release_pushed",

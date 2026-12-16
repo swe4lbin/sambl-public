@@ -9,7 +9,7 @@ use std::path::Path;
 /// Stdout of a successful git command.
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
     let _running = crate::repo_watch::git_starting(args).ok()?;
-    let out = crate::worktrees::quiet_command("git")
+    let out = crate::worktrees::git_command()
         .arg("-C")
         .arg(repo)
         .args(args)

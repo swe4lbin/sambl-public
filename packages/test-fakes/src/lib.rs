@@ -12,8 +12,16 @@
 //!   kills them and everything they spawned, and fails the test if any
 //!   survive.
 
+// The remote check host's fakes (ssh, its remote tools, the power API):
+// private build only, like the check host itself (build.rs).
+#[cfg(sambl_check_host)]
 pub mod fake_scaleway;
+#[cfg(sambl_check_host)]
 pub use fake_scaleway::FakeScaleway;
+#[cfg(sambl_check_host)]
+mod fake_host;
+#[cfg(sambl_check_host)]
+pub use fake_host::*;
 
 use sambl_natives::job::ReapJob;
 use std::ffi::{OsStr, OsString};
@@ -36,49 +44,6 @@ pub const FAKE_AGENT_MARKER: &[u8] = b"sambl-test-fake-agent-marker:1";
 /// Folder with the fake `omp`, `claude` and `codex`.
 pub fn fake_bin_dir() -> PathBuf {
     PathBuf::from(env!("SAMBL_FAKE_BIN_DIR"))
-}
-
-/// Bytes the fake `ssh` holds (`src/fake_ssh.rs`): in test mode the daemon
-/// runs no ssh without them.
-pub const FAKE_SSH_MARKER: &[u8] = b"sambl-test-fake-ssh-marker:1";
-
-/// The fake `ssh` (`src/fake_ssh.rs`): runs a check host's commands
-/// locally, in a folder per host under [`fake_remote_root`].
-pub fn fake_ssh() -> PathBuf {
-    fake_bin_dir().join(format!("ssh{}", std::env::consts::EXE_SUFFIX))
-}
-
-/// The host key the fake `ssh` offers unless the host's folder has a
-/// `host-key` file (a public key; its private half was thrown away).
-pub const FAKE_HOST_KEY: &str =
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILxLS/X4u0aU8ihNvY/VvfhtE/oyYpJ90fn92dXrXM93";
-
-/// Its fingerprint, as `ssh-keygen -l` prints it.
-pub const FAKE_HOST_KEY_FINGERPRINT: &str = "SHA256:PSHySnD5MseTs/eiiQHLVvJB9bD/rP6VLTMmz799nRQ";
-
-/// Another key, for a host that changed its key.
-pub const OTHER_HOST_KEY: &str =
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICyc3maxQcwjJTR8O7dNKP83v55CqW5nzFT4TKNgGBIC";
-
-/// Where the fake `ssh` keeps its hosts when `SAMBL_FAKE_REMOTE_ROOT` is
-/// unset: `<fake bin dir>/../fake-remote/<host>`.
-pub fn fake_remote_root() -> PathBuf {
-    fake_bin_dir()
-        .parent()
-        .expect("fake bin dir has a parent")
-        .join("fake-remote")
-}
-
-/// `C:\a\b` as the fake host's `sh` sees it (`/c/a/b`); unchanged elsewhere.
-/// A test's check host base folder is a folder of its fake host this way.
-pub fn sh_path(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let bytes = text.as_bytes();
-    if cfg!(windows) && bytes.len() >= 2 && bytes[1] == b':' {
-        format!("/{}{}", text[..1].to_lowercase(), &text[2..])
-    } else {
-        text
-    }
 }
 
 /// The fake for `name` (`omp`, `claude` or `codex`).
@@ -172,13 +137,12 @@ pub fn isolate(cmd: &mut Command) -> &mut Command {
         std::env::join_paths(std::iter::once(fake_bin_dir()).chain(std::env::split_paths(&base)))
             .expect("fake bin dir joins PATH");
     let scratch = scratch_dir();
-    let vars = [
+    #[allow(unused_mut)]
+    let mut vars = vec![
         (TEST_MODE_ENV, "1".into()),
         (FAKE_DIR_ENV, fake_bin_dir().into_os_string()),
         (TEST_NAME_ENV, current_test().into()),
         ("SAMBL_CLAUDE_BIN", fake_agent("claude").into_os_string()),
-        // Check hosts are reached through the fake ssh only.
-        ("SAMBL_SSH", fake_ssh().into_os_string()),
         ("SAMBL_DATA_DIR", scratch.join("data").into_os_string()),
         (
             "SAMBL_WORKTREE_ROOT",
@@ -190,6 +154,9 @@ pub fn isolate(cmd: &mut Command) -> &mut Command {
             format!(r"Software\SamblTest\autostart-{}", std::process::id()).into(),
         ),
     ];
+    // Check hosts are reached through the fake ssh only (private build).
+    #[cfg(sambl_check_host)]
+    vars.push(("SAMBL_SSH", fake_ssh().into_os_string()));
     for (name, value) in vars {
         if unset(name) {
             cmd.env(name, value);

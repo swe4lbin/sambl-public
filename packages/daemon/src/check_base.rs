@@ -11,9 +11,30 @@
 //! plan branch, Git cannot answer, a host without the commit) leaves its
 //! variable unset, never empty; one inherited from the daemon's own
 //! environment never reaches a check command.
+//!
+//! Every check command also gets `SAMBL_CHECK_LEVEL` (`LEVEL_VAR`): the
+//! testing level the check runs at, `full` for Verify plan and
+//! after-landing checks, so a test script can pick related tests.
+//!
+//! And `SAMBL_RELEASED_<REPO>` (`SAMBL_RELEASED` for the check's only repo
+//! or the command's repo, named like the bases): the commit of the repo's
+//! last release that went through (`ReleaseRecorded`), so a release train
+//! script can skip a repo unchanged since it was released. A repo never
+//! released leaves it unset; on a check host it is set only when that
+//! commit is in the repo there.
+//!
+//! And `SAMBL_STAGE_BASE_<REPO>` (`SAMBL_STAGE_BASE` for the check's only
+//! repo or the command's repo, named like the bases), for checks of a stage
+//! attempt only: the commit the attempt started from in that repo
+//! (`StageAttempt::start_commits`), so a script can skip a repo this stage
+//! has not touched even when an earlier stage of the plan changed it
+//! (`SAMBL_BASE_<REPO>` counts that change in every later stage). Verify
+//! plan, after-landing and checks without an attempt leave it unset.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+use sambl_wire::{AttemptStartCommit, AttemptWorktree};
 
 use crate::worktrees;
 
@@ -49,6 +70,16 @@ pub(crate) struct BaseVar {
 /// The variable name of `repo`'s base: `SAMBL_BASE_<REPO>`; `None` for the
 /// checkout's own repo (""), which only gets `SAMBL_BASE`.
 pub(crate) fn var_name(repo: &str) -> Option<String> {
+    named(BASE_VAR, repo)
+}
+
+/// The plain base variable, and the prefix of every repo's.
+const BASE_VAR: &str = "SAMBL_BASE";
+/// The plain released variable, and the prefix of every repo's.
+pub(crate) const RELEASED_VAR: &str = "SAMBL_RELEASED";
+
+/// `<prefix>_<REPO>`; `None` for "".
+fn named(prefix: &str, repo: &str) -> Option<String> {
     let rel = repo.replace('\\', "/");
     let rel = rel.trim_matches('/');
     if rel.is_empty() {
@@ -64,7 +95,7 @@ pub(crate) fn var_name(repo: &str) -> Option<String> {
             }
         })
         .collect();
-    Some(format!("SAMBL_BASE_{tail}"))
+    Some(format!("{prefix}_{tail}"))
 }
 
 /// Whether `name` is one of these variables (`SAMBL_BASE`,
@@ -74,12 +105,195 @@ pub(crate) fn is_base_var(name: &str) -> bool {
     upper == "SAMBL_BASE" || upper.starts_with("SAMBL_BASE_")
 }
 
-/// Base variables in this process's environment: removed from every check
-/// command, so a nested daemon's checks never see an outer check's bases.
+/// The testing level a check command runs at (`hotfix`, `change-only`,
+/// `affected`, `full`).
+pub(crate) const LEVEL_VAR: &str = "SAMBL_CHECK_LEVEL";
+
+/// The log line naming a check's level, next to the base lines.
+pub(crate) fn describe_level(level: &str) -> String {
+    format!("# {LEVEL_VAR}={level}\n")
+}
+
+/// Whether `name` is a released variable (`SAMBL_RELEASED`,
+/// `SAMBL_RELEASED_*`), in any case.
+pub(crate) fn is_released_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == RELEASED_VAR || upper.starts_with("SAMBL_RELEASED_")
+}
+
+/// The plain stage base variable, and the prefix of every repo's.
+pub(crate) const STAGE_BASE_VAR: &str = "SAMBL_STAGE_BASE";
+
+/// Whether `name` is a stage base variable (`SAMBL_STAGE_BASE`,
+/// `SAMBL_STAGE_BASE_*`), in any case.
+pub(crate) fn is_stage_base_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == STAGE_BASE_VAR || upper.starts_with("SAMBL_STAGE_BASE_")
+}
+
+/// The commits an attempt in `checkout` starts from, as its dispatch
+/// recorded them (no Git): the plan tip each repo checkout was made at.
+pub(crate) fn checkout_start_commits(checkout: &AttemptWorktree) -> Vec<AttemptStartCommit> {
+    if checkout.repos.is_empty() {
+        return checkout
+            .forked_from
+            .iter()
+            .map(|commit| AttemptStartCommit {
+                repo: String::new(),
+                commit: commit.clone(),
+            })
+            .collect();
+    }
+    checkout
+        .repos
+        .iter()
+        .map(|repo| AttemptStartCommit {
+            repo: repo.repo.clone(),
+            commit: repo.forked_from.clone(),
+        })
+        .collect()
+}
+
+/// Reading the HEAD of each repo of a checkout (a reused worker's, for its
+/// next attempt), without the daemon lock.
+#[derive(Clone, Debug)]
+pub(crate) struct StartHeadsJob {
+    /// The attempt that just finished in the checkout.
+    pub attempt_id: String,
+    /// Repo ("" = the checkout's own), its checkout.
+    pub repos: Vec<(String, PathBuf)>,
+}
+
+impl StartHeadsJob {
+    pub(crate) fn of(attempt_id: &str, checkout: &AttemptWorktree) -> Self {
+        let repos = if checkout.repos.is_empty() {
+            vec![(String::new(), PathBuf::from(&checkout.path))]
+        } else {
+            checkout
+                .repos
+                .iter()
+                .map(|repo| (repo.repo.clone(), PathBuf::from(&repo.path)))
+                .collect()
+        };
+        Self {
+            attempt_id: attempt_id.to_string(),
+            repos,
+        }
+    }
+
+    /// Each repo's HEAD; one Git cannot read is left out.
+    pub(crate) fn run(&self) -> Vec<AttemptStartCommit> {
+        self.repos
+            .iter()
+            .filter_map(|(repo, dir)| {
+                let commit = worktrees::rev_parse(dir, "HEAD").ok()?;
+                Some(AttemptStartCommit {
+                    repo: repo.clone(),
+                    commit,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The stage bases of a check's repos (`refs`): each repo's commit the
+/// attempt started from; `None` = not recorded, its variable stays unset.
+pub(crate) fn stage_bases(refs: &[BaseRef], starts: &[AttemptStartCommit]) -> Vec<Base> {
+    let norm = |repo: &str| repo.replace('\\', "/").trim_matches('/').to_string();
+    refs.iter()
+        .map(|base| Base {
+            repo: base.repo.clone(),
+            dir: base.dir.clone(),
+            commit: starts
+                .iter()
+                .find(|start| norm(&start.repo) == norm(&base.repo))
+                .map(|start| start.commit.clone()),
+        })
+        .collect()
+}
+
+/// The stage base variables of a step, like [`step_vars`].
+pub(crate) fn stage_vars(bases: &[Base], step_repo: &str, step_dir: &Path) -> Vec<BaseVar> {
+    vars(STAGE_BASE_VAR, bases, step_repo, step_dir)
+}
+
+/// Log lines naming each repo's stage base (`attempt`: the attempt they
+/// are the start of), after the base lines.
+pub(crate) fn describe_stage(bases: &[Base], attempt: &str) -> String {
+    bases
+        .iter()
+        .map(|base| {
+            let name = named(STAGE_BASE_VAR, &base.repo).unwrap_or_else(|| STAGE_BASE_VAR.into());
+            match &base.commit {
+                Some(commit) => format!("# {name}={commit} (start of {attempt})\n"),
+                None => format!(
+                    "# {name} is not set: {attempt} has no start commit for {}\n",
+                    label(&base.repo)
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Base, released, stage base and level variables in this process's
+/// environment: removed from every check command, so a nested daemon's
+/// checks never see an outer check's.
 pub(crate) fn inherited() -> Vec<OsString> {
     std::env::vars_os()
         .map(|(name, _)| name)
-        .filter(|name| name.to_str().is_some_and(is_base_var))
+        .filter(|name| {
+            name.to_str().is_some_and(|name| {
+                is_base_var(name)
+                    || is_released_var(name)
+                    || is_stage_base_var(name)
+                    || name.eq_ignore_ascii_case(LEVEL_VAR)
+            })
+        })
+        .collect()
+}
+
+/// A repo of a check and its last release (`SAMBL_RELEASED_<REPO>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Released {
+    /// Relative to the workspace root; "" = a single-repo checkout.
+    pub repo: String,
+    /// Its checkout in the check.
+    pub dir: PathBuf,
+    pub commit: String,
+    /// The release, for the log: "brief-9, 2 days ago".
+    pub note: String,
+}
+
+/// The released variables of a step in `step_repo` run in `step_dir`, like
+/// [`step_vars`].
+pub(crate) fn released_vars(
+    released: &[Released],
+    step_repo: &str,
+    step_dir: &Path,
+) -> Vec<BaseVar> {
+    let bases: Vec<Base> = released
+        .iter()
+        .map(|release| Base {
+            repo: release.repo.clone(),
+            dir: release.dir.clone(),
+            commit: Some(release.commit.clone()),
+        })
+        .collect();
+    vars(RELEASED_VAR, &bases, step_repo, step_dir)
+}
+
+/// Log lines naming each repo's last release, after the base lines.
+pub(crate) fn describe_released(released: &[Released]) -> String {
+    released
+        .iter()
+        .map(|release| {
+            format!(
+                "# {}={} (last release, {})\n",
+                named(RELEASED_VAR, &release.repo).unwrap_or_else(|| RELEASED_VAR.into()),
+                release.commit,
+                release.note
+            )
+        })
         .collect()
 }
 
@@ -133,9 +347,14 @@ pub(crate) fn resolve(
 /// only repo, else the step's repo, else the one repo whose checkout holds
 /// `step_dir`.
 pub(crate) fn step_vars(bases: &[Base], step_repo: &str, step_dir: &Path) -> Vec<BaseVar> {
+    vars(BASE_VAR, bases, step_repo, step_dir)
+}
+
+/// `step_vars` with `prefix` for the names.
+fn vars(prefix: &str, bases: &[Base], step_repo: &str, step_dir: &Path) -> Vec<BaseVar> {
     let mut vars: Vec<BaseVar> = Vec::new();
     for base in bases {
-        let (Some(name), Some(commit)) = (var_name(&base.repo), &base.commit) else {
+        let (Some(name), Some(commit)) = (named(prefix, &base.repo), &base.commit) else {
             continue;
         };
         if vars.iter().any(|var| var.name == name) {
@@ -165,7 +384,7 @@ pub(crate) fn step_vars(bases: &[Base], step_repo: &str, step_dir: &Path) -> Vec
     }) = own
     {
         vars.push(BaseVar {
-            name: "SAMBL_BASE".into(),
+            name: prefix.into(),
             commit: commit.clone(),
             repo: repo.clone(),
         });
@@ -272,6 +491,160 @@ mod tests {
         assert!(is_base_var("sambl_base_acme_web"));
         assert!(!is_base_var("SAMBL_BASEX"));
         assert!(!is_base_var("SAMBL_CHECK_ID"));
+    }
+
+    fn released(repo: &str, dir: &str, commit: &str) -> Released {
+        Released {
+            repo: repo.into(),
+            dir: PathBuf::from(dir),
+            commit: commit.into(),
+            note: "brief-9, 2 days ago".into(),
+        }
+    }
+
+    #[test]
+    fn released_vars_are_named_like_the_bases() {
+        let single = [released("", "C:/w/plan", "r0")];
+        assert_eq!(
+            names(&released_vars(&single, "", Path::new("C:/w/plan"))),
+            pairs(&[("SAMBL_RELEASED", "r0")])
+        );
+        let both = [
+            released("acme-booking", "C:/w/plan/acme-booking", "r1"),
+            released("acme-web", "C:/w/plan/acme-web", "r2"),
+        ];
+        assert_eq!(
+            names(&released_vars(&both, "", Path::new("C:/w/plan"))),
+            pairs(&[
+                ("SAMBL_RELEASED_ACME_BOOKING", "r1"),
+                ("SAMBL_RELEASED_ACME_WEB", "r2")
+            ])
+        );
+        assert_eq!(
+            names(&released_vars(&both, "acme-web", Path::new("C:/w/plan"))),
+            pairs(&[
+                ("SAMBL_RELEASED_ACME_BOOKING", "r1"),
+                ("SAMBL_RELEASED_ACME_WEB", "r2"),
+                ("SAMBL_RELEASED", "r2")
+            ])
+        );
+        assert!(is_released_var("SAMBL_RELEASED"));
+        assert!(is_released_var("sambl_released_acme_web"));
+        assert!(!is_released_var("SAMBL_RELEASEDX"));
+        assert_eq!(
+            describe_released(&both[..1]),
+            "# SAMBL_RELEASED_ACME_BOOKING=r1 (last release, brief-9, 2 days ago)\n"
+        );
+    }
+
+    fn start(repo: &str, commit: &str) -> AttemptStartCommit {
+        AttemptStartCommit {
+            repo: repo.into(),
+            commit: commit.into(),
+        }
+    }
+
+    #[test]
+    fn stage_bases_are_the_attempts_start_commits_named_like_the_bases() {
+        let refs = [
+            BaseRef {
+                repo: "acme-booking".into(),
+                dir: PathBuf::from("C:/w/plan/acme-booking"),
+                rev: "refs/heads/main".into(),
+            },
+            BaseRef {
+                repo: "acme-web".into(),
+                dir: PathBuf::from("C:/w/plan/acme-web"),
+                rev: "refs/heads/main".into(),
+            },
+        ];
+        // A repo the attempt has no start commit for stays unset.
+        let bases = stage_bases(&refs, &[start("acme-booking", "s1")]);
+        assert_eq!(bases[0].commit.as_deref(), Some("s1"));
+        assert_eq!(bases[1].commit, None);
+        assert_eq!(
+            names(&stage_vars(&bases, "acme-booking", Path::new("C:/w/plan"))),
+            pairs(&[
+                ("SAMBL_STAGE_BASE_ACME_BOOKING", "s1"),
+                ("SAMBL_STAGE_BASE", "s1")
+            ])
+        );
+        assert_eq!(
+            names(&stage_vars(&bases, "acme-web", Path::new("C:/w/plan"))),
+            pairs(&[("SAMBL_STAGE_BASE_ACME_BOOKING", "s1")])
+        );
+        assert_eq!(
+            describe_stage(&bases, "attempt-7"),
+            "# SAMBL_STAGE_BASE_ACME_BOOKING=s1 (start of attempt-7)\n\
+             # SAMBL_STAGE_BASE_ACME_WEB is not set: attempt-7 has no start commit for acme-web\n"
+        );
+        // A single-repo checkout: SAMBL_STAGE_BASE.
+        let single = [BaseRef {
+            repo: String::new(),
+            dir: PathBuf::from("C:/w/plan"),
+            rev: "refs/heads/main".into(),
+        }];
+        let bases = stage_bases(&single, &[start("", "s0")]);
+        assert_eq!(
+            names(&stage_vars(&bases, "", Path::new("C:/w/plan"))),
+            pairs(&[("SAMBL_STAGE_BASE", "s0")])
+        );
+        assert_eq!(
+            describe_stage(&bases, "attempt-3"),
+            "# SAMBL_STAGE_BASE=s0 (start of attempt-3)\n"
+        );
+        assert!(is_stage_base_var("SAMBL_STAGE_BASE"));
+        assert!(is_stage_base_var("sambl_stage_base_acme_web"));
+        assert!(!is_stage_base_var("SAMBL_STAGE_BASEX"));
+        assert!(!is_base_var("SAMBL_STAGE_BASE"));
+    }
+
+    #[test]
+    fn a_checkouts_start_commits_are_its_recorded_forks() {
+        let single = AttemptWorktree {
+            path: "C:/w/plan".into(),
+            branch: "sambl/plan/run-1".into(),
+            forked_from: Some("f0".into()),
+            plan_branch: Some("sambl/plan/run-1".into()),
+            recycled: false,
+            repos: Vec::new(),
+            pending_removal: false,
+        };
+        assert_eq!(checkout_start_commits(&single), vec![start("", "f0")]);
+        let multi = AttemptWorktree {
+            forked_from: None,
+            repos: vec![
+                sambl_wire::AttemptRepo {
+                    repo: "acme-booking".into(),
+                    path: "C:/w/plan/acme-booking".into(),
+                    forked_from: "f1".into(),
+                },
+                sambl_wire::AttemptRepo {
+                    repo: "acme-web".into(),
+                    path: "C:/w/plan/acme-web".into(),
+                    forked_from: "f2".into(),
+                },
+            ],
+            ..single.clone()
+        };
+        assert_eq!(
+            checkout_start_commits(&multi),
+            vec![start("acme-booking", "f1"), start("acme-web", "f2")]
+        );
+        assert_eq!(
+            StartHeadsJob::of("attempt-1", &multi).repos,
+            vec![
+                (
+                    "acme-booking".to_string(),
+                    PathBuf::from("C:/w/plan/acme-booking")
+                ),
+                ("acme-web".to_string(), PathBuf::from("C:/w/plan/acme-web")),
+            ]
+        );
+        assert_eq!(
+            StartHeadsJob::of("attempt-1", &single).repos,
+            vec![(String::new(), PathBuf::from("C:/w/plan"))]
+        );
     }
 
     #[test]

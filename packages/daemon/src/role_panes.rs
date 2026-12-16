@@ -26,7 +26,11 @@
 //! being dropped or bounced: one for a sleeping pane of an archived plan,
 //! for an agent ID that exists nowhere, for a stage ID of no plan
 //! ([`Daemon::message_target`]). Its `route` records where it was meant to
-//! go and why, and `message send` tells the sender.
+//! go and why, and `message send` tells the sender. `role:<slug>@<workspace>`
+//! (or `<slug>@<workspace>`) names a role of another workspace from any
+//! pane: the message goes in that role's own run, signed by a role sender
+//! as `role:<slug>@<its workspace>` ([`Daemon::role_sender`]), the address
+//! a reply takes.
 //!
 //! **Loop guard.** A message forwarded or routed more than
 //! [`ROLE_MAX_HOPS`] times, or one more than [`ROLE_PAIR_MAX_PER_HOUR`]
@@ -67,8 +71,9 @@ const PAIR_WINDOW_MS: u64 = 60 * 60 * 1000;
 pub(crate) struct RoleRuntime {
     /// Role pane -> when it wakes for the messages its batch collected.
     pub scheduled: HashMap<String, u64>,
-    /// (workspace, from role, to role) -> send times within the window.
-    pub pairs: HashMap<(String, String, String), VecDeque<u64>>,
+    /// (from workspace, from role, to workspace, to role) -> send times
+    /// within the window.
+    pub pairs: HashMap<(String, String, String, String), VecDeque<u64>>,
     /// Role pane -> the state file text whose save was refused and told.
     pub refused: HashMap<String, String>,
     /// Waiting role messages were looked at since this daemon opened.
@@ -88,14 +93,68 @@ pub(crate) fn role_run_id(workspace_id: &str, role_id: &str) -> RunId {
     ))
 }
 
+/// The role whose run ID is `run_id`, if it is one. A role run has no Run
+/// record: only the roles name it.
+pub(crate) fn role_with_run(
+    journal: &sambl_journal::Journal,
+    run_id: &RunId,
+) -> Result<Option<Role>, sambl_journal::JournalError> {
+    if !run_id.0.starts_with(ROLE_RUN_PREFIX) {
+        return Ok(None);
+    }
+    Ok(journal
+        .roles()?
+        .into_iter()
+        .find(|role| role_run_id(&role.workspace_id, &role.id) == *run_id))
+}
+
+/// Whether `run_id` names a conversation: a plan or session (its Run
+/// record) or a role ([`role_with_run`]). Anything keyed by a chat's run
+/// (its messages, the files sent with them) asks this, not
+/// `journal.run(..)` alone, or a Coordinator's chat is "unknown".
+pub(crate) fn is_conversation(
+    journal: &sambl_journal::Journal,
+    run_id: &RunId,
+) -> Result<bool, sambl_journal::JournalError> {
+    Ok(journal.run(run_id)?.is_some() || role_with_run(journal, run_id)?.is_some())
+}
+
 /// A role's pane ID: `pane-role-<slug>-<hash>`.
 pub(crate) fn role_pane_id(workspace_id: &str, role_id: &str) -> PaneId {
     PaneId(format!("pane-{}", role_run_id(workspace_id, role_id).0))
 }
 
-/// Whether `to` addresses a role: `role:<slug>` or `coordinator`.
+/// Whether `to` addresses a role: `role:<slug>` or `coordinator`, or a
+/// role of a named workspace (`role:<slug>@<workspace>`, `<slug>@<workspace>`).
 pub(crate) fn addresses_role(to: &str) -> bool {
-    to.starts_with(ROLE_PREFIX) || to.eq_ignore_ascii_case("coordinator")
+    to.starts_with(ROLE_PREFIX) || to.eq_ignore_ascii_case("coordinator") || to.contains('@')
+}
+
+/// A role address split at its `@`: the role and the workspace it names,
+/// if any. Role slugs have no `@`, so the first one splits.
+fn split_role_address(to: &str) -> (&str, Option<&str>) {
+    match to.trim().split_once('@') {
+        Some((role, workspace)) => (role.trim(), Some(workspace.trim())),
+        None => (to.trim(), None),
+    }
+}
+
+/// The names a workspace answers to in a role address besides its ID: its
+/// display name and its root folder's name.
+fn workspace_aliases(settings: &[WorkspaceSettings], workspace_id: &str) -> Vec<String> {
+    let mut aliases: Vec<String> = settings
+        .iter()
+        .filter(|settings| settings.workspace_id == workspace_id)
+        .filter_map(|settings| settings.display_name.as_deref())
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if let Some(root) = workspace_id.strip_prefix("root:") {
+        if let Some(folder) = root.rsplit('/').next().filter(|name| !name.is_empty()) {
+            aliases.push(folder.to_string());
+        }
+    }
+    aliases
 }
 
 /// Whether `message` wakes a role at once.
@@ -110,6 +169,9 @@ pub(crate) enum Target {
     Plain(String),
     /// A role of the run's workspace.
     Role(String),
+    /// A role of another workspace (`role:<slug>@<workspace>`): the message
+    /// goes in that role's own run, so it is delivered and woken there.
+    RoleOf { workspace: String, role: String },
     /// Nobody owns the recipient: the Coordinator, for this reason.
     Routed(String),
 }
@@ -173,12 +235,14 @@ pub(crate) fn role_change_text(command: &Command) -> Option<String> {
         | C::CheckStatus { .. }
         | C::CheckLog { .. }
         | C::BriefWait { .. }
+        | C::PlanArchiveSuggestions { .. }
         // Told or attributed by the command itself.
         | C::RunCreate { .. }
         | C::RunStart { .. }
         | C::RunEdit { .. }
         | C::RunSetPaused { .. }
         | C::RunSetNotes { .. }
+        | C::PlanSetHandover { .. }
         | C::RoleClaimPlan { .. }
         | C::MessageSend { .. }
         | C::BriefCreate { .. }
@@ -192,6 +256,7 @@ pub(crate) fn role_change_text(command: &Command) -> Option<String> {
         | C::KnowledgeMark { .. }
         | C::KnowledgeRelease { .. }
         | C::KnowledgeShow { .. }
+        | C::KnowledgeSearch { .. }
         | C::KnowledgePreview { .. }
         | C::DecisionRecord { .. }
         | C::DecisionList { .. }
@@ -216,6 +281,8 @@ pub(crate) fn role_change_text(command: &Command) -> Option<String> {
         C::RunLand { .. } => "landed this plan".into(),
         C::RunSetArchived { archived: true, .. } => "archived this plan".into(),
         C::RunSetArchived { .. } => "restored this plan".into(),
+        C::RunSetKept { kept: true, .. } => "pinned this plan to keep it".into(),
+        C::RunSetKept { .. } => "took the keep pin off this plan".into(),
         C::RunSetSettings { .. } => "changed this plan's settings".into(),
         C::RunSetBaseBranch { .. } => "changed this plan's base branch".into(),
         C::AgentSpawn { .. } => "started an agent in this plan".into(),
@@ -390,7 +457,9 @@ pub(crate) fn wake_brief(brief: &WakeBrief) -> String {
             }
             out.push_str(&cut(&message.body, BRIEF_BODY_CHARS, &message.id));
             out.push('\n');
-            let reply_run = if message.run_id == *brief.own_run {
+            // A role of another workspace (`role:x@<ws>`) is reached from
+            // any run: the reply needs no plan of either.
+            let reply_run = if message.run_id == *brief.own_run || message.from.contains('@') {
                 String::new()
             } else {
                 format!("--run {} ", message.run_id.0)
@@ -402,7 +471,7 @@ pub(crate) fn wake_brief(brief: &WakeBrief) -> String {
                 ));
             }
         }
-        out.push_str("\nHandle each message: answer the sender, pass it on with `sambl message send --run <plan run> --to orchestrator --forward <message id> ...` (a role: `--to role:<slug>`), propose a plan, or ask the user in a brief. Then update your state file and end your turn.\n");
+        out.push_str("\nHandle each message: answer the sender, pass it on with `sambl message send --run <plan run> --to orchestrator --forward <message id> ...` (a role: `--to role:<slug>`, of another workspace `role:<slug>@<workspace>`), propose a plan, or ask the user in a brief. Then update your state file and end your turn.\n");
     }
     out
 }
@@ -444,14 +513,7 @@ Messages: `sambl message send --to coordinator|role:<slug>` reaches a role of th
 impl Daemon {
     /// The role whose run ID is `run_id`, if it is one.
     pub(crate) fn role_of_run(&self, run_id: &RunId) -> Option<Role> {
-        if !run_id.0.starts_with(ROLE_RUN_PREFIX) {
-            return None;
-        }
-        self.journal
-            .roles()
-            .ok()?
-            .into_iter()
-            .find(|role| role_run_id(&role.workspace_id, &role.id) == *run_id)
+        role_with_run(&self.journal, run_id).ok().flatten()
     }
 
     /// The role whose pane `pane_id` is, if it is one.
@@ -480,6 +542,139 @@ impl Daemon {
         }
         self.run_by_id(run_id)
             .map(|run| workspace_key(&run.root, &run.id))
+    }
+
+    /// Who `role` is as the sender of a message in `run_id`: its bare ID
+    /// in its own workspace, `role:<slug>@<workspace>` in another one,
+    /// where the bare ID would name that workspace's own role. That is the
+    /// address a reply from there takes ([`Daemon::message_target`]).
+    pub(crate) fn role_sender(&self, role: &Role, run_id: &RunId) -> String {
+        match self.workspace_of_run(run_id) {
+            Some(workspace) if workspace != role.workspace_id => {
+                format!("{}@{}", role.id, self.workspace_address(&role.workspace_id))
+            }
+            _ => role.id.clone(),
+        }
+    }
+
+    /// The role `from` is in `run_id`, if it is one: a role's agent, or a
+    /// role ID of the run's workspace.
+    pub(crate) fn sender_role(&self, run_id: &RunId, from: &str) -> Option<Role> {
+        if let Some(role) = self.role_of_agent(from) {
+            return Some(role);
+        }
+        if !from.starts_with(ROLE_PREFIX) || from.contains('@') {
+            return None;
+        }
+        let workspace = self.workspace_of_run(run_id)?;
+        self.journal.role(&workspace, from).ok().flatten()
+    }
+
+    /// Every workspace the daemon knows (of a plan, a session or a role).
+    fn known_workspaces(&self) -> Result<Vec<String>, DaemonError> {
+        let mut known: std::collections::BTreeSet<String> = self
+            .journal
+            .runs()?
+            .iter()
+            .map(|run| workspace_key(&run.root, &run.id))
+            .collect();
+        known.extend(
+            self.journal
+                .roles()?
+                .into_iter()
+                .map(|role| role.workspace_id),
+        );
+        Ok(known.into_iter().collect())
+    }
+
+    /// The known workspaces `name` names: the one with that ID, else those
+    /// with that display name or root folder name, case-insensitively.
+    fn matching_workspaces(&self, name: &str) -> Result<Vec<String>, DaemonError> {
+        let known = self.known_workspaces()?;
+        if let Some(id) = known.iter().find(|id| id.eq_ignore_ascii_case(name)) {
+            return Ok(vec![id.clone()]);
+        }
+        let settings = self.journal.workspace_settings()?;
+        Ok(known
+            .into_iter()
+            .filter(|id| {
+                workspace_aliases(&settings, id)
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(name))
+            })
+            .collect())
+    }
+
+    /// The workspace the `@<workspace>` of a role address names. Refuses an
+    /// unknown name (listing the known ones) and one that several
+    /// workspaces share (listing their IDs).
+    pub(crate) fn addressed_workspace(&self, name: &str) -> Result<String, DaemonError> {
+        let matches = self.matching_workspaces(name)?;
+        match matches.as_slice() {
+            [one] => Ok(one.clone()),
+            [] => {
+                let known: Vec<String> = self
+                    .known_workspaces()?
+                    .iter()
+                    .map(|id| self.workspace_address(id))
+                    .collect();
+                Err(DaemonError::Rejected(format!(
+                    "unknown workspace '{name}' in a role address (known workspaces: {})",
+                    known.join(", ")
+                )))
+            }
+            several => Err(DaemonError::Rejected(format!(
+                "workspace name '{name}' is ambiguous: {} workspaces have it; name one by its ID instead (role:<slug>@<ID>): {}",
+                several.len(),
+                several.join(", ")
+            ))),
+        }
+    }
+
+    /// What names `workspace_id` in a role address: its name
+    /// ([`Self::workspace_name`]) when that names only it, else its ID.
+    pub(crate) fn workspace_address(&self, workspace_id: &str) -> String {
+        let name = self.workspace_name(workspace_id);
+        match self.matching_workspaces(&name) {
+            Ok(matches) if matches == [workspace_id] => name,
+            _ => workspace_id.to_string(),
+        }
+    }
+
+    /// The workspace and role a role address names, seen from a message
+    /// in `workspace`: the loop guard counts `role:x` and `role:x@<ws>` of
+    /// the same role as one.
+    fn role_endpoint(&self, address: &str, workspace: &str) -> (String, String) {
+        let (role, named) = split_role_address(address);
+        let workspace = match named {
+            None => workspace.to_string(),
+            Some(name) => match self.matching_workspaces(name).ok().as_deref() {
+                Some([one]) => one.clone(),
+                _ => name.to_lowercase(),
+            },
+        };
+        (workspace, role_id(role))
+    }
+
+    /// A workspace's display name, else its root folder's name, else its ID.
+    fn workspace_name(&self, workspace_id: &str) -> String {
+        self.journal
+            .workspace_settings()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|settings| settings.workspace_id == workspace_id)
+            .and_then(|settings| settings.display_name)
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                let root = self.workspace_root(workspace_id).replace('\\', "/");
+                root.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| workspace_id.to_string())
     }
 
     /// A workspace's root folder: that of its newest plan or session.
@@ -536,28 +731,40 @@ impl Daemon {
     ) -> Result<Target, DaemonError> {
         let reject = DaemonError::Rejected;
         if addresses_role(to) {
-            let workspace = self
+            let run_workspace = self
                 .workspace_of_run(run_id)
                 .ok_or_else(|| reject(format!("unknown run {}", run_id.0)))?;
-            let id = role_id(if to.eq_ignore_ascii_case("coordinator") {
-                COORDINATOR_ROLE
-            } else {
-                to
-            });
+            let (role, named) = split_role_address(to);
+            let workspace = match named {
+                Some(name) => self.addressed_workspace(name)?,
+                None => run_workspace.clone(),
+            };
+            let id = role_id(role);
             if id == COORDINATOR_ROLE {
                 self.ensure_coordinator(&workspace)?;
             }
             if self.journal.role(&workspace, &id)?.is_none() {
-                let known: Vec<String> = self
-                    .journal
-                    .roles_of(&workspace)?
-                    .into_iter()
-                    .map(|role| role.id)
-                    .collect();
+                let roles = self.journal.roles_of(&workspace)?.into_iter();
+                if named.is_none() {
+                    let known: Vec<String> = roles.map(|role| role.id).collect();
+                    return Err(reject(format!(
+                        "unknown role {id} in this workspace (its roles: {})",
+                        known.join(", ")
+                    )));
+                }
+                let address = self.workspace_address(&workspace);
+                let known: Vec<String> =
+                    roles.map(|role| format!("{}@{address}", role.id)).collect();
                 return Err(reject(format!(
-                    "unknown role {id} in this workspace (its roles: {})",
+                    "unknown role {id} in workspace {address} (its roles: {})",
                     known.join(", ")
                 )));
+            }
+            if workspace != run_workspace {
+                return Ok(Target::RoleOf {
+                    workspace,
+                    role: id,
+                });
             }
             return Ok(Target::Role(id));
         }
@@ -613,7 +820,9 @@ impl Daemon {
         }
         let workspace = self.workspace_of_run(&message.run_id).unwrap_or_default();
         let now = self.now();
-        let key = (workspace, message.from.clone(), message.to.clone());
+        let (from_workspace, from) = self.role_endpoint(&message.from, &workspace);
+        let (to_workspace, to) = self.role_endpoint(&message.to, &workspace);
+        let key = (from_workspace, from, to_workspace, to);
         let sent = self.sleep.roles.pairs.entry(key).or_default();
         while sent
             .front()
@@ -673,13 +882,19 @@ impl Daemon {
         &mut self,
         message: &OrchestrationMessage,
     ) -> Result<Vec<u64>, DaemonError> {
+        // `MessageSend` refuses these; the daemon's own messages only log.
         let Some(workspace) = self.workspace_of_run(&message.run_id) else {
+            tracing::warn!(message = %message.id, run = %message.run_id.0, "role message not delivered: its run has no workspace");
             return Ok(Vec::new());
         };
         let Some(role) = self.journal.role(&workspace, &message.to)? else {
+            tracing::warn!(message = %message.id, to = %message.to, %workspace, "role message not delivered: no such role in the workspace");
             return Ok(Vec::new());
         };
+        // The same role of another workspace sends as `<id>@<workspace>`
+        // (`role_sender`): only the bare ID is this role itself.
         if message.from == role.id {
+            tracing::warn!(message = %message.id, role = %role.id, "role message not delivered: sent to itself");
             return Ok(Vec::new());
         }
         let pane_id = role_pane_id(&workspace, &role.id);
@@ -693,6 +908,8 @@ impl Daemon {
                 restart: None,
                 sleeping: None,
                 trust_accepted: None,
+                usage_limit: None,
+                account_move: None,
             },
         };
         let mut seqs = self.queue_message(message, &pane)?;
@@ -965,6 +1182,8 @@ impl Daemon {
             skip_permissions: None,
             permission_mode: None,
             allowed_tools: Vec::new(),
+            claude_account: None,
+            claude_fork_from: None,
         };
         // A new conversation: an omp pane's old sessions move aside.
         if let Some(pane) = self.journal.pane(&pane_id)? {
@@ -1218,8 +1437,10 @@ impl Daemon {
     pub(crate) fn stamp_role_caller(&self, header_agent: Option<&str>, command: &mut Command) {
         // Production work is allowed or refused by who asks: any agent.
         if let Some(agent) = header_agent.filter(|agent| !agent.trim().is_empty()) {
-            if let Command::ProdCheckRun { by, .. } | Command::ReleaseProposeSha { by, .. } =
-                command
+            if let Command::ProdCheckRun { by, .. }
+            | Command::ReleaseProposeSha { by, .. }
+            | Command::RunLand { by, .. }
+            | Command::PlanRemoveStage { by, .. } = command
             {
                 if by.as_deref().is_none_or(|by| by.trim().is_empty()) {
                     *by = Some(agent.to_string());
@@ -1236,6 +1457,7 @@ impl Daemon {
             | Command::RunStart { by, .. }
             | Command::RunFork { by, .. }
             | Command::RunSetNotes { by, .. }
+            | Command::PlanSetHandover { by, .. }
             | Command::RoleClaimPlan { by, .. }
             | Command::ReleasePropose { by, .. }
             | Command::ReleaseStatus { by, .. }
@@ -1280,6 +1502,18 @@ impl Daemon {
         role: &Role,
         command: &Command,
     ) -> Result<Vec<u64>, DaemonError> {
+        // A batch archive is told to each plan, as one by one.
+        if let Command::RunsSetArchived { run_ids, archived } = command {
+            let mut seqs = Vec::new();
+            for run_id in run_ids {
+                let one = Command::RunSetArchived {
+                    run_id: run_id.clone(),
+                    archived: *archived,
+                };
+                seqs.extend(self.role_command_done(role, &one)?);
+            }
+            return Ok(seqs);
+        }
         let Some(what) = role_change_text(command) else {
             return Ok(Vec::new());
         };

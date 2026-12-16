@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { UsageMeter } from './UsageMeter';
 import { OwnerChip, SidebarRoles } from './RolesGroup';
 import { paneActivityState, useGroupStatus, usePlanStatus, usePool } from './store';
 import { BOOK_PATH, GEAR_PATH, PAUSE_PATH, RESUME_PATH, connStatus } from './icons';
@@ -22,6 +23,7 @@ import { useNow } from './use-now';
 import { AGENT_STATE_LABEL, planAgentRows, shortElapsed, type AgentRow } from './sidebar-model';
 import './sidebar.css';
 import { Brand } from './Logo';
+import { KeepError, KeepToggle, PinMark, planRowTitle } from './PlanContact';
 
 /** initials for a workspace/run row, e.g. "WF Migration · retry" → "WF" */
 export function initials(title: string): string {
@@ -117,6 +119,7 @@ function PlanItemBody({ run }: { run: RunSummary }) {
   return <>
     <PlanGlyph run={run} status={status} waitTitle={waitTitle} k={k} progress={total ? done / total : 0} />
     <span className="t" data-m={`${k}|title`}>{run.title}</span>
+    {run.kept && <PinMark />}
     <OwnerChip run={run} />
     <span className="plan-progress" title={group ? `${progressTitle} · ${groupBreakdown(group)}` : progressTitle}>
       <PlanSegments done={done} total={total} running={running} failed={failed} k={k} />
@@ -373,6 +376,8 @@ export function Sidebar({ inert = false }: { inert?: boolean } = {}) {
     setWorkspaceName(named?.workspaceName ?? '');
   }, [renamingIn]);
   const [archiveTarget, setArchiveTarget] = useState<{ id: string; archived: boolean } | null>(null);
+  // For the rows' last-contact tooltips.
+  const now = useNow(60_000);
 
   usePlanCycleShortcut();
 
@@ -428,7 +433,7 @@ export function Sidebar({ inert = false }: { inert?: boolean } = {}) {
             <button
               className={'plan-item' + (selected && !home ? ' on' : '') + (archived ? ' archived' : '')}
               aria-current={selected && !home ? 'true' : undefined}
-              title={run.title}
+              title={planRowTitle(run, now)}
               data-mbg={`plan:${run.id}`}
               onClick={() => usePool.getState().selectRun(run.id)}
             >
@@ -465,6 +470,7 @@ export function Sidebar({ inert = false }: { inert?: boolean } = {}) {
                   else state.pausePlan(run.id, { source: 'sidebar' });
                 }}
               >{pausePending[run.id] || inflight[runKey(run.id, 'pause')] ? <Spinner /> : <SideIcon name={run.paused ? 'resume' : 'pause'} />}</button>}
+              {!hiddenWithParent && <KeepToggle run={run} className="ws-archive" />}
               {!hiddenWithParent && <button
                 className="ws-archive"
                 aria-label={`${verb} plan ${run.title}`}
@@ -479,6 +485,7 @@ export function Sidebar({ inert = false }: { inert?: boolean } = {}) {
         {waiting && <p className="plan-note plan-wait-note" title={waitReason(run, runs) ?? undefined}>{waiting}</p>}
         {run.forkedFrom && !archived && <ForkedFrom run={run} variant="note" />}
         <PauseError runId={run.id} source="sidebar" className="pause-error plan-note" />
+        <KeepError runId={run.id} className="plan-note" />
         {archiveError && archiveTarget?.id === run.id && (
           <p className="plan-note" role="alert">
             {archiveError}
@@ -702,6 +709,7 @@ export function Sidebar({ inert = false }: { inert?: boolean } = {}) {
         target={{ workspaceId: workspaceKey(subplanParent.root, subplanParent.id), workspaceName: workspaceLabel(subplanParent.root, subplanParent.title, subplanParent.workspaceName), root: subplanParent.root, parent: subplanParent }}
         onClose={() => setSubplanUnder(null)} />}
 
+      <UsageMeter />
       <div className="sfoot-row">
         <button className="sfoot-ib" aria-label="Settings" title="Settings" onClick={() => usePool.getState().setSettingsOpen(true)}>
           <SideIcon name="settings" />

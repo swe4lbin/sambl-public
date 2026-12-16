@@ -5,6 +5,7 @@ import { capLabel } from './runs-model';
 import { checkPlace } from './checks-model';
 import { parseTime, relativeTime } from './home-model';
 import { usePool } from './store';
+import { checkHostPart } from './private-parts';
 
 /**
  * The top bar's daemon state (v4, docs/mockups/v4/shots/02j-health-popover.png):
@@ -56,7 +57,7 @@ export function DaemonHealth() {
   const startedAt = previousPanes ? parseTime(previousPanes.restarted_at) : undefined;
   const now = Date.now();
   const port = (() => { try { return new URL(daemonBase(), typeof location !== 'undefined' ? location.href : 'http://localhost').port; } catch { return ''; } })();
-  const hostState = !checkHost ? 'none' : checkHost.enabled === false ? 'off' : !checkHost.host_key ? 'not pinned' : 'on';
+  const hostState = !checkHost ? 'none' : checkHost.enabled === false ? 'off' : !checkHostPart?.isPinned(checkHost) ? 'not pinned' : 'on';
   return (
     <span className="sb-daemon-host" ref={hostRef}>
       <button type="button" className={'sb-daemon conn-' + conn + (reconnecting ? ' reconnecting' : '')} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? popId : undefined}

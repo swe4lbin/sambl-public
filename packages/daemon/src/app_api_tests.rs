@@ -1263,3 +1263,126 @@ fn a_coordinator_conversation_reads_its_messages() {
         assert_eq!(status(&head), 404, "{unknown}: {head}");
     }
 }
+
+/// A Coordinator's chat takes files from the phone like a plan's: the
+/// upload for its role run (no Run record) is saved and its image served
+/// back, over the remote listener with the device's token.
+#[test]
+fn a_coordinator_conversation_takes_an_attachment() {
+    let remote = serve_remote("app-coordinator-attachment");
+    let addr = remote.addr;
+    let auth = bearer(&pair(&remote));
+    let run = add_plan(&remote, "run-coord-files", "A plan");
+    let workspace = sambl_wire::workspace_key("C:/work/acme-web", &run);
+    remote
+        .shared
+        .lock()
+        .unwrap()
+        .ensure_coordinator(&workspace)
+        .unwrap();
+    let role_run = crate::role_panes::role_run_id(&workspace, sambl_wire::COORDINATOR_ROLE);
+    let upload = |run: &str| {
+        let (head, body) = send(
+            addr,
+            &format!(
+                "POST /app/attachments?run={run} HTTP/1.1\r\n{HOST}{auth}Content-Type: image/jpeg\r\nX-Sambl-File-Name: shot.jpg\r\n"
+            ),
+            "jpeg-bytes",
+        );
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (head, json)
+    };
+
+    let (head, saved) = upload(&role_run.0);
+    assert_eq!(status(&head), 200, "{head} {saved}");
+    let path = std::path::PathBuf::from(saved["path"].as_str().unwrap());
+    assert!(path.is_absolute(), "{path:?}");
+    let chat_root = remote.shared.lock().unwrap().chat_files_root();
+    assert_eq!(
+        path.parent().unwrap(),
+        chat_root.join(crate::scratch::owner_dir(&role_run.0))
+    );
+    let url = saved["url"].as_str().unwrap().to_owned();
+    assert_eq!(url, format!("/app/attachments/{}/shot.jpg", role_run.0));
+    let (head, body) = get(addr, &url, &auth);
+    assert_eq!(status(&head), 200, "{head}");
+    assert!(head.contains("Content-Type: image/jpeg"), "{head}");
+    assert_eq!(body, b"jpeg-bytes");
+
+    // A role-looking id of no role: still no conversation.
+    let (head, refused) = upload("role-coordinator-00000000");
+    assert_eq!(status(&head), 404, "{head} {refused}");
+    let _ = std::fs::remove_dir_all(&chat_root);
+}
+
+/// `/app/plans` carries the slim usage off the lock: the readings, and at
+/// most `USAGE_PLANS_MAX` plan shares per account, largest first.
+#[test]
+fn plans_carry_the_slim_usage_bounded() {
+    use crate::usage::{Limits, Reading, SessionOwner, SessionSpend, Spend, View};
+    let remote = serve_remote("app-api-usage");
+    let token = pair(&remote);
+    let auth = bearer(&token);
+    let plans = get_json(remote.addr, "/app/plans", &auth);
+    assert!(plans.get("usage").is_none(), "no reading yet: {plans}");
+    let now = {
+        let daemon = remote.shared.lock().unwrap();
+        daemon.now()
+    };
+    let sessions = (0..12u64)
+        .map(|i| SessionSpend {
+            session: format!("s{i}"),
+            owner: Some(SessionOwner {
+                session: format!("s{i}"),
+                run_id: format!("run-{i}"),
+                pane_id: format!("pane-{i}"),
+                role: "worker".into(),
+                agent_id: format!("agent-{i}"),
+                at: 1,
+                ..SessionOwner::default()
+            }),
+            folder: None,
+            windows: [
+                Spend {
+                    tokens: sambl_harness_claude::usage::Tokens {
+                        input: 100 + i,
+                        ..Default::default()
+                    },
+                    usd: None,
+                },
+                Spend::default(),
+                Spend::default(),
+            ],
+        })
+        .collect();
+    {
+        let mut daemon = remote.shared.lock().unwrap();
+        let account = daemon.usage_account();
+        daemon.set_usage_views(vec![View {
+            account,
+            limits: Limits {
+                five_hour: Some(Reading {
+                    used_percentage: 42.0,
+                    resets_at_ms: now + 3_600_000,
+                    observed_at_ms: now - 60_000,
+                    agent_id: "agent-1".into(),
+                }),
+                seven_day: None,
+            },
+            since: [now - 5 * 3_600_000, now - 7 * 86_400_000],
+            scanned_at: Some(now),
+            sessions,
+            ..View::default()
+        }]);
+    }
+    let plans = get_json(remote.addr, "/app/plans", &auth);
+    let account = &plans["usage"]["accounts"][0];
+    assert_eq!(account["limits"]["five_hour"]["used_percentage"], 42.0);
+    assert!(
+        account["limits"]["seven_day"].is_null(),
+        "unknown, never 0%"
+    );
+    let shares = account["plans_five_hour"].as_array().unwrap();
+    assert_eq!(shares.len(), crate::app_api::USAGE_PLANS_MAX);
+    assert_eq!(shares[0]["run_id"], "run-11", "largest share first");
+}

@@ -4,6 +4,8 @@
 //! macOS/Linux: forkpty + process groups + unix socket + app-support dir.
 //! Real PTY backends land after the spine; the trait boundary is now.
 
+// Private build only: build.rs sets the cfg when src/autostart.rs is in the tree.
+#[cfg(sambl_autostart)]
 pub mod autostart;
 pub mod awake;
 #[cfg(windows)]
@@ -12,16 +14,19 @@ pub mod daemon_log;
 pub mod disk;
 pub mod dump;
 pub mod elevation;
+pub mod git;
 pub mod health;
 pub mod job;
 pub mod kill;
 pub mod lock;
 pub mod memory;
+pub mod pagefile;
 pub mod pipe;
 pub mod pty;
 pub mod scratch;
 pub mod supervise;
 pub mod token;
+pub mod token_leak;
 pub use portable_pty::{Child as PtyChild, MasterPty as PtyMaster};
 
 use std::path::PathBuf;

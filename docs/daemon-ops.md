@@ -15,7 +15,7 @@ restarted and logged:
 | the desktop window (`sambl-shell`) | the same for `--project . --port 4499`, unless `GET /health` says sambld already serves the port |
 | `scripts/restart-sambl.cmd` | rebuilds the UI and the release binaries, stops the window and daemon, `sambl daemon start`, opens the window |
 | `sambl daemon restart --yes` | that script, also from inside a Sambl pane (see "Restarting from a pane") |
-| at sign-in, after `sambl daemon autostart on` | `sambl daemon start` (see "Start at sign-in") |
+| at sign-in, after `sambl daemon autostart on` (private build) | `sambl daemon start` (see "Start at sign-in") |
 
 `sambld serve-http` by hand is for tests and debugging only: nothing
 restarts it and its log is its own stderr. On 2026-09-30 the PC
@@ -268,6 +268,63 @@ fast-fail) with subcode 7 (`FAST_FAIL_FATAL_APP_EXIT`). To find one:
 
 The `pid` in the start line matches the event and the dump.
 
+### Emergency reserve and low-memory mode
+
+Since run-392877 (stage 5 of `docs/investigations/oom-2026-12-04.md`) the
+serving daemon holds a **64 MiB emergency reserve** of commit, taken at
+start (`packages/daemon/src/reserve.rs`, sambld's global allocator; the
+supervisor holds none). When an allocation fails, the reserve is freed and
+the allocation tried once more, so the daemon goes on instead of aborting.
+The log then says `an allocation failed and was retried with the emergency
+memory reserve` with the size and thread. Once free commit is above the
+daemon floor (`commit_floor_mb`) plus the reserve, the maintenance thread
+takes the reserve back (`the emergency memory reserve is held again`). Only
+when the retry fails too does it abort as before, after the line
+`memory allocation of N bytes failed (reserve already used)`.
+
+**Low-memory mode** is on while free commit is below half the daemon floor,
+or while the reserve is spent. It is logged when it starts (`low-memory mode
+on`) and ends (`low-memory mode off`). While it is on:
+
+- full snapshots (`/cmd` Snapshot, `GET /snapshot?full=1`) and `MessageList`
+  without a limit get `503` with `Retry-After: 5`. The CLI says the daemon is
+  low on memory and asks again until its `/cmd` patience runs out (five
+  minutes, `SAMBL_CMD_PATIENCE_SECS`). The recent `GET /snapshot`, lean
+  snapshots and every change still answer;
+- the maintenance thread skips what can wait: disk sizing, the knowledge
+  origin sync, land previews and release states;
+- wakes and heavy work already wait on the floors (see "Heavy jobs and
+  memory-aware dispatch").
+
+There is no setting: the reserve size, the half-floor threshold and the
+5 s `Retry-After` are constants. With `commit_floor_mb` set to `0`, only a
+spent reserve turns the mode on.
+
+### Kernel token leak
+
+Child processes started by Git for Windows' launcher (`cmd\git.exe`) or by
+an MSYS program (Git Bash) leave an access token behind in the Windows
+kernel's paged pool (pool tag `Toke`, with companions `SeAt`, `SeTd`,
+`SeDt`), and only a restart of Windows frees them. On 2026-12-04 two million
+of them held 5-6 GiB of commit and the daemon ran out of memory
+(`docs/investigations/oom-2026-12-04.md`). Every 5 minutes of awake time
+the maintenance thread reads the counters outside the daemon lock
+(`NtQuerySystemInformation` class 22, no admin needed;
+`sambl_natives::token_leak`) and keeps the reading. The count and the
+paged pool it holds (tokens plus companions, about 2.8 KB a token) show in
+`sambl daemon status` (`token leak` line, read by the CLI itself, so also
+while the daemon is down), in `sambl settings` (`kernel token leak`) and in
+the Settings window's memory line. Past `token_leak_warn_tokens` (default
+1,500,000; 0 = off; `sambl settings --token-leak-warn-tokens`) the daemon
+raises one `token-leak` brief for the user, "Windows kernel memory is
+leaking (N tokens, ~X GiB): reboot soon". It does not raise another until
+the count grows 500,000 past the last warning (the new brief replaces an
+open old one) or falls below the threshold, which means Windows restarted:
+that also withdraws an open brief. The count it last warned at is kept in
+`journal_meta` (`token_leak_warned`), so restarting the daemon does not
+warn again. Test daemons read no counters; they read
+`SAMBL_TEST_LEAKED_TOKENS` when it is set.
+
 ## Pane memory limit
 
 On 2026-09-28 a worker's `npx ng test` (Karma + webpack) grew one
@@ -301,6 +358,69 @@ pane's process tree gets a commit cap:
   that process (`IsProcessInJob`) and reports it like a cap hit, saying it
   was the shared budget. A setup command's budget hit is only logged (its
   failure says enough).
+- **Commit floor** (since run-392877, after four daemon aborts on
+  2026-12-04 at zero free commit; docs/investigations/oom-2026-12-04.md):
+  the budget's limit follows the machine every 2 s, so its trees never take
+  the last `commit_floor_mb` of free commit (the daemon floor). That is
+  left to the daemon, its Git children and the rest of the machine. Before
+  run-392877 the headroom was the dispatch reserve, at least 1 GiB, so
+  lowering the reserve also lowered the daemon's protection; the two are
+  separate now. Inside the budget, processes fall into two tiers:
+  - **agents**: the pane's root process (the agent CLI), and shells, consoles
+    and small tools anywhere in the tree (bash, sh, cmd, powershell, conhost,
+    OpenConsole, git and `git-*`, ssh, tasklist, where, reg, coreutils such
+    as ls, cat, grep, sed) and `sambl.exe`
+    (`sambl_natives::memory::LIGHT_IMAGES`). They may use commit down to the
+    daemon floor.
+  - **heavy work**: everything else in a pane tree (cargo, rustc, node, npm,
+    ng, vitest, docker, python, ...), and every check and setup command.
+    Heavy work stops at the heavy floor: the daemon floor plus
+    `agent_commit_reserve_mb`.
+
+  Every pane gets a heavy tier at launch, its heavy job. The memory watch
+  reads each new process of the pane (`JOB_OBJECT_MSG_NEW_PROCESS`) and
+  moves a heavy one into a new, empty job of the tier
+  (`AssignProcessToJobObject`); Windows nests that job inside the job the
+  process sits in, so the pane's cap and the budget still count it, and
+  the heavy process's children start in it (a heavy child of a heavy
+  process is not moved again). A process is moved milliseconds after it
+  starts; one that exits first is skipped. A new job per heavy process,
+  because cargo puts itself in a job of its own early in `main`: when it
+  got there before the watch, one shared heavy job would nest inside
+  cargo's job for good, and the pane's later heavy processes would join
+  cargo's job along with it (and a cargo racing a busy heavy job could
+  not be moved at all). A job that ran empty goes at the next resize. The tier
+  counts as one heavy job when the limits are split below: each of its
+  jobs may grow by what the tier has left below its limit (at least
+  64 MiB), and so may a job made before the next resize. If a move still
+  fails, that process stays in the agent tier, and the daemon logs once per
+  pane "a heavy process of this pane could not move into its heavy job". A
+  `sambl.exe` started by a heavy process (an npm script) stays in its heavy
+  job.
+  Checks and setup commands are heavy jobs of their own. On every resize
+  (every 2 s, and whenever a check or setup command starts or ends) each
+  heavy job keeps what it commits, and the free commit above the heavy
+  floor is split evenly between the heavy jobs that commit something plus
+  one share the idle ones each may take (so a command starting in an idle
+  pane has room at once). A job never goes below 64 MiB nor above its own
+  cap (a check's and a setup command's worker cap). With memory unknown, or
+  both floors at 0, heavy jobs keep only their caps. A heavy job's hit tells
+  the agent the machine is near its commit floor, and to run the command
+  through `sambl check run`, which waits for memory, or later; the
+  `memory-limit` attention item says "the N MiB limit on heavy work of
+  attempt-7: the machine is near its commit floor". A check whose command
+  is refused below its own cap says its limit was lowered for the floor.
+  Settings > "Commit kept for the daemon" (`commit_floor_mb`, default 1536
+  MiB, at most a sixteenth of the commit limit when unset; 0 = no daemon
+  floor, the budget is only its cap, as before 2026-11-30, not
+  recommended) and "Commit heavy work leaves to agents"
+  (`agent_commit_reserve_mb`, default 512 MiB plus 128 MiB per live pane,
+  at most 2048 MiB and a sixteenth of the commit limit; 0 = heavy work may
+  use commit down to the daemon floor); `sambl settings --commit-floor-mb
+  <n|auto> --agent-commit-reserve-mb <n|auto>`. With 10 live panes the
+  defaults stop heavy work at 3.25 GiB free and agents at 1.5 GiB. The
+  snapshot's `memory` carries both in effect (`commit_floor`,
+  `agent_commit_reserve`), and Settings shows them under the caps.
 - **The settings**: Settings > "Memory limit per pane" (`memory_limit_mb` in
   `GlobalSettings`, in MiB; unset = the default above, 0 = no limit),
   "Memory limit per worker" (`worker_memory_limit_mb`) and "Memory budget
@@ -325,7 +445,11 @@ pane's process tree gets a commit cap:
     command exceeded the memory limit and to run a narrower one (one test
     file or project, no watch mode or coverage, fewer workers). The message
     is typed into agent CLI panes only: a plain terminal would run it as a
-    command.
+    command. At most one per pane every 10 minutes, and none when the
+    pane's agent is no longer running (it died or is being woken): the
+    attention item still records each hit and says the agent was not told
+    (run-392877; on 2026-12-04, 424 of 1003 queued messages were notices to
+    dead or waking panes). A constant, not a setting.
   - fails and kills nothing. The attempt goes on and the agent decides what
     to do next. Each process is reported once.
 - **No kill-on-close**: closing the job handle, or the daemon dying, leaves
@@ -354,9 +478,9 @@ pane's process tree gets a commit cap:
   new trees, which join the reopened job like any other.
 - **The start log** shows the free commit, the caps, and what the budget
   job held when it was opened:
-  `sambld: memory ram=13.9 GiB commit_limit=40.7 GiB commit_free=22.3 GiB pane_limit=13.9 GiB worker_limit=10.2 GiB budget=30.5 GiB budget_job=reopened (3 processes, 2.1 GiB committed)`
-  (`budget_job=new` when nothing was left behind). The daemon reserves
-  nothing for itself.
+  `sambld: memory ram=13.9 GiB commit_limit=40.7 GiB commit_free=22.3 GiB pane_limit=13.9 GiB worker_limit=10.2 GiB budget=30.5 GiB commit_floor=1.5 GiB agent_reserve=512 MiB budget_job=reopened (3 processes, 2.1 GiB committed)`
+  (`budget_job=new` when nothing was left behind). The daemon keeps no
+  memory of its own in reserve: the commit floor above keeps it free.
 - **macOS and Linux**: not capped. A per-pane cgroup needs systemd
   delegation, which a user daemon cannot count on, so the setting is
   Windows-only. `pane_limit` in the start log is then just the computed
@@ -365,20 +489,36 @@ pane's process tree gets a commit cap:
 ## Heavy jobs and memory-aware dispatch
 
 Caps and the budget refuse an allocation once memory is short; they do not
-stop Sambl from starting more work than fits. Two rules keep it from doing
-so (`memory.rs`, `checks.rs`):
+stop Sambl from starting more work than fits. Heavy work (worker starts,
+checks run on this PC, Verify plan checks included, and setup commands)
+therefore waits for memory in its queue instead of failing half-way, by one
+admission rule (`memory::admit`, run-392877 stage 3, pure over fake
+readings): it starts when the free commit covers its **floor** plus its
+**estimate** (and the available RAM half the floor). Short, it waits,
+"waiting: memory, X free, Y needed (F heavy floor + E for a check)", and
+starts by itself once that is free. With nothing of Sambl running that
+could free memory it starts anyway (logged), but only while at least 1 GiB
+(or its estimate, when smaller) is free above its floor; below that it
+waits, and the `memory-wait` brief below covers a wait that never ends.
+Checks and setup commands are stricter (`memory::admit_heavy`, run-405641):
+they never start anyway short of commit, only short of RAM, because a
+heavy job started under its estimate is refused memory at once
+(check-405578 on 2026-12-06 started anyway three times with 4.5-5.0 GiB
+free for 7.7 GiB needed, at limits of 1.06 GiB down to 777 MiB).
 
 - **Memory-aware dispatch**: before a queued stage's worker is started (its
   checkout prepared, its setup commands run), dispatch reads the free memory:
   the free commit (`GlobalMemoryStatusEx`; `/proc` figures elsewhere), and no
   more than the room left in the budget (the budget job's current commit).
-  Below the reserve plus what a worker needs, the stage stays queued behind
-  its attempt with "Waiting for memory, 3.1 GiB free, 12.0 GiB needed (2.0
-  GiB reserve + 10.0 GiB for a worker)"; `sambl plan status` shows
+  Its floor is the reserve, or the heavy floor (see "Commit floor" under
+  "Pane memory limit") when that is more. Below the floor plus what a
+  worker needs, the stage stays queued behind its attempt with "Waiting for
+  memory, 3.1 GiB free, 12.0 GiB needed (2.0 GiB reserve + 10.0 GiB for a
+  worker)" (or "... heavy floor + ..."); `sambl plan status` shows
   "waiting: memory, ..." and the plan's pipeline shows it. The maintenance
   thread dispatches it again once a worker fits (the reason keeps the
   figures of the first look). With no worker or check of Sambl running it
-  starts anyway (logged): nothing Sambl does would free memory. Settings:
+  starts anyway (logged) while 1 GiB is free above the floor. Settings:
   "Memory kept free when starting a worker" (`dispatch_memory_reserve_mb`,
   default 2048 MiB, 0 = off; Plan settings override it per plan, `sambl plan
   settings --dispatch-memory-reserve-mb`) and "Memory a starting worker
@@ -386,6 +526,144 @@ so (`memory.rs`, `checks.rs`):
   memory cap: heavy commands run one at a time as checks, so a worker
   rarely uses its cap). Available RAM only has to stay above half the
   reserve (1 GiB by default): Windows pages, commit is the real limit.
+  The reserve no longer sets the budget's headroom (run-392877): that is
+  the commit floor ("Pane memory limit").
+- **Checks and setup commands wait for memory**: a check about to run its
+  commands here (with a heavy-job slot free) and a worker's `sambl worker
+  repo add` setup command wait, queued, until the free commit above the
+  heavy floor covers their estimate: "waiting: memory, 3.0 GiB free, 6.0 GiB
+  needed (2.0 GiB heavy floor + 4.0 GiB for a check); it starts by itself
+  once that is free" (in the check's `waiting_for`, its log and `sambl check
+  run`'s output; `repo add` answers it and asks again). A worker's own setup
+  commands run after dispatch admitted the worker.
+- **Never under the expected peak**: the limit a heavy job starts with is
+  its share of the commit above the heavy floor, split with the heavy jobs
+  that commit something now (see "Checks and setup commands are heavy
+  jobs" below). So the free commit must cover the floor plus the estimate
+  once for the new job and once for each busy one: "... 7.0 GiB needed (3.0
+  GiB heavy floor + 2.0 GiB for a check command each for it and 1 busy
+  heavy job)".
+- **Each command waits, not only the check**: the slot is given with memory
+  for the check's heaviest command, and its first command here starts at
+  once. Every later command here (and the first one after a stretch on the
+  check host) asks the daemon first (`Daemon::answer_memory_asks`) with its
+  own estimate and waits while it does not fit, lending its heavy-job slot
+  meanwhile (see "Backfill and the reserve" below): the check log says
+  "# waiting: memory, X free, Y needed (...)", the check's `waiting_for`
+  shows it until the command starts, and the log ends the
+  wait with "# memory free for long enough after N s: starting".
+- **Free for long enough (settle)**: a check or setup command that was held
+  starts only once the free commit covered what it needs for 20 s without a
+  break (`memory::MEMORY_SETTLE`, awake time; a dip starts the count
+  again): "...; free for 5 s of the 20 s it must stay free before it
+  starts". A reading taken right after a process was refused memory shows
+  that process's commit free for a moment; on 2026-12-06 checks re-admitted
+  "after 0 s" that way failed again within seconds (check-405574,
+  check-405578). A start that fits at its first look still starts at once.
+- **Memory wait limit**: a check's memory waits between commands count
+  together against its time limit (awake time; they are not run time).
+  When they reach it, the waiting command is not run and the check fails
+  for the environment: "not run: not enough memory on this PC (the
+  machine's, not the code's): waited 360 min for memory before this
+  command, as long as the check's time limit; last waiting: memory, ...".
+  A check still queued for its first slot keeps waiting as before (the
+  `memory-wait` brief covers that).
+- **Light commands**: a command expected to commit at most 1 GiB
+  (`memory::LIGHT_COMMAND_PEAK`) is light: by its known peak when its
+  history has one, else by its kind (`cargo fmt` 512 MiB, a plain `node`
+  script or `node --test` 768 MiB; cargo builds, checks, tests and lints,
+  other node tooling, e2e or verify scripts and commands of no known kind
+  are heavy). A test command the workspace marks `[sambl light]` is light
+  too, whatever its kind (see "Light commands take no slot" below): its
+  estimate is its known peak's, else at most 1 GiB (`Daemon::step_light`).
+  A light command waits only for the commit floor
+  (`commit_floor_mb`, not the heavy floor that adds the agents' reserve)
+  plus its own estimate, shares nothing with the heavy jobs, and settles
+  the same way: "waiting: memory, 1.0 GiB free, 1.8 GiB needed (1.5 GiB
+  commit floor + 256 MiB for a light check)". A check made of light
+  commands only, all run here, is light: it takes no heavy-job slot (it
+  neither waits for one nor holds one), its job keeps its cap instead of a
+  heavy share, and its log says "# memory free: starting (light commands
+  only, no heavy-job slot)". A light command of a heavy check asks with
+  the light rule, and its job keeps its cap while it runs. On 2026-12-07
+  `cargo fmt --check` and the leak gate waited for a 5.2 GiB heavy floor
+  with 3.6 GiB free (message-410476). The `check_memory_estimate_mb`
+  setting is for heavy work: it does not raise a light command's estimate
+  (at 0 nothing waits).
+- **Estimates come from history**: each check command run here records its
+  tree's peak commit (`PeakJobMemoryUsed` of the command's own job) in its
+  step result (`CheckStepResult::peak_commit`), each setup command in its
+  record (`AttemptSetup::peak_commit`). A check's estimate is its heaviest
+  command's: the most the same command text committed in its workspace in
+  its last 5 runs, times 1.25, at least 256 MiB and at most the check's
+  memory cap; with no history the command's kind decides
+  (`memory::kind_default`): 3 GiB for a cargo build, check, test, clippy,
+  run or doc, 512 MiB for other cargo commands (`cargo fmt`), 768 MiB for
+  a plain node script or `node --test`, 2 GiB for other node tooling (npm,
+  pnpm, npx, yarn, vitest, jest, ng, tsc) and node e2e or verify scripts,
+  the heaviest part of a chained command; otherwise 2 GiB (4 GiB for a final
+  verification). A command the machine refused memory records no peak: its
+  peak was cut short and would lower the next estimate.
+  Check peaks are read back from the journal at startup; setup peaks only
+  count from the daemon's start. Setting "Memory a check or setup command
+  needs" (`check_memory_estimate_mb`; unset = from history as above, a value
+  = that for every heavy command, 0 = checks and setup commands never wait
+  for memory; `sambl settings --check-memory-estimate-mb`).
+- **A check that ran out of memory through the machine is retried**: when
+  a command fails here and one of the check's processes was refused memory
+  while the free commit was under the heavy floor (as read with the hit),
+  or at a limit lowered below the check's cap for the floor, or by the
+  budget (`memory::env_oom`), the check waits for memory (lending its slot
+  meanwhile) and runs that command again (`Daemon::answer_oom_asks`). The retry needs
+  at least the limit it was refused at plus a quarter
+  (`memory::retry_estimate`; its estimate when that is more), and it is
+  held for its settle time however free memory looks right after the kill:
+  20 s before the first retry, doubled for each later one
+  (`memory::retry_settle`). Its log says "a process was refused memory
+  while the machine was near its commit floor, so this check waits until
+  the free commit covers the heavy floor plus 1.7 GiB for this command,
+  long enough to hold, and runs it again (retry 1 of 2)", then the wait
+  and "# running it again". A command is retried once, a check at most
+  twice (`MAX_OOM_RETRIES`). Refused memory the same way again, or out of
+  retries, the check fails for the environment with the numbers, not in a
+  loop: "not enough memory on this PC (the machine's, not the code's):
+  `rustc.exe` was refused memory at its 777 MiB limit (peak commit 688
+  MiB) with 4.8 GiB commit free; heavy work keeps 3.5 GiB free; it ran 2
+  times, after waiting for free memory before each retry"
+  (`memory::env_failure`, in the step's detail and the check's
+  `memory_limit_hit`). A hit at the check's own cap with memory free is the
+  code's: it fails as before.
+- **One brief, late**: once any heavy item (a check, a setup command, a
+  worker's start) has waited for memory for `memory_wait_brief_minutes`
+  (default 45, awake time; 0 = never brief) without a break, the daemon
+  raises one `memory-wait` brief for all plans, to the user: what waits and
+  since when, the free commit and the floors, the agent panes by commit with
+  their idle minutes, the five biggest processes outside Sambl, and the
+  kernel's paged pool when it holds more than 4 GiB ("a restart of Windows
+  frees about X"). **Sleep idle panes now** puts every pane idle 5 minutes
+  or more to sleep (never a running worker, never a keep-awake role; they
+  wake on their next message); **Keep waiting** (or dismissing it) asks
+  again only after one more period. It is withdrawn by itself once nothing
+  waits. A held start nobody looks at again for 3 minutes (a setup whose
+  CLI gave up) stops counting. `sambl settings --memory-wait-brief-minutes`.
+- **Queued wakes wait for memory**: a pane wake from the queue (after a
+  restart, for messages, a retry) starts only while the free commit (no
+  more than the room left in the budget) covers the daemon floor plus
+  768 MiB (`AGENT_START_COMMIT`: claude.exe peaked at 500-760 MiB) for it
+  and for each agent still starting (`memory::wake_allowed`), so a restart
+  resumes panes one at a time into a short machine instead of all at once.
+  Short, the queue waits, held as "the wake of pane ... (and N more)"
+  with "waiting: memory, X free, Y needed (F daemon floor + S for an agent
+  start)" in the log and the `memory-wait` brief. A wake the user asks for
+  (Wake, `sambl pane wake`) starts at once. A queued wake that fails is
+  tried again after 1, 2, 5, then 10 minutes, at most 6 tries, then a
+  `pane-wake-failed` attention item; a start refused for commit
+  (`0xC000012D`) waits for memory and uses up no try. All constants, no
+  settings.
+- **Checks and setup commands are heavy jobs**: their job's limit is their
+  share of the commit above the heavy floor, re-computed every 2 s and
+  whenever one starts or ends (see "Commit floor" under "Pane memory
+  limit"), at most their worker cap.
 - **One heavy job at a time**: every check (`sambl check run`, its
   `--final` and `--commands` forms, Verify plan, after landing) takes a
   heavy-job slot before its commands run; Settings > "Heavy jobs at once"
@@ -396,18 +674,157 @@ so (`memory.rs`, `checks.rs`):
   served. `sambl check run` prints `[check-13] queued: waiting for ...` and
   blocks on; `sambl plan status` shows the stage "check check-13 waits for
   the heavy-job slot held by ..."; the plan's Checks list shows it as
-  Queued. Its time limit starts when it runs. A running check gives its
-  slot up between two commands while another check waits, and queues again
-  at the back (its log says `N/M commands done; ... gives its slot up`), so
-  a short check never waits out a whole suite; while it waits it shows
-  `waiting_for` again and its time limit stands still. The slot is freed
+  Queued. Its time limit starts when it runs. A started check keeps its
+  slot from its first command to its last (unless it lends it while its
+  next command waits for memory, below), so a started check finishes before
+  a new one starts (until 2026-12-04 it gave the slot up
+  after every command while another waited: booking's check-370960 waited
+  56 min for 17 min of work). Only when its next command runs in the other
+  place (here or on the check host) does it give its slot up and queue
+  there, ahead of every check that has not started (its log says `N/M
+  commands done; the next one runs ...: queueing for a ... slot, ahead of
+  checks that have not started`); while it waits it shows `waiting_for`
+  again and its time limit stands still. The slot is freed
   when the check exits, when its attempt ends (the running command is stopped; a
   waiting check ends as cancelled without running) and on a daemon restart
   (slots live in memory only; running and waiting checks end as
   interrupted). Workers are told to run heavy commands (ng test, full
   builds, a full cargo test, e2e scripts) through `sambl check run`, not in
   their own shell. `packages/ui/scripts/verify-heavy-jobs-e2e.mjs` checks
-  three fake workers' heavy commands never overlap.
+  three fake workers' heavy commands never overlap, and that a fmt-only
+  light check finishes while a long check holds the slot.
+- **Light commands take no slot**: a command is light by its expected
+  peak (above, "Light commands") or because the workspace marks it: a test
+  command marked light (`[sambl light] cargo fmt --all -- --check`, also
+  with `inputs=` and limits in the same annotation; a `--commands` text
+  takes the mark of the entry that lists the same bare command, or its
+  own) is short and of little memory whatever its kind says. A check whose
+  every command that runs is light and runs on this PC (after reuse: a
+  check whose heavy commands are all unchanged since an earlier pass
+  counts too) is a light check: it queues in the light pool
+  (`checks::Pool::Light`), takes no heavy-job slot and starts at once while
+  another check holds the slot or waits for memory. It still goes through
+  the memory admission above, at the commit floor, each light check on its
+  own memory (not in turn): "waiting: memory, 2.0 GiB free, 2.5 GiB needed
+  (1.5 GiB commit floor + 1.0 GiB for a light check); it starts by itself
+  once that is free". For the backfill and the reserve below it is outside
+  the slot queue: it never passes or is passed by a heavy check, but a
+  held reserve stops new light checks too (see "The reserve"). Its job
+  keeps its cap (no heavy share), and a running light check counts as
+  running for "nothing of Sambl runs that could free memory". The check's
+  `no_slot` says why ("its 2 commands that run are all light ([sambl
+  light]): it takes no heavy-job slot and only waits for memory"; "(expected
+  to commit at most 1.0 GiB)" when its history or kind made it light):
+  first in its log, as `light: ...` in `sambl check run`/`check status`, as
+  "Light: ..." in the Checks view. A check that mixes light and heavy
+  commands here, or runs a setup step here that is not light by its peak,
+  takes the slot as a whole, as before: its order stays, and a started
+  check never gives its slot up for a light command. With a check host (a
+  workspace's override keeps some commands here, the rest go there), what
+  counts is the commands that run here: when those are all light, they run
+  in the light pool (no heavy-job slot, still memory admission) and the
+  others run on the host in its remote slot, as before ("its one command
+  that runs here is light ([sambl light]): here it takes no heavy-job slot
+  and only waits for memory; the other 3 run on the check host in its
+  slot"); coming back from the host such a started check carries on at
+  once and its next command asks for its memory like any started check. A
+  light command placed on the host runs there in the remote slot. A remote
+  command that runs here after a fallback (host down) is not light, mark
+  or not: the check queues for the heavy-job slot before it, and with the
+  host already known down when the check is placed, the check takes the
+  slot as a whole from the start. Only daemons from run-397822 on know the
+  mark; an older daemon refuses or skips a command that has it (unknown
+  key).
+
+### Backfill and the reserve
+
+A check that waits for memory here does not hold up the checks behind it
+(run-405641; on 2026-12-06 check-409289 waited 94 min for 5.3 GiB with
+5.1 GiB free, holding the only slot, and a 3-minute mockup render of
+another workspace waited behind it 75+ min). `Daemon::grant_slots` and
+`checks::queue_turns`:
+
+- **Backfill**: while the first check of this PC's queue waits for memory
+  (its heavy floor plus expected peak do not fit), a later check whose own
+  need fits the free commit now, with a heavy-job slot free, starts ahead
+  of it. Its log says "# heavy-job slot free: starting ahead of check-12,
+  which waits for memory (this check fits now)". Checks that do not fit
+  keep their order and wait for their own memory; once memory frees, the
+  first in line is asked first. Each pass counts against the free slots,
+  so with `max_heavy_jobs` above 1 more checks may pass, never more than
+  the free slots.
+- **A started check lends its slot**: when the next command of a running
+  check waits for memory (a later command, or a retry after the machine
+  refused it memory), it lends its slot: it goes first in the queue
+  (`Queued::Lent`), a check that fits may run in the slot meanwhile, and
+  its log says "# its next command waits for memory: it lends its
+  heavy-job slot meanwhile ...". Once its memory fits it waits for the next
+  slot, ahead of every check that has not started, and carries on.
+- **The reserve**: once the first check waiting for memory has waited
+  `check_reserve_minutes` (default 20, awake time; `sambl settings
+  --check-reserve-minutes`), it holds the reserve: no new check passes it,
+  light checks included (they take no slot, but their memory would come out
+  of what it waits for), so memory frees up for it; checks already started
+  run on, light ones and a light check coming back from the check host
+  included. Its waiting reason says so: "waiting: memory, 5.1 GiB free,
+  5.3 GiB needed (3.3 GiB heavy floor + 2.0 GiB for a check); it starts by
+  itself once that is free; reserved since 18:57 UTC, no new checks pass
+  it". It ends when that check starts (or ends). 0 = the reserve holds at
+  once: no check ever passes one that waits for memory.
+- **Every queued check says what it waits for** (`waiting_for`, the check
+  log, `sambl check status`): memory for itself ("waiting: memory, X free,
+  Y needed (...)"), a slot ("the heavy-job slot of this PC (max_heavy_jobs
+  1) is in use (check-12: ...)"), or the reserve ("waiting: the reserve of
+  check-12, which waits for memory: reserved since 18:57 UTC, no new check
+  passes it until it starts"). The check waiting for memory keeps its
+  memory reason while a check that passed it holds the slot.
+
+### Page file growth
+
+The commit limit is the RAM plus the page files *as they are now*. A
+system-managed page file (Windows' default, `AutomaticManagedPagefile`;
+`PagingFiles` = `?:\pagefile.sys`) grows on demand once commit passes 90 %
+of that limit, so the limit moves: on the PC of run-405641 it was 27.7 GiB
+on 2026-12-08 and 34-38 GiB on earlier days. Gates that counted the limit
+alone held checks and workers, and kept the pane budget at 8.8-14 GiB, while
+Windows would still have backed them. So every memory gate but the wakes
+counts the growth too (`packages/daemon/src/pagefile.rs`, run-405641):
+
+- **Headroom** = (commit limit - commit total) + growth room. The growth
+  room is what each page file can still grow: up to its maximum (the
+  memory manager's own, `SystemPageFileInformationEx`; else a custom
+  size's maximum, or for a system-managed file Windows' managed maximum, 3
+  x RAM or 4 GB, whichever is larger, at most an eighth of its volume), and
+  never into the last `pagefile_disk_margin_mb` of its volume (default
+  10240 MiB; `sambl settings --pagefile-disk-margin-mb`). A fixed-size page
+  file (initial = maximum) adds nothing. A failed read adds nothing.
+- **What counts it**: check and setup-command admission (`admit_heavy`), a
+  worker's start (dispatch reserve, `admit`), the heavy jobs' shares
+  (`heavy_limits`) and the shared pane budget (`budget_limit_now`; its
+  default cap is three quarters of the commit limit plus the growth room).
+  Queued wakes do not: they keep to the commit free now.
+- **Hard floor**: the growth counts only while the commit really free now
+  is at least the daemon floor (`commit_floor_mb`, at least 1 GiB). Below
+  it a true shortage refuses as before: checks and workers wait, the
+  budget closes down to what its trees commit, and low-memory mode and the
+  emergency reserve read the real free commit only.
+- **Read off the lock**: the page files (a kernel query, the `PagingFiles`
+  registry value, the free space of their volume) are read on a
+  `pagefile-read` thread about once a minute; the gates use the last
+  reading. None yet, a failed read or one older than 5 minutes gives no
+  growth.
+- **Shown**: waiting reasons say both, "waiting: memory, 2.5 GiB free now,
+  26.8 GiB more as the pagefile grows (disk 36.8 GiB free), 6.0 GiB needed
+  (...)"; with no growth counted they read as before. The startup memory
+  line and every held-start or budget log line add `pagefile_growth=...
+  pagefile_disk_free=...`, and the `memory-wait` brief adds it to "Free
+  commit". Test daemons count no growth unless a test sets a reading.
+
+Seen on 2026-12-10 (read only): `AutomaticManagedPagefile` true,
+`C:\pagefile.sys` allocated 13.9 GiB (14188 MB, 521 MB in use), memory
+manager maximum 42.0 GiB (3 x 14.0 GiB RAM; the volume's eighth is 119
+GiB), C: 36.8 GiB free of 952.6 GiB, commit limit 27.7 GiB: 26.8 GiB of
+growth room with the 10 GiB margin.
 
 ## Stalled workers
 
@@ -483,6 +900,283 @@ counts, because the agent echoes and usually answers it. A quiet command
 that uses little CPU (waiting on the network) is stalled after N minutes,
 which is the point. Off Windows there is no CPU signal.
 
+## Usage limits
+
+A Claude Code turn refused for the account's usage limit fires the
+`StopFailure` hook (error `rate_limit`), never `Stop`, so before Sambl
+registered it such a pane sent no turn end and the stall watch nudged a pane
+that could not answer until the reset
+(docs/investigations/2026-12-usage-display.md). Now
+(`packages/daemon/src/usage_limit.rs`):
+
+- The hook runs `sambl agent waiting --event limit`. The CLI reads the
+  newest `quotaLimits` (`rateLimitType`, `resetsAt`) of the transcript's
+  last 512 KiB, from API-error lines newer than any real response and with
+  a reset still ahead; else it parses the limit text
+  (`last_assistant_message`, else the newest assistant text):
+  `You've hit your <session|weekly|Opus|Sonnet|Fable|usage credit> limit ·
+  resets 5pm|11:30am|Dec 14, 8am (<zone>)`, `You're out of usage credits`,
+  and the older `Your limit will reset at 5pm.` A named zone is read in the
+  PC's local offset (it is Claude Code's own), UTC as UTC. Text it cannot
+  read is a hit with an unknown window and reset
+  (`sambl_harness_claude::limit`).
+- The daemon journals the hit on the pane (`PaneUsageLimitChanged`,
+  `Pane.usage_limit`: window, `resets_at`, when) and raises one
+  `usage-limit` attention item, "Claude usage limit hit (session) · resets
+  4pm" in local time. The same hit reported again raises nothing new. A
+  relaunch into the pane and a daemon restart keep it.
+- The stall watch counts a limited worker as waiting (like an open
+  question): no nudge before `resets_at`; with an unknown reset, none until
+  the pane works again. The stall window starts over at the reset.
+- It clears, item and all, when `resets_at` passes (checked every 15 s on
+  the daemon clock: resets are wall-clock instants) or the pane works
+  again: a normal turn end (`Stop`), a worker command or a message from its
+  agent. Typed input does not clear it: the turn it starts may hit the same
+  limit.
+- The account stays hit after the pane moves away (`account_switch` keeps
+  the newest hit per account until `usage::hit_holds` drops it), so new
+  Claude work goes to another account with room ("Switching" under Claude
+  accounts). A hit that no longer holds (a later, lower reading of its
+  window, its reset passed, another login in the folder) leaves the pane
+  at the next 15 s tick, with its item.
+- Only when every enabled, set-up account is at its limit are new Claude
+  starts held, until the first reset; nothing buys extra usage.
+
+Other `StopFailure` errors (`overloaded`, `server_error`, ...) run
+`sambl agent waiting --event failure`: a turn end without a reply chat line,
+which raises the usual `waiting` item where its scope allows.
+
+## Claude usage
+
+`sambl usage [--json] [--window 5h|7d|plan]` shows the account's Claude
+limits and which plans and panes spent the tokens; the snapshot carries a
+slim part (`usage`: limits and each plan's share of the 5-hour window).
+Nothing here reads credentials, calls an endpoint or spends usage
+(docs/investigations/2026-12-usage-display.md, "Recommended route";
+`packages/daemon/src/usage.rs`).
+
+- **Per Claude account.** Everything is kept per account, an account being
+  its Claude config folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`), named by
+  that path; no credential is read. Each has its own folder
+  `<data>/usage/accounts/acct-<hash of the path>/` (statusLine files,
+  `usage.db`) and its own transcript scan of `<account>/projects`; each
+  session map entry names its account. `sambl usage --json` is
+  `{"accounts": [{"account", "limits", "spend"}]}`, the daemon's own
+  account first (one entry while panes run under one account; the human
+  output names accounts only when there are several), and so is the
+  snapshot's `usage`. Today every pane runs under the daemon's account: a
+  second account appears once panes run with another config folder.
+
+- **Limit % and reset times.** Every Claude pane gets a `statusLine` in its
+  `--settings` (`with_session_hooks`): `IFS= read -r -d '' j; printf '%s'
+  "$j" > "$SAMBL_USAGE_DIR/$SAMBL_AGENT_ID.json"`. Builtins only, prints
+  nothing. Claude Code runs it after each new response with the account's
+  `rate_limits.five_hour` / `seven_day` on stdin. `SAMBL_USAGE_DIR` is
+  the account's `status` folder (forward slashes); files of agents gone go
+  after 10 minutes. Per window the newest parsable file is the reading
+  (`observed_at` = its write time, `from_pane` from the session map). A
+  torn file is skipped, a window no pane reported is unknown (never 0%),
+  and a reading whose `resets_at` passed shows as "reset; next reading with
+  the next request". The last readings survive a restart (`usage.db`).
+- **A user statusLine stays.** When `~/.claude/settings.json` (or
+  `CLAUDE_CONFIG_DIR`) or the pane's `<cwd>/.claude/settings.json` /
+  `settings.local.json` defines `statusLine`, that pane gets none of ours:
+  `--settings` would replace theirs. Skipping was chosen over chaining
+  (ours writes, then runs theirs with the same stdin): chaining needs a
+  pipe, which forks under MSYS, and embeds their command in ours, where
+  quoting can break their line. The cost: no reading from such panes (with
+  a user-level statusLine, none at all; limit hits still come through
+  `StopFailure`). Only the `statusLine` key of those files is looked at.
+  `sambl settings --claude-usage-status-line off` (or `sambl workspace
+  settings --claude-usage-status-line off|inherit`) turns ours off for
+  sessions launched or resumed afterwards.
+- **Footer hint gone.** With any statusLine configured Claude Code stops
+  showing the `? for shortcuts` hint, so a pane with ours shows only the
+  mode label in default mode (`⏸ manual mode on`); auto mode keeps
+  `(shift+tab to cycle)`. Nothing in the daemon reads that footer. E2e
+  scripts that wait for a real Claude prompt use `CLAUDE_READY` from
+  `packages/ui/scripts/lib/claude-screen.mjs`, which matches the mode label
+  (verify-permission-briefs-e2e timed out on the hint in run-464698).
+- **Session map.** Each Claude session the daemon starts (fresh, resumed,
+  woken fresh, a keep-awake refresh, a replaced pane) is appended to
+  `<data>/usage/sessions.jsonl`: session → run, stage, attempt, pane, role,
+  agent. Journal compaction may drop the `AgentSpawned` that once said so.
+- **Spend.** The thread `sambld-usage` scans `<config>/projects/**/*.jsonl`
+  without ever taking the daemon lock: per file an offset, a streaming
+  64 KiB reader (lines over 16 MiB skipped, a half-written last line left
+  for the next pass), only `assistant` and `cost-state` lines, each
+  response once by `message.id` (`<synthetic>` refusals skipped), subagent
+  files (`<session>/subagents/*.jsonl`) counted for their parent. The first
+  pass reads files written in the last 8 days, pausing after each file in
+  step with what it read; later passes run every minute, or 5 s after a
+  turn end (`agent-waiting`) woke one, and read only what was appended.
+  Rows are kept 8 days in `usage.db`, then fold into per-session totals for
+  plan lifetimes. Sessions Sambl did not start belong to the plan whose
+  worktree folder (`...-sambl-worktrees-<ws>-run-<n>-...`, Claude Code's
+  encoding of the cwd) they ran in, if the daemon knows that run; the rest
+  are "outside Sambl". A test daemon scans only a `CLAUDE_CONFIG_DIR` the
+  test set.
+- **Windows and shares.** `5h` runs from the 5-hour reading's
+  `resets_at - 5h` (else the last 5 hours), `7d` likewise, `plan` is
+  everything kept. Each plan and pane shows its share of all tokens in the
+  window (input + output + cache read + cache write), largest first; a
+  pane's fresh wakes and refreshes are one row. `api_usd_estimate` comes
+  second and is labelled: API list prices per model from a table in
+  `sambl_harness_claude::usage::PRICES` (cache writes 1.25x input for 5
+  minutes, 2x for 1 hour); a model the table lacks is priced from the
+  ratio its `cost-state` lines show. Cloud sessions: `{"measured": false}`.
+  omp panes: not covered.
+- **Near the limit.** Per account one `usage-near-limit` attention item ("Claude usage
+  near its limit: session 92% · resets 4pm") while the 5-hour window is at
+  90% or more or the weekly one at 75% or more (Claude Code's own
+  thresholds), checked every 15 s; it goes when the reading drops below or
+  the window resets; another account's item has the id
+  `usage-near-limit-<acct key>` and names its folder. A limit actually hit
+  is `limits.hit` (the newest `Pane.usage_limit` of the account's panes,
+  "Usage limits" above).
+- **In the UI.** The desktop sidebar's meter (`packages/ui/src/UsageMeter.tsx`,
+  rules in `usage-model.ts`) and the phone's (`apps/mobile`) read the
+  snapshot's slim `usage` (`/app/plans` carries the same, at most 8 accounts
+  and 10 plan shares each): per account "5h 42% · resets 4pm", "week 61% ·
+  resets Dec 17", "as of 10:12"; "no reading yet" for an unknown window,
+  "reset at 4pm, next reading with the next request" once a reset passed;
+  grey, amber near a limit, red at a hit; the account's folder name only
+  with several accounts. A click opens the breakdown from `usage` (window
+  and account switch, plans by share, panes, outside Sambl, cloud not
+  measured, the estimate as a faint second column). Demo: `?demo=1`
+  (two accounts) and `&usage=one|hit|reset|unknown|none`
+  (`packages/ui/src/demo-usage.ts`); shots: `node scripts/verify-usage-shots.mjs`
+  in `packages/ui`.
+- **Token leak (kn-392908).** Claude Code starts the command through Git's
+  launcher `Git\bin\bash.exe`, the same way as hooks. Measured 2026-12-13
+  from node with the fixture on stdin: 1000 launcher runs -0.34 tokens per
+  run, 1000 runs of `usr\bin\bash.exe` +0.02, i.e. none; but the controls
+  that leaked about 1 per start on 12-04/12-06 (a forking MSYS bash, Git's
+  `cmd\git.exe`) measured about 0 too, so recheck with the probe if the
+  leak comes back. One launcher run takes about 0.2 s of wall time.
+
+## Claude accounts
+
+Each Claude account is its own Claude config folder with its own login
+(docs/investigations/2026-12-multi-account.md). The default account (`main`)
+runs without `CLAUDE_CONFIG_DIR`; every other one with its folder.
+
+- **Add.** `sambl claude-account add --label Work` (or Settings › Claude
+  accounts › Add account) makes `%USERPROFILE%\.claude-<id>` (an existing
+  folder is taken as it is), copies the default account's `settings.json`
+  without `env` and the auth helpers, `CLAUDE.md`, `skills/`, `agents/`,
+  `commands/`, `output-styles/` and `keybindings.json` (`--no-copy-settings`
+  skips it), and registers the account off until it is set up. A `login`
+  brief tells the user the steps; its **Open setup terminal** (or
+  `sambl claude-account setup <id>`) opens a plain shell pane
+  (`pane-claude-setup-<id>`) with `CLAUDE_CONFIG_DIR` set and no `SAMBL_*`
+  variable, where the user runs `claude`, onboards and signs in. No agent
+  types into it; Sambl never signs in.
+- **Readiness.** The maintenance thread stats each registered folder's
+  `.claude.json` every 3 s outside the lock and reads it only when it
+  changed, and only `hasCompletedOnboarding` and `oauthAccount` (email,
+  organization and their ids). Ready = onboarding done and signed in; an
+  account added without a label gets its email; one signed in to the same
+  account and organization as an earlier one is a duplicate and stays off.
+  A pane showing the login screen or theme picker, or a turn ending on an
+  auth `StopFailure` (`authentication_failed`, `oauth_org_not_allowed`,
+  `account_on_hold`), marks its account "needs setup" until its
+  `.claude.json` is written again (or `sambl claude-account enable <id>`).
+- **Gate.** No Claude pane starts on a folder that is not ready, the default
+  account's included: a launch or wake is refused naming the account, and a
+  stage waits ("Claude account Main (the default one): it needs setup
+  (...)") with the account's login brief, starting by itself once it is
+  ready. A default account with no global config at all (test and e2e
+  daemons) is not held.
+- **Never** is `.credentials.json` opened, copied or listed into a file, nor
+  a Credential Manager entry read: every read in a config folder goes through
+  `claude_setup::read_account_file`, which refuses that name.
+- `sambl claude-account list` shows each account's state, folder, email and
+  5-hour and weekly readings; `label`, `enable`, `disable` and `remove`
+  (unregisters only: the folder and its login stay) change them. The phone
+  lists them read-only in the usage sheet.
+- **Choice.** A fresh Claude session (new worker or orchestrator, `--fresh`
+  wake, ad-hoc pane) starts on its plan's `claude_account`, else its parent
+  plans' (subplans inherit unless they set their own), else the workspace's,
+  else `claude_default_account`, else `main`
+  (`sambl_wire::resolve_claude_account`). A pick naming a removed or
+  disabled account is passed over; an enabled one that needs setup holds
+  the start (the gate above). Roles (Coordinator, ...) take the workspace's
+  account; an ad-hoc session keeps the launch modal's pick as its own
+  setting. A resume stays on the account the pane recorded
+  (`AgentProfile::claude_account`). Cloud starts take a cloud-ready account
+  (Switching below). Set it with `sambl plan settings
+  --claude-account <id|inherit> [--stay-on-account on|off]` (it prints the
+  account the plan starts on now), `sambl workspace settings
+  --claude-account <id|inherit>`, `sambl settings --claude-default-account
+  <id|default>`, Plan settings, the workspace's Settings and Settings ›
+  Claude accounts; only enabled accounts are taken. "Stay on this account"
+  keeps the plan on its account (Switching below). While more than one
+  account is enabled the plan header and pane rows carry an account chip,
+  the phone's plan screen and Agents cards name it, and `sambl usage` names
+  accounts by label (`label`, `account_id` and the folder as `account` in
+  `--json`).
+- **Move a conversation.** `sambl pane move-account <pane> --to <id>` (or
+  **Move to…** on a Claude pane's header while more than one account is
+  enabled) carries the pane's conversation over to another account
+  (`packages/daemon/src/account_move.rs`): its agent is relaunched in the
+  same pane as `claude --session-id <new> --fork-session --resume <absolute
+  path of the old .jsonl>` with the new account's `CLAUDE_CONFIG_DIR`. The
+  old transcript is only read and stays in the old folder; the pane records
+  the new account and session, and `claude_fork_from` (the old file) so a
+  restart before the new session wrote its own transcript forks again;
+  usage, transcript lookups and recovery follow the new record. Only at a
+  safe point: an idle pane (its turn ended, a turn cut off by a usage limit
+  too) moves 3 s after its turn end, a busy one when its turn ends
+  (`Pane.account_move` meanwhile, shown as "→ Work" with × to call it off;
+  `--to` its own account calls it off too), a sleeping one at its wake.
+  `PaneAccountMoved` journals it, the old account's usage limit leaves the
+  pane, and the agent gets one `account_moved` message: continue where it
+  stopped (after a limit hit: continue the interrupted task). Refused for
+  an account that is disabled or not ready, a standing role (it takes its
+  workspace's account at its next refresh) and a pane with no conversation
+  yet. A launch on the new account that fails resumes the pane on the old
+  one: asked for an idle pane, the command fails and nothing waits; a
+  waiting move is tried again a minute later. A move whose account is at
+  its usage limit is refused too; one waiting for a wake whose account
+  cannot take it by then keeps waiting with its reason (`waits`, in the
+  chip's tooltip) and the wake goes on in the old account.
+- **Switching** (`packages/daemon/src/account_switch.rs`;
+  docs/investigations/2026-12-multi-account.md, "Switching"). An account
+  has room when it is enabled, set up, has no hit that still holds and its
+  5-hour and weekly readings are below the switch thresholds,
+  `claude_switch_at_five_hour_pct` and `claude_switch_at_seven_day_pct`
+  (97 % unless set: `sambl claude-account settings --switch-at-5h <pct>
+  --switch-at-7d <pct>`, `sambl settings --claude-switch-at-5h/7d`, or
+  Settings › Claude accounts › Switch accounts at; separate from the
+  `usage-near-limit` warnings). Unknown or reset readings count as room,
+  ranked after known ones. Every fresh Claude start (worker, orchestrator,
+  `--fresh` wake, keep-awake start, pane replacement) takes the preferred
+  account (Choice above) when it has room (one that needs setup still holds
+  the start at the gate: switching is for limits), else the first enabled account
+  with room in registry order, else, if some are only past a threshold,
+  the lowest 5-hour reading. Every 15 s the daemon gives each Claude pane on
+  an account that is hit or past a threshold an automatic move to that
+  pick (the move above: idle and limit-stopped panes at once, busy ones at
+  their turn end, sleeping ones at their wake); a waiting automatic move is
+  picked again when its account has no room by then, and called off when
+  nothing has room or the pane's own account has room again. Plans with
+  "Stay on this account" never move and their fresh starts wait while the
+  account is hit. A keep-awake role refreshes onto the pick
+  (`account-refresh`). With every usable account hit, starts are held
+  ("Waiting for a Claude account with room: ... when the first resets
+  (4pm)"; a stage waits with that reason, no login brief) and released by
+  the tick after the reset. Items: `claude-account-switched-<id>`, one per
+  account and episode with counts and names updated in place ("Work is at
+  its 5-hour limit (resets 4pm): 3 agents moved to Personal, 1 new worker
+  started there (...)"), cleared once that account has room again (panes
+  do not move back); `claude-accounts-all-limited` ("Every Claude account
+  is at its limit: 3 workers wait until 4pm (Work resets first)") while
+  every usable account is hit.
+- **Cloud sessions on several accounts**: cloud workers are a private-build
+  feature, not in the public version (docs/check-host-and-cloud-ops.md in
+  the private build).
+
 ## Agents waiting for a reply
 
 An agent that finished its turn and is back at its prompt waits on the
@@ -496,7 +1190,9 @@ for a question and `fyi` for a plain reply):
   `--settings <json>` on every launch and resume
   (`sambl_harness_claude::session_hooks_settings`; only when `sambl` is on
   the pane's PATH): `Stop` and `Notification` with the `idle_prompt`
-  matcher, both running `sambl agent waiting --event stop|idle`. The
+  matcher, both running `sambl agent waiting --event stop|idle`, and
+  `StopFailure` (an API error ended the turn: `--event limit` for a usage
+  limit, see "Usage limits", `--event failure` for the others). The
   settings are that session's own: nothing is written to the user's
   `~/.claude/settings.json`, and the user's own hooks still run. The command
   reads the hook JSON from stdin, takes `last_assistant_message` (Stop) or
@@ -814,7 +1510,12 @@ After a restart:
   a running attempt keeps its attempt, pane and conversation, comes back
   asleep and is woken right away, relaunched with `--resume` into the same
   attempt. Other agent panes come back asleep; plain terminals start a fresh
-  shell.
+  shell. A pane that had no agent when the daemon stopped (it had died)
+  comes back asleep as exited and is not woken as if it had been awake;
+  orchestrator panes a newer one of the same plan replaced are closed
+  (`PaneReplaced`), so a restart leaves one orchestrator per plan. Queued
+  wakes wait for memory ("Queued wakes wait for memory" under "Heavy jobs
+  and memory-aware dispatch").
 - **Workers**: `sambl worker heartbeat|progress|done|ask` inside a pane retry
   a refused connection for up to 90 s (`$SAMBL_DAEMON_RETRY_SECS`), which
   covers the longest backoff.
@@ -896,33 +1597,11 @@ daemon that finds the file delete it and hang
 
 ## Start at sign-in
 
-Nothing starts the supervisor after a reboot unless you ask for it:
-
-```
-target\release\sambl.exe daemon autostart on      # add the entry
-target\release\sambl.exe daemon autostart status  # show it
-target\release\sambl.exe daemon autostart off     # remove it
-```
-
-`on` writes the value `Sambl daemon` under
-`HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`:
-`"<this sambl.exe>" daemon start --project .` (another `--project` gets a
-value of its own, `Sambl daemon <project key>`). At sign-in Windows runs it,
-which starts the supervisor as `sambl daemon start` always does; a console
-window shows for the few seconds that takes. Only this command writes or
-removes the entry; nothing adds it silently. Run it from the release build:
-the entry names the `sambl.exe` that wrote it, and that one starts the
-`sambld` next to it (a debug build warns). The entry does not carry
-`SAMBL_DAEMON_URL` or `SAMBL_DATA_DIR`, so it starts the default daemon
-(`127.0.0.1:4499`, the default data dir); `on` warns when they are set.
-Test children (`sambl_test_fakes::isolate`) get `SAMBL_AUTOSTART_KEY`, a
-scratch key under `HKEY_CURRENT_USER\Software\SamblTest`, so a test never
-touches the real list.
-
-On Linux use a systemd user unit (`ExecStart=<path>/sambl daemon start`,
-`Type=oneshot`, `RemainAfterExit=yes`, `WantedBy=default.target`); on macOS
-a launchd agent with `RunAtLoad`. `sambl daemon autostart` says it is
-Windows-only there.
+Nothing starts the daemon after a reboot: run `sambl daemon start` (or open
+the desktop window). The opt-in `sambl daemon autostart on|off|status` is a
+private-build extra (Windows), documented in `docs/autostart.md`; the public
+export leaves the command, its module and that page out, and its `sambl`
+answers `sambl daemon autostart is not part of this build`.
 
 ## Checks
 
@@ -968,6 +1647,49 @@ item.
   is unset (`# SAMBL_BASE_ACME_WEB=<sha> (merge-base of acme-web's HEAD and
   main)`). Variables of these names in the daemon's own environment never
   reach a check command.
+- **Level**: each command also gets `SAMBL_CHECK_LEVEL`, the testing level
+  the check runs at: `hotfix`, `change-only`, `affected` or `full`. A
+  worker's check has the `--level` it was run with, else its stage's level;
+  Verify plan, `--final` and after-landing checks run the final checks, the
+  full level, and get `full`, as does any check without a level. The log
+  names it next to the base lines (`# SAMBL_CHECK_LEVEL=change-only`). A
+  value in the daemon's own environment never reaches a command. So one
+  test script can run related tests at change-only and the whole suite
+  from affected on (example in subplans-and-workspace-knowledge.md, Test
+  commands). Setup commands a check runs get it too, here and on a check
+  host.
+- **Stage base**: a check of a stage attempt also gets
+  `SAMBL_STAGE_BASE_<REPO>` (and `SAMBL_STAGE_BASE` for the check's only
+  repo or the command's repo, like the bases): the commit the attempt
+  started from in that repo, so a script can skip a repo this stage has
+  not touched although an earlier stage changed it (`SAMBL_BASE_<REPO>`
+  counts that change in every later stage). The attempt records them when
+  it starts (`AttemptStartCommits`, kept across a restart): at launch, the
+  plan tips its checkout was made at (read by the dispatch, off the lock);
+  for a reused worker's next attempt, its checkout's HEADs, read off the
+  lock when the last attempt's `worker done` comes in; for a repo `sambl
+  worker repo add` adds, the plan tip it was checked out at. A repo keeps
+  its first start commit. Verify plan, after-landing and checks without an
+  attempt leave it unset; the log names each value
+  (`# SAMBL_STAGE_BASE_WEB=<sha> (start of attempt-12)`) or why it is
+  unset. A value in the daemon's own environment never reaches a command.
+- **Released**: each command also gets `SAMBL_RELEASED_<REPO>` (and
+  `SAMBL_RELEASED` for the check's only repo or the command's repo, like
+  the bases): the commit of the repo's last release that went through
+  (`ReleaseRecorded`, see "Release train"). Unset for a repo never
+  released; the log names it next to the level (`# SAMBL_RELEASED_WEB=<sha>
+  (last release, brief-9, 2 days ago)`); a value in the daemon's own
+  environment never reaches a command. A release train script can skip a
+  repo whose tree is still the released one.
+- **Release evidence**: besides passes at the same trees, a repo whose
+  tree is its last-released tree counts as passed at full, however old the
+  release, for the commands of that repo that passed in the check that
+  released it (`ReleaseRecord::check_id`): the step reads "unchanged since
+  release brief-9 (check-12)", the repo line "unchanged since release
+  brief-9 (check-12, tree ...)". A command at the root of a multi-repo
+  workspace needs every repo at its released tree, released by one check.
+  A release with no passing check at its tree stands for nothing;
+  `--no-reuse` and `final_verification_scope full` run everything anyway.
 - **Checkout guard** (`checkout_guard.rs`): before the first command the
   check records `git status` of the checkouts it runs in, with a
   fingerprint of each already-dirty file, and compares afterwards. A Verify
@@ -996,10 +1718,35 @@ item.
   knowledge; commands with `{placeholders}` must be given filled in. The
   same commands again while it runs attach to it. A running check counts as
   progress for stall detection.
+- **sambl's own lists** (kn-79372; design and numbers in fast-checks.md):
+  below full most commands carry a path guard, `node
+  scripts/skip-if-untouched.mjs --area=<area> || <command>`. The guard
+  exits 0, printing `skip-if-untouched: skipped: none of <area> changed
+  since <sha> (SAMBL_STAGE_BASE), level <level>`, when no file of the area
+  (`scripts/check-areas.json`) changed since `SAMBL_STAGE_BASE` (else
+  `SAMBL_BASE`), committed, uncommitted and untracked files counted; the
+  step then passes in about a second. At `full`, without a level or base,
+  or on any error it exits 1 and the command runs, so a Verify plan,
+  `--final` or after-landing check runs every command. The change-only
+  `cargo check` runs through `scripts/rust-affected.mjs`: the changed crates
+  and their dependents below full, the whole workspace at full or when a
+  file outside the crates (`Cargo.lock`, `Cargo.toml`) changed. Both sit
+  behind `||` or `if exist`, so a branch without the scripts runs the bare
+  command. The e2e and real-agent lists and kn-357720 (`apps/mobile`) have
+  no guards: they run only at full.
 - **Verify plan stage**: added at the end of a plan with unfinished stages
   when its final verification runs before landing and the workspace has test
-  commands for it (`Stage::auto_added`, kind verify). Stages added later go
-  before it while it is queued; removed by the user, it is not added again.
+  commands for it in the plan's repos (`Stage::auto_added`, kind verify; a
+  command scoped to a repo counts once the plan has that repo's branch, so
+  a workspace whose entries are all repo-scoped gets it too; before
+  run-444338 it never did). A plan whose stages are all done but whose
+  branches never landed gets it at Land (`sambl plan land`), not at a
+  dispatch, so a restart starts no burst of verifications; its preview
+  says so. Only kind and `auto_added` make it the Verify plan stage: a
+  hand-added stage titled "Verify plan: ..." is a normal stage. Stages added later go
+  before it while it is queued. Removing it (only possible before it
+  passed) is a skip of the final verification, as `--skip-verify` is (next
+  item); without a recorded skip a missing one is added again.
   Its dispatch merges the base into the plan branch in the plan worktree
   (the merge is the check's first step), runs the setup commands and the
   final checks: pass = done with no agent; a conflict or a failure starts an
@@ -1007,6 +1754,36 @@ item.
   small failures with a test, propose fix stages, `sambl workspace knowledge
   miss` for misses). Landing is refused while its checks run; the landing
   preview lists that as a plan-wide blocking reason.
+- **Land waits for Verify and for failed stages** (run-444338, after
+  run-459355 landed past a failed Verify): while the final verification
+  runs before landing, `RunLand` and its preview refuse while the Verify
+  plan stage is not done (queued, running its agent, blocked, failed, a
+  stopped cloud session, skipped), and while any other stage is failed,
+  one plan-wide reason each (`landing_stage_gates`). Overrides, each with
+  a reason: `sambl plan land --skip-verify --reason '<why>'` (the user
+  only: an agent's or role pane's `RunLand::skip_verify`, its `by`
+  stamped from the agent header, is refused with "only the user can skip
+  Verify" and an approval brief asks the user, its Land anyway action the
+  same landing as the user's) and `--allow-failed --reason '<why>'`
+  (agents may). The refusals a landing went past are recorded on
+  `RunLanded::overrides` / `PlanLanding::overrides` ("skip-verify by the
+  user: <why> (<the refusal>)") and `sambl plan status` prints them as
+  `landed past:` lines. Removing the Verify plan stage is the same skip
+  (run-464698 found it dropped the gate): `sambl plan remove --run <id>
+  --stage <verify> --reason '<why>'`, the user only (from an agent or role
+  pane `PlanRemoveStage::by` is stamped, the removal refused and an
+  approval brief's Remove anyway action removes it as the user's). The
+  reason is kept on `StageRemoved::verify_skip` (`Journal::
+  verify_skip_recorded`), told to the orchestrator (`verify_skipped`) and
+  recorded on the landing ("skip-verify by the user: <why> (plan <id>:
+  Sambl's Verify plan stage <id> was removed before it passed)"); Verify
+  is not added again. A Verify plan stage gone without that record (an
+  older journal, removed before this gate) is added again by the next
+  dispatch, or at Land, which then refuses until it passed. Only Sambl's
+  own Verify counts: a hand-added verify stage gets an agent like any
+  stage, and the Verify refusal names it when there is one. Final
+  verification none or after landing still drops the gate. A Done Verify
+  plan stage whose pass is stale does not block (next item).
 - **Stale verification**: a check records the commit it ran on (`commit`;
   per repo in `repo_commits` for a multi-repo plan). The latest passing
   final verification is a pass of the Verify plan stage's own checks or of
@@ -1024,6 +1801,71 @@ item.
   skipped, a plan whose final verification is none or after landing is
   left alone, and a tip where the stage's checks already failed and its
   agent finished the stage is not queued again until a new commit lands.
+- **Reuse by tree** (`verify_reuse`): Verify plan checks and stage checks
+  (`sambl check run` from a worker, so the release train's too) record each
+  repo's tree (`Check::trees`): a Verify plan check its plan repos' HEAD
+  trees after the merge, a stage check its checkout's work trees as checked,
+  uncommitted and untracked files included (`work_tree::work_tree`,
+  the tree the check host syncs, so passes here and there stand for each
+  other; hashed in a temporary index, outside the daemon lock). A command is
+  not run when an earlier check of the same workspace, in any plan, passed
+  the same command text at the same trees, with the same test-commands
+  entry version (`CheckCommand::knowledge`, "kn-79372 v10") and at the same
+  or a higher level (full >= affected >= change-only >= hotfix; a Verify
+  plan check counts as full), within 14 days. Its step passes with
+  `unchanged since check-N (passed at <level>, <when>)`, naming the check
+  that actually ran it, and takes no slot; a check none of whose commands
+  run neither queues nor waits for memory. The key is the tree of the
+  command's repo; a command at the root reads every repo of the workspace
+  (a stack e2e) and runs when any of them changed or has no tree. A setup
+  step is skipped only when no command that runs needs its repo. Evidence
+  is only a step that ran and passed, in a check that passed or failed
+  (not interrupted, cancelled or timed out), hit no memory cap, and whose
+  trees were the same when it ended (`Check::not_reusable` names what
+  moved). The index (`PassIndex`) is derived from the journal's newest
+  1500 checks on first use, then fed every check that ends; it keeps the 4
+  newest passes per command. Full runs: `sambl check run --no-reuse`, the
+  first verification of a plan, `final_verification.scope` full (`sambl
+  plan|workspace testing --final-verification-scope full`), and `sambl
+  check rerun --check <id> --full` (UI: Run in full), which keeps the
+  stage's next runs full until a full one passes (the request lives in
+  memory until its check starts, then on `Check::full_requested`). `sambl check rerun` also runs a passed Verify
+  plan stage again. The verify_passed message, the check report, the Checks
+  view and `sambl plan status` list each repo with why it ran or not.
+- **Reuse by inputs** (`check_inputs`, since run-397822): a test command may
+  declare the paths it reads in its annotation, `[sambl inputs=<path>,...]
+  <command>` (with or next to `no-output=`/`command-limit=`). A path is
+  relative to the command's repo (the workspace root for a command at the
+  root of a multi-repo workspace, where it starts with the repo), with
+  forward slashes: `dir/` a folder, `file`, a pattern (`*`, `?` within a
+  segment, `**` across), or `area:<name>`, the paths of that area in the
+  repo's `scripts/check-areas.json` (the file the path guards read). The
+  key of such a command is then the Git id of each path in the tree the
+  check already hashes (a folder's tree id, a file's blob id, a SHA-256 of
+  the `path id` lines a pattern matches, `-` for nothing there), read from
+  one `git ls-tree -r -t` per repo, outside the lock for a stage check
+  (`CheckTrees`), under it for a Verify plan check, like its tree ids. The
+  step records them (`CheckCommand::inputs`), so a later check, on any plan,
+  reuses it while those ids are equal, whatever else changed; every other
+  rule above holds (same command text, entry version, level, 14 days,
+  evidence, `--no-reuse`, `rerun --full`). The step says why: `unchanged
+  since check-N: packages/ui, packages/wire (passed at full, 2 h ago)` (six
+  paths, then "and N more"), in the log, `sambl check status` and the
+  Checks view; the repo's line says `...; 3 commands are not run: their own
+  inputs are unchanged since an earlier pass`. A Verify plan check after
+  main moved reruns only the commands whose inputs the merge changed
+  (commands without inputs run, "the merge of main brought changes"). A
+  command without `inputs=` keys on whole trees exactly as before; so does
+  one whose inputs cannot all be read (an area the file does not give, a
+  tree Git cannot list): the log says `` `<command>`: its inputs (...)
+  could not all be read, so it keys on whole trees``. A command given with
+  `--commands` takes the inputs of the test-commands entry that lists the
+  same bare command, unless it has its own. Never declare inputs on a
+  command whose output a later command needs (a build for the e2e scripts,
+  an install): a reused build leaves the later step stale output. An
+  unknown key in the annotation is still an error, never ignored (daemons
+  before run-397822 refuse `inputs=` that way, so the tags go into
+  knowledge only after the daemon runs this code).
 - **Landing a stale verification**: `RunLandPreview` carries
   `verification {check_id, verified_sha, commits_since}` per repo;
   `sambl plan preview` prints `warning: the final verification is stale:
@@ -1038,216 +1880,71 @@ item.
   user chooses Fix in this plan or Fix in a new plan (`check-propose-fix`),
   which adds a proposed fix stage there. Nothing is reverted.
 
+### Warm Rust build
+
+A fresh checkout used to compile the whole Cargo graph in its first check
+(about 200 crates, 6-7 minutes at `-j 2`), though almost all of it is
+crates.io dependencies built from the same `~/.cargo/registry` sources every
+time. Checks run on this PC now get **sccache** as `RUSTC_WRAPPER`
+(packages/daemon/src/warm_build.rs; design: docs/fast-checks.md 3c and 11):
+
+- **What a command gets**: `RUSTC_WRAPPER=<sccache>`, `SCCACHE_DIR=<cache
+  folder>`, `SCCACHE_CACHE_SIZE=<warm_build_mb>M` and `SCCACHE_SERVER_PORT=<a
+  free port>`. No `CARGO_TARGET_DIR`: cargo still builds in the checkout's
+  own `target` (kn-80948), so binaries, e2e scripts and trim-on-settle are
+  as before; only the compiled dependencies come out of the shared cache.
+  The workspace's own crates compile as before (incremental builds are not
+  cached), and so do build scripts and proc-macro crates (sccache cannot
+  cache what it links).
+- **One server per command**: each command starts its own sccache server on
+  its own port. The server runs the compilers, so it and its rustc processes
+  are in the command's job: they count against the check's memory cap and
+  the daemon budget, and die with the command. A server of one check never
+  compiles for another. Admission estimates stay per command (largest of the
+  last 5 peaks x 1.25): a cache hit starts no rustc, so warm runs peak lower;
+  after the cache was deleted the next run compiles again within the same
+  cap and `-j 2`.
+- **Log**: a check with a command that names cargo says `# warm Rust build:
+  RUSTC_WRAPPER=... with its cache in ... (at most N MiB)`, or why it is
+  off.
+- **When it is off**: sccache is not on the daemon's PATH or in
+  `%CARGO_HOME%\bin` / `~/.cargo/bin`; the daemon has a `RUSTC_WRAPPER` of
+  its own (kept); `warm_build_mb` is 0; a test daemon (unless the test gives
+  a wrapper). Then commands run exactly as before.
+- **Check host**: remote commands never get it (local only).
+- **Install**: the prebuilt `sccache.exe` from the mozilla/sccache releases
+  (x86_64-pc-windows-msvc zip, check its `.sha256`) into `~/.cargo/bin`; no
+  `cargo install` (a heavy compile). Live after `scripts\restart-sambl.cmd`
+  (the daemon looks for it at each check's start, but only a daemon with
+  this code sets it).
+
+Settings (`sambl settings`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `warm_build_mb` (`--warm-build-mb`) | 5120 | Cap of the cache in MiB; sccache evicts least recently used entries itself. 0 = off. |
+| `warm_build_dir` (`--warm-build-dir`) | `<worktree root>\sambl-warm-build\<journal id>` | The cache folder. The worktree root is `%LOCALAPPDATA%\Sambl\worktrees` (or `SAMBL_WORKTREE_ROOT`), a local folder that no cloud sync touches; point this only at another such folder. |
+
+**Trim**: sccache keeps the folder under its cap. The worktree sweep also
+deletes the whole folder (link-safely, logged as `warm build cache deleted`)
+when the warm build is off, when free space ran short (the same low-space
+sweep that trims checkouts' build caches), or when it holds more than its cap
+and a quarter. Never while any check runs: the sweep skips it and a removal
+claim on it is refused; a check that starts while the folder is being
+deleted runs without the warm build (`off for this check: its cache ... is
+being deleted`).
+
+**Clear it by hand**: no check running, delete the cache folder (or `sambl
+settings --warm-build-mb 0`, wait for the next sweep, then set it back to
+auto). `sccache --show-stats` only sees a server that is up, which is only
+during a command: put it at the end of a check command (`cargo ... &&
+sccache --show-stats`) to see that command's hits and misses.
+
 ## Remote check host
 
-The machine can run check commands on one rented Linux box over SSH
-(`GlobalSettings::check_host`, docs/adr/007-remote-check-host.md), so heavy
-checks (an Angular app's `ng test`, builds) stop queuing for this PC's heavy-job slot
-and stop loading it. Only check commands run there: agents and the daemon
-stay on this PC. Worker checks (`sambl check run`), the Verify plan stage and
-after-landing checks all use it. Every workspace uses the host by default; a
-workspace can turn it off, keep commands here or add setup commands for the
-box (its override, `WorkspaceSettings::check_host`). With no host, the host
-turned off, or a workspace that turned it off, every check runs here, exactly
-as before.
-
-Sambl stays a simple pipe: commands run on the box in a Linux shell as they
-are, with no translation and no guessing. A workspace that uses the host
-keeps its test commands POSIX (no `cmd` syntax, no Windows paths); commands
-that need Windows go into its `--local` list, and a workspace whose tests
-need Windows altogether (sambl itself: ConPTY, jobs) turns the host off:
-
-```
-sambl workspace check-host off --root <workspace folder>    # or --workspace <id>
-sambl workspace check-host on --root <workspace folder>     # uses the host again
-sambl workspace check-host --root <workspace folder>        # on, off or override
-```
-
-**Setting it up** (CLI, or Settings > Remote check host):
-
-1. On the box (Ubuntu 22.04 or later; systemd with cgroup v2): a user
-   without sudo, `git`, and its systemd user manager running without a login:
-   `sudo loginctl enable-linger <user>`. In `/etc/ssh/sshd_config` set
-   `ClientAliveInterval 30` and `ClientAliveCountMax 4`, so a connection
-   that dies half-open ends and its command with it.
-2. `sambl check-host set --destination sambl@1.2.3.4 --base-dir /srv/sambl`
-   (`--port`, `--slots N` remote commands at once for all workspaces
-   together (default 1), `--memory-limit 12GiB` per command (default: the
-   box's RAM minus 1 GiB, split over the slots; 0 = none), `--boot-wait 5m`,
-   `--identity-file <path>` for a key of your own, `--off`/`--on` for every
-   workspace at once). The destination is `user@address`: an IP, a DNS or
-   Tailscale name that stays valid when the box restarts; no ssh_config alias
-   (the daemon reads no ssh config).
-3. `sambl check-host key --generate` makes Sambl's key for the host
-   (`<data dir>\check-hosts\<host id>\id_ed25519`, readable by you only) and
-   prints the line for the box user's `~/.ssh/authorized_keys`; it starts
-   with `restrict` (no pty, no forwarding).
-4. `sambl check-host test` connects and prints the host key's SHA256
-   fingerprint. Compare it with the one the provider's console shows, then
-   `sambl check-host pin --fingerprint SHA256:...`. Nothing runs on a host
-   without a pinned key, and the daemon never pins one by itself. `test`
-   again shows git, systemd, memory and free disk.
-5. Per workspace, when needed (`sambl workspace check-host set`, or
-   `sambl check-host set --root <dir>`; Settings > the workspace > Remote
-   check host): `--local '<cmd>'` (repeatable) for commands that must stay
-   on this PC (exact text or a `*` pattern, e.g.
-   `--local 'node scripts/verify-*-e2e.mjs'`), `--clear-local`,
-   `--setup '<cmd>' [--repo <rel>]` for a setup command on the box when the
-   workspace's own is Windows-only, `--off`/`--on`; `clear` drops the
-   override.
-
-`sambl check-host` shows the host, the key, its power and the workspaces with
-an override; `clear` removes the host. `sambl workspace check-host` (no verb)
-shows the workspace's on, off or override. `key`, `test`, `pin` and `power`
-always act on the machine's host, also under `sambl workspace check-host`.
-The settings hold no secret: the key is a file path and the host key is
-public.
-
-**From a per-workspace host.** Before 2026-10-12 the host was a workspace
-setting. A journal that still has one is moved when the daemon
-opens it: the host becomes the machine's when it has none, and the
-workspace keeps its local and setup commands as its override. Another
-workspace naming another host loses it (the daemon log says so); its checks
-use the machine's.
-
-**How a check uses it.** Test commands go to the host unless they match the
-workspace's `--local`; the Verify step's merge always stays here. Before the first remote
-command the check's thread probes the host (at most once a minute) and syncs
-the checkout: each repo's work tree becomes a commit made with a temporary
-index (modified, deleted and untracked-not-ignored files included; the local
-checkout, its index, HEAD and reflog are not touched), pushed with
-`git push` over the same ssh line into `<base>/<ws>/mirrors/<repo>.git`, and
-checked out in `<base>/<ws>/checkouts/<checkout key>`, one per local checkout
-(after-landing checks of a workspace share one). Files Git ignores (`.env`),
-LFS content and submodules do not travel. Commands run through
-`<base>/bin/sambl-remote-<hash>.sh` (installed by the probe) as `sh -c` in a
-`systemd-run --user --scope` unit with `MemoryMax`, `MemorySwapMax=0` and
-`RuntimeMaxSec`, with none of the daemon's environment (`SAMBL_CHECK_ID`,
-`VERIFY_OUT`, the plan base variables and package cache variables under
-`<base>/cache` only). Their output streams into the check log under `# on
-<host> in <dir>`.
-
-- **Plan base on the host**: each repo there is a detached snapshot commit
-  in a mirror with no branches, so the daemon works the base out here:
-  `SAMBL_BASE_<REPO>` (and `SAMBL_BASE`, as for local commands) is the
-  merge-base of the synced snapshot commit and the plan's base branch. That
-  commit is an ancestor of the pushed snapshot, so the push brought it into
-  the mirror and `git merge-base` / `git diff $SAMBL_BASE_<REPO>..HEAD` work
-  in the remote checkout; the diff includes the uncommitted files the
-  snapshot carries. The runner exports a variable only when its commit is in
-  that repo there (`git cat-file -e`); otherwise it prints `# SAMBL_BASE_X is
-  not set: commit ... is not in <repo> on this host` and leaves it unset.
-
-- **Setup**: when a repo has remote commands, its setup step (the host's
-  `--setup` for the workspace, else the workspace's setup command) runs on the host first, and
-  is skipped ("dependencies unchanged since check-N") while the lockfiles of
-  the synced commit and the command are what the last passing setup there
-  had (`<base>/<ws>/state/<checkout key>/<repo>.setup`).
-- **Slots**: remote commands take turns on the host's own slots, never on
-  this PC's heavy-job slot; all workspaces share them (one pool per host). A check gives its slot up between commands when the
-  next one runs in the other place. `waiting_for` names "the remote slot of
-  <host> held by check-N".
-- **Timeout, cancel, daemon exit**: the unit is killed over a second
-  connection (`systemctl --user kill`); the `run` connection's stdin is a
-  lifeline, so when ssh dies with the daemon the runner kills the unit too;
-  `RuntimeMaxSec` is the backstop, and the next daemon start stops leftover
-  units of its interrupted checks (`reap`).
-- **Fallback**: an unreachable host, a host key other than the pinned one
-  (also a `check-host-key` attention item), no pinned key, a failed probe (no
-  git, no systemd user manager, under 5 GiB free) or a failed sync makes the
-  remote commands run here, and the check says why (`Check::remote.fallback`,
-  "... : ran here"; `sambl check status`, the Checks view, briefs). A failed
-  host is skipped for 2 minutes. A connection that breaks during a command
-  fails that command instead. `sambl check run --where local` keeps every
-  command here; `--where remote` fails the check instead of falling back.
-- **Fallback wait** (ADR-007 section 6a): for a box that is off at times
-  with no power control (say, a host that is off from 23:00 to 08:00),
-  `sambl check-host set --fallback wait [--local-up-to <level>]` (Settings >
-  Remote check host > When the host is down) makes heavy checks wait for the
-  host instead of running here. A check above `--local-up-to` (default
-  hotfix), and every Verify plan and after-landing check, stays queued while
-  the host cannot be used: `waiting_for` says "the check host <host>
-  (<reason>)", `Check::host_wait` carries the reason, since when it is down
-  and the probe interval (2 min); `sambl check run` prints "queued: waiting
-  for the check host ..." and the Checks view "Waiting for the check host
-  ..., down since 23:04". It holds a remote slot (never the local one), its
-  time limit does not run, a probe that succeeds lets it sync and run there,
-  and `sambl check cancel` ends it at once. Checks at or below the level,
-  `--where local` and `--local` commands still run here at once. A host with
-  no pinned key or no ssh still falls back. `--fallback local` (the default)
-  is the behaviour above; `sambl check-host` shows which is set.
-- **Where it ran**: `Check::remote {host, fallback}` and each step result's
-  `host` (`None` = this PC).
-- **Workers**: in a workspace that uses the host, the testing section of a
-  worker's brief says to run builds and tests through `sambl check run`
-  (`--commands '<cmd>'` for one) instead of in their shell, and that they
-  run in a Linux shell there, so commands must be POSIX.
-
-### Powering the box on and off (Scaleway)
-
-With power control the daemon starts and stops the box itself
-(`check_host/power.rs`, `scaleway.rs`, `power_daemon.rs`):
-
-```
-sambl check-host power --scaleway nl-ams-1/<server id> --token-file <file>
-sambl check-host power            # state: off, starting, up, stopping or error
-sambl check-host power on|off     # now
-sambl check-host power --ask      # each power-on waits for a brief; --auto again to stop
-sambl check-host power --idle 45m # 0 = never power off; default 30 min
-sambl check-host power --none     # no power control
-```
-
-- **Power on** (default `auto`): when a stage of a plan in a workspace that
-  uses the host starts, and when a remote check is queued (it boots while the check waits
-  for its slot). A check whose host does not answer powers it on and probes
-  it every 10 s up to `boot_wait` (default 5 min), else its commands run
-  here ("still booting after ..."). The daemon reads the server's state
-  first, so a server already starting gets no second `poweron`. With
-  `--ask` a check that needs the box raises a "Power on <host> for check-N?"
-  brief to the user; no answer within the boot wait runs it here.
-- **Power off**: after the idle time with no remote check queued or running
-  there and no running plan (an active attempt) in a workspace that uses the
-  host, from the maintenance thread (every 15 s). A check queued meanwhile
-  cancels a pending power-off. `poweroff` keeps the server's volumes:
-  Block Storage (SBS) volumes stay as they are, and while off only the
-  volumes and the flexible IP are billed (Scaleway docs, "How to power off
-  your Instance", checked 2026-10-12). Use Block Storage, not a local
-  volume (power-off moves local volumes to a volume store and back), and a
-  flexible IP, which stays across power cycles, as the destination.
-- **Errors**: an API failure makes the check run here ("powering it on
-  failed: the Scaleway API answered 403 ...") and raises one
-  `check-host-power` attention item, cleared once a call works
-  again; a failed host is skipped for 2 minutes.
-- **The token**: an IAM API key allowed to power the project's instances, in
-  `<data dir>/check-hosts/scaleway-token` (readable by you only; `--token-file`
-  takes a file holding the key alone or a `SCW_SECRET_KEY=` line, such as
-  `scaleway.env`; `--token-stdin` reads it from stdin; never an argument),
-  else `SCW_SECRET_KEY` in the daemon's environment. It goes only into the
-  `X-Auth-Token` header; API requests are logged without headers and error
-  texts are scrubbed of it. `SAMBL_SCALEWAY_API_URL` points the daemon at
-  another API (the tests' fake); in test mode it refuses the real one.
-- It never creates, deletes or resizes servers or volumes: the only actions
-  sent are `poweron` and `poweroff`.
-
-**`VERIFY_OUT`**: after a remote command, its `VERIFY_OUT` comes back as tar
-over the same ssh line into the step's local `VERIFY_OUT` (Windows'
-`tar.exe` extracts it), so screenshots and reports land where local runs
-leave them; the log says "VERIFY_OUT copied back from ...". A failed copy
-is a "could not copy VERIFY_OUT back" line and leaves the step's result as
-it was; over 1 GiB is not copied; a cancelled command's is only removed.
-
-**Trim**: the maintenance thread trims the box hourly, only while the
-daemon saw it up (a check probed it) and it is not powered off; it never
-powers it on for that. It removes a remote checkout whose local checkout
-is gone (each remote checkout notes its local one in
-`<base>/<ws>/state/<key>/local`; checkouts made before stage 4 have no
-note and go only by age) or that no check used for 14 days, package cache
-files under `<base>/cache` unused for 14 days, and `VERIFY_OUT` folders an
-interrupted check left two days ago; while the volume has under 5 GiB
-free, it removes the other remote checkouts too, least recently used
-first, until it has. A remote checkout a check holds is never touched.
-`sambl check-host` shows the remote disk: what Sambl keeps under the base
-folder, what is free, and what the last trim removed.
+The remote check host and cloud workers are private-build features: not in
+the public version (their docs are not published). The private build
+describes them in docs/check-host-and-cloud-ops.md.
 
 ## Roles
 
@@ -1453,6 +2150,23 @@ Terminals tab's Roles group (see "Roles in the UI").
   mistakes are refused, not routed. Knowledge reviews opened after landing
   go to the Coordinator (with the plan's run ID); the final verification's
   review before landing stays with the plan's orchestrator.
+- **Roles of another workspace** (plan run-432005). `--to
+  role:<slug>@<workspace>` or `--to <slug>@<workspace>` (`coordinator@web`)
+  reaches a role of the named workspace from any pane, with or without
+  `--run`. `<workspace>` is the workspace's display name, its root folder's
+  name or its ID (`root:<path>`), case-insensitively; the sender's own
+  workspace is the same as the bare ID. The message goes in the role's
+  own run (`role-<slug>-<hash>`), so it is queued, woken and shown in that
+  role's pane and conversation like any message to it. A role's message
+  in another workspace (that way, or with `--run <a plan there> --to
+  coordinator`) is signed `role:<slug>@<workspace>` (`role_sender`: the
+  name, or the ID when another workspace shares that name), which is the
+  address its reply hint names and needs no `--run`. Refused, with what is
+  known: an unknown workspace (lists the names to use), an unknown role
+  there (lists its roles as `role:<slug>@<workspace>`), a name two
+  workspaces share (lists their IDs). An agent of a plan that sends this
+  way is signed with its agent ID, which a reply from the other workspace
+  cannot reach.
 - **Permissions** (amended 2026-11-21, plan run-307704). A role pane's
   agent runs every command: plans (`plan create`, `plan start`, `plan
   add`/`edit`/`accept`/`update`/`archive`, `plan pause --stop-workers`,
@@ -1478,8 +2192,9 @@ Terminals tab's Roles group (see "Roles in the UI").
   come from its role ID, not its passing agent ID; its briefs go to the
   user.
 - **Loop guard.** `--forward <message id>` (and every routing) adds a hop;
-  a message with more than 3 hops, or the 21st between the same two roles
-  within an hour (counted in memory), is held: archived as `held by the
+  a message with more than 3 hops, or the 21st from one role to another
+  within an hour (counted in memory per workspace and role at each end, so
+  `role:x` and `role:x@<ws>` of the same role count as one), is held: archived as `held by the
   loop guard: ...` with a `role-loop` attention item. A role that cannot
   start for waiting messages raises `role-wake-failed`.
 
@@ -1588,17 +2303,22 @@ pushes on its own.
   read at the local tip), other CI configs, Prisma migrations added in the
   range and where a push applies them, the latest after-landing check of
   each plan (matched by its landed tip; multi-repo after-landing checks
-  record every repo's tip in `repo_commits` now), warnings and the last
-  `ReleasePushed`. Nothing touches the network: `sambl release status
+  record every repo's tip in `repo_commits` now), warnings, the last
+  `ReleasePushed` and the repo's last release (`last_release`). A repo
+  whose local base tip has the tree of its last release is
+  `unchanged_since_release`: nothing to release, whatever the commits
+  ahead (an empty commit, a revert pair); it is not pushable, a proposal
+  names it ("unchanged since release brief-9 (abc1234): nothing to
+  release") and the release train view says so. Nothing touches the network: `sambl release status
   --fetch` (the user's only; refused for agents and roles) fetches
   `origin <base>` first, with no prompts and a 3-minute limit.
 - **Off the lock, cached.** The maintenance thread looks every 10 s: the
   base and `origin/<base>` tips are read from ref files under the lock
   (`ref_tip_from_files`), and a repo is recomputed only when they moved
-  (the Git part) or a `run-landed`, `check-finished` or `release-pushed`
-  event was journaled since (the journal part). Git runs without the
-  lock; the snapshot's `releases` is the cache (empty until the first
-  round). `ReleaseStatus` (`sambl release status`) computes the asked
+  (the Git part) or a `run-landed`, `check-finished`, `release-pushed` or
+  `release-recorded` event was journaled since (the journal part). Git
+  runs without the lock; the snapshot's `releases` is the cache (empty
+  until the first round). `ReleaseStatus` (`sambl release status`) computes the asked
   repos at once the same way, between looks.
 - **Briefs.** `ReleasePropose` (`sambl release propose [--repo <rel>]`,
   the Coordinator's or another role's pane of that workspace, or the
@@ -1629,8 +2349,24 @@ pushes on its own.
   (`ReleasePushed.plans`) is a `check-failed` with the argument `pushed`
   and goes to the Coordinator whatever it subscribed to. The daily summary
   lists repos with landed work not pushed.
-- **Journal.** `ReleasePushed` has no table: `Journal::release_pushes`
-  reads the events by kind (indexed), so old journals need no migration.
+- **Last release.** A push that went through also journals
+  `ReleaseRecorded { record }` per repo (`ReleaseRecord`: repo, branch,
+  from, commit, tree, at, by, brief_id, check_id): here right after
+  `ReleasePushed`; for a release by SHA (Production) only once the whole
+  release ran to the end, every deploy and post-push step passed, for
+  each repo it pushed. A refused, failed or stopped release records
+  nothing, even for a repo it already pushed. The tree is read off the
+  lock right after the push (`git rev-parse <sha>^{tree}`); `check_id` is
+  the newest passing check of the workspace (not after-landing, no memory
+  cap hit, checkout unchanged while it ran) that read the repo at that
+  tree, among the newest 1500. No Git tag, nothing pushed for it.
+  `ReleaseLast` (`sambl release last [--repo <rel>]`, read-only) answers
+  each repo's last one: commit, tree, when, the push and its brief, the
+  check. Checks use it as evidence and as `SAMBL_RELEASED_<REPO>`
+  (Checks); the release state marks a repo unchanged since it (State).
+- **Journal.** `ReleasePushed` and `ReleaseRecorded` have no table:
+  `Journal::release_pushes` and `Journal::release_records` read the
+  events by kind (indexed), so old journals need no migration.
   `sambl role show --role coordinator --log` (and the role page) lists
   each push of the workspace as a `release-pushed` entry.
 
@@ -1800,11 +2536,12 @@ page, the release train" of plan run-271546:
 | `sambl role create` / `edit` / `revert --version <n>` | the user | define a role (charter, `--subscribe`, `--batch-minutes`, `--idle-minutes`, `--model`, budgets; `edit --keep-awake on\|off`, `--refresh-at HH:MM`, `--refresh-tokens <n>`, `--refresh-turns <n>`, `--memory-dir auto\|off\|<path>`) or bring back a state version |
 | `sambl role save [--file <f>]` | the role, the user | save the state file as the next version (refusals say why) |
 | `sambl role claim --plan <run> [--role <id>]` | a role (asks the user), the user (at once) | plan ownership; `--role coordinator` gives a plan back |
-| `sambl message send --to coordinator \| role:<slug> [--urgent] [--forward <id>]` | anyone | reach a role; `--urgent` skips the batch window |
+| `sambl message send --to coordinator \| role:<slug> \| role:<slug>@<workspace> [--urgent] [--forward <id>]` | anyone | reach a role (`@<workspace>`: of that workspace, from any pane); `--urgent` skips the batch window |
 | `sambl pane wake --pane pane-role-<slug>-<hash>` | the user | wake a role fresh now, even with nothing waiting; a keep-awake role that gave up or ran out of wakes starts again |
 | `sambl decision record --kind rule\|priority\|promise\|decision --text '...' [--quote ...] [--source <brief\|message id>] [--run <id> \| --workspace <id>]` | any agent, the user | record what the user decided; sent to the Coordinator as `user_decision` |
 | `sambl decision list [--since 7d] [--all]` | anyone | recorded decisions of the workspace, oldest first |
 | `sambl release status [--repo <rel>] [--fetch]` | anyone (`--fetch` the user's only) | landed work not on `origin`, what a push runs, the checks |
+| `sambl release last [--repo <rel>]` | anyone | per repo, the last release that went through: commit, tree, when, push and brief, the check that read that tree |
 | `sambl release propose [--repo <rel>]` | a role, the user | raise the release brief (Push / Not yet) for the user |
 | `sambl release propose --repo <rel> --sha <sha> [...]` | the Coordinator, a release plan's orchestrator, the user | a release by SHA to the configured release branches (see "Production") |
 | `sambl workspace prod set --repo <rel> --release-branch <b> [--order <n>]` / `--remove` | the user | a repo's release branch and push order |
@@ -1873,6 +2610,77 @@ page, the release train" of plan run-271546:
   `docs/verification/roles-e2e/` or `VERIFY_OUT`) walks a landing, the
   Coordinator's wake, routing from an archived plan and a refused and an
   accepted Push.
+
+## Archiving plans
+
+`sambl plan archive --run <id>` (`run-set-archived`) and the batch form
+`sambl plan archive --run a,b,c` (`runs-set-archived`, also `restore`) run
+in steps with the daemon lock taken per look
+(`packages/daemon/src/archive.rs`): journal each plan's flag; stop the
+agent panes of all the plans (told to stop in one look, their exits awaited
+together without the lock, recorded in one look); close orphaned briefs,
+owe the sweep and notify the Coordinator; release held merges (`git status`
+without the lock); settle the knowledge scoped to or proposed in these
+plans and their subplans (Git without the lock; other entries are left to
+the periodic sync); then a look per plan for the plans waiting on it. A
+batch does the shared steps once and reports each plan, `archived` or
+`refused: <why>` (an unknown ID refuses only itself; the CLI exits 1 when
+any was refused). Each run logs one line:
+
+```
+INFO sambl_daemon::archive: plans archived plans=3 refused=0 ms=1700 steps=journal=88.7ms panes=102.9ms briefs=288.0ms held_merges=35.4ms knowledge=700.7ms dependents=484.8ms
+```
+
+A resend of the CLI (after its 8 s read timeout) never runs the archive
+again: it waits for the first run's answer (`request-replay`).
+
+`a_live_journal_copy_times_archive` (`packages/daemon/src/live_copy_tests.rs`,
+ignored) times every lock hold of archives and restores on a copy of the
+live journal; `SAMBL_ARCHIVE_RUNS=a,b,c` picks the plans.
+
+Measured there (debug build, 2026-12-13 copy, three unlanded plans of a
+workspace with 266 plans and ~700 knowledge entries): one archive took
+11.8-13.1 s, 11 s of it the knowledge settle, which checked the plan branch
+of every entry pending landing in the whole journal with a git process
+each; the longest lock hold was the dependents look (0.62-0.68 s, every
+plan's stages and attempts decoded for the plan waits). Settling only the
+archived plans' entries, remembering branch checks within a sync, and
+reading only the waited-for plans' stages and attempts brought one archive
+to about 1.0 s (longest hold 0.22 s) and all three at once to 1.7 s
+(three one by one took 37 s). Landings had a worse hold in the same
+settle: notifying each plan's live orchestrator decoded all panes and
+attempts per plan (8-43 s under the lock in the live log); it now looks
+at live agents only.
+
+### Keep pin and archive suggestions
+
+Nothing archives a plan on its own. `sambl plan keep --run <id> [--off]`
+(`run-set-kept`, event `RunKept`, `Run.kept`) pins a plan; `plan list`
+reads `kept` beside its status (`--kept`/`--not-kept` filter on it),
+`plan status` ends its first line with `· kept`, and snapshots and the app
+API carry the flag. The daemon's own cleanup skips a kept plan where it acts
+on the whole plan (`packages/daemon/src/keep.rs` lists them): the plan
+worktree removal right after a landing, the sweep of landed plans' worktrees,
+the sweep of archived plans' worktrees and branches (a kept plan that is
+archived keeps both until the pin is off) and the pruning of chat files
+older than 30 days. The pin keeps the worktree, not its build caches: they
+are trimmed as for any plan (finished, idle, or short of space). Per-attempt
+cleanup (merged worker checkouts and branches, scratch folders, dead panes)
+is unchanged.
+
+`sambl plan archive-suggestions [--root <dir>] [--days <n>]`
+(`plan-archive-suggestions`, read-only) lists the plans that are not
+archived, done, landed, released where the workspace has a release train,
+not kept, and without user contact for N days (the workspace's
+`archive_suggest_after_days`, default 14, set with `sambl workspace
+settings --archive-suggest-after-days`; plans with no recorded contact
+count too). A workspace has a release train when its release state has a
+repo with an origin or a release push was journaled for it; a landing is
+released when a journaled push lists the plan, or when its repo's release
+state (read without error) does not list it among the landings waiting for
+a push. Each suggestion says why (last contact, landing, release); the CLI
+ends with `sambl plan archive --run a,b,c` for all of them. The journal is
+read off the daemon lock.
 
 ## Clock, suspend and resume
 

@@ -117,6 +117,18 @@ fn the_section_differs_per_level() {
     }
     assert!(change.contains("Fill in the placeholders: {changed_packages} = the packages"));
     assert!(change.contains("{test_filter} = a name filter"));
+    // Where commands are listed, one line names the level checks pass on.
+    for (text, level) in [
+        (&hotfix, "hotfix"),
+        (&change, "change-only"),
+        (&affected, "affected"),
+        (&full, "full"),
+    ] {
+        let line = format!("`sambl check run` gives each command SAMBL_CHECK_LEVEL={level}.");
+        assert_eq!(run_part(text).matches(&line).count(), 1, "{text}");
+    }
+    let generic = section(at(TestLevel::ChangeOnly), None, "");
+    assert!(!generic.contains("SAMBL_CHECK_LEVEL"), "{generic}");
 }
 
 #[test]
@@ -260,6 +272,7 @@ fn the_reason_the_raise_and_the_plan_rules_are_stated() {
         final_verification: FinalVerification {
             mode: Some(FinalVerificationMode::None),
             when: None,
+            scope: None,
         },
         ..TestingSettings::default()
     });
@@ -384,6 +397,8 @@ fn plan_with_stage(
             test_level_reason: why.map(String::from),
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
     let stage = daemon.snapshot().unwrap().stages.pop().unwrap();
@@ -492,7 +507,8 @@ fn worker_briefs_carry_the_section_from_the_workspace_commands() {
     let host = CheckHost {
         destination: "sambl@box".into(),
         port: None,
-        host_key: None,
+        #[cfg(sambl_check_host)]
+        pin: Default::default(),
         base_dir: "/srv/sambl".into(),
         slots: None,
         memory_limit_mb: None,
@@ -857,4 +873,79 @@ fn an_attempt_over_its_budget_multiple_gets_an_attention_item_unless_stalled() {
         })
         .unwrap();
     assert!(item(&daemon).is_none());
+}
+
+#[test]
+fn a_long_command_is_cut_in_the_section_but_runs_whole() {
+    let long = format!(
+        "node scripts/fast-checks.mjs --repos {}",
+        "web-app-one,".repeat(150)
+    );
+    assert!(long.chars().count() > TEST_COMMAND_SHOWN && long.chars().count() <= TEST_COMMAND_MAX);
+    let commands = TestCommands {
+        affected: vec![long.clone(), "cargo test".into()],
+        full: vec![format!("{long} --full")],
+        ..TestCommands::default()
+    };
+    assert_eq!(commands.normalized().unwrap(), commands);
+    let text = section(at(TestLevel::Affected), Some(&commands), "");
+    let (shown, _) = shown_command(&long);
+    let cut = format!(
+        "`{shown}` (cut here from {} characters; `sambl check run --level` runs it whole, `sambl workspace knowledge show --section test-commands` shows it)",
+        long.chars().count()
+    );
+    assert!(run_part(&text).contains(&cut), "{text}");
+    assert!(run_part(&text).contains("- `cargo test`\n"), "{text}");
+    // A higher level's long command is cut in "Do not run" too.
+    assert!(
+        skip_part(&text).contains("characters; `sambl check run --level` runs it whole"),
+        "{text}"
+    );
+    assert!(!text.contains(&long), "{text}");
+    // What runs is the whole command.
+    assert!(commands.runs_at(TestLevel::Affected).contains(&long));
+}
+
+#[test]
+fn a_long_workspace_command_is_cut_in_briefs_and_the_orchestrator_block() {
+    let root = Root::new("long-command");
+    let mut daemon = Daemon::in_memory().unwrap();
+    let (run, stage, attempt) = plan_with_stage(
+        &mut daemon,
+        &root,
+        Some(TestLevel::Affected),
+        Some("long commands"),
+        "Add the store.",
+    );
+    let long = format!(
+        "node scripts/fast-checks.mjs {}",
+        "--repo web-app-one ".repeat(100)
+    );
+    let long = long.trim_end().to_string();
+    assert!(long.chars().count() > TEST_COMMAND_SHOWN && long.chars().count() <= TEST_COMMAND_MAX);
+    write_commands(
+        &mut daemon,
+        &run,
+        TestCommands {
+            affected: vec![long.clone()],
+            ..TestCommands::default()
+        },
+        "",
+    );
+    let (shown, _) = shown_command(&long);
+    let brief = daemon.worker_brief(&attempt, &stage).unwrap();
+    assert!(
+        brief.contains(&format!("- `{shown}` (cut here from")),
+        "{brief}"
+    );
+    assert!(!brief.contains(&long), "{brief}");
+    let snapshot = daemon.snapshot().unwrap();
+    let block = daemon.knowledge_block(
+        &snapshot,
+        &run,
+        crate::knowledge::Audience::Orchestrator,
+        None,
+    );
+    assert!(block.contains(&format!("affected: `{shown}`")), "{block}");
+    assert!(!block.contains(&long), "{block}");
 }

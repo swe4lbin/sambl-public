@@ -71,6 +71,14 @@ pub struct RepoRelease {
     /// The last push Sambl made of this base.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_push: Option<ReleasePushRecord>,
+    /// The repo's last release that went through (`ReleaseRecorded`), to
+    /// this base or a release branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_release: Option<ReleaseRecord>,
+    /// The local base tip's tree is the tree of `last_release`: nothing
+    /// to release, whatever the commits ahead.
+    #[serde(default)]
+    pub unchanged_since_release: bool,
     /// Why the state could not be read (no such repo, Git failed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -82,7 +90,11 @@ pub struct RepoRelease {
 impl RepoRelease {
     /// Whether there is landed work to push: commits ahead and none behind.
     pub fn pushable(&self) -> bool {
-        self.error.is_none() && self.has_origin && self.ahead > 0 && self.behind == 0
+        self.error.is_none()
+            && self.has_origin
+            && self.ahead > 0
+            && self.behind == 0
+            && !self.unchanged_since_release
     }
 }
 
@@ -133,4 +145,48 @@ pub struct ReleasePushRecord {
     /// The release brief whose Push ran it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_id: Option<String>,
+}
+
+/// A release that went through (`ReleaseRecorded`): the push of `commit`
+/// to `branch` on origin and every step after it passed. Written once per
+/// repo when the whole release ended well; a release that failed or
+/// stopped records nothing. No Git tag, nothing pushed for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReleaseRecord {
+    pub workspace_id: String,
+    /// Repo path below the workspace root; empty for a single-repo
+    /// workspace.
+    #[serde(default)]
+    pub repo: String,
+    /// The branch it pushed to: the base, or a release branch.
+    pub branch: String,
+    /// `origin/<branch>` before; empty when the remote had no such branch.
+    #[serde(default)]
+    pub from: String,
+    /// The released commit.
+    pub commit: String,
+    /// Its tree: a later tree equal to it is unchanged since this release.
+    pub tree: String,
+    /// Epoch ms.
+    pub at: String,
+    /// Who approved it: "user" or a paired device.
+    #[serde(default)]
+    pub by: String,
+    /// The release brief whose Push ran it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_id: Option<String>,
+    /// The newest passing check that read this repo at `tree` when it was
+    /// released: the evidence later checks reuse for its commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<String>,
+}
+
+impl ReleaseRecord {
+    /// How people name it: its brief, else its commit.
+    pub fn label(&self) -> String {
+        match &self.brief_id {
+            Some(brief) => brief.clone(),
+            None => self.commit.chars().take(7).collect(),
+        }
+    }
 }

@@ -145,16 +145,18 @@ fn issue(code: &str, problem: &str, fix: &str) -> TailscaleIssue {
 }
 
 pub(crate) fn not_installed() -> TailscaleIssue {
+    // A package-manager command where there is one; on Linux only the download
+    // page, which lists the distribution packages (no download-and-run line).
     let command = if cfg!(windows) {
-        "winget install Tailscale.Tailscale"
+        Some("winget install Tailscale.Tailscale")
     } else if cfg!(target_os = "macos") {
-        "brew install --cask tailscale"
+        Some("brew install --cask tailscale")
     } else {
-        "curl -fsSL https://tailscale.com/install.sh | sh"
+        None
     };
     TailscaleIssue {
         link: Some(DOWNLOAD_URL.into()),
-        command: Some(command.into()),
+        command: command.map(Into::into),
         ..issue(
             "not-installed",
             "Tailscale is not installed on this computer.",

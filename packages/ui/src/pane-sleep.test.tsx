@@ -112,6 +112,16 @@ describe('a sleeping orchestrator', () => {
     expect(usePool.getState().panePending).toEqual({});
   });
 
+  it('shows a pane whose agent died as asleep with Wake, not as a dead pane', async () => {
+    await act(async () => usePool.getState().applySnapshot(snapshot([orchestrator(asleep({ reason: 'exited' }))])));
+    act(() => root.render(<OrchView />));
+    const pane = host.querySelector('.pane-sleeping')!;
+    expect(pane.querySelector('.pane-sleeping-why')?.textContent).toMatch(/Went to sleep 5m ago because its agent exited/);
+    expect(pane.querySelector('.sleep-card-text')?.textContent).toBe('5m · wakes on message');
+    await click('Wake');
+    expect(commands().at(-1)).toEqual({ kind: 'pane-wake', pane_id: 'pane-orch', fresh: false });
+  });
+
   it('says when it cannot resume and offers a new orchestrator instead', async () => {
     const reason = 'Claude Code never wrote a transcript for this pane, so there is no conversation to resume';
     await act(async () => usePool.getState().applySnapshot(snapshot([orchestrator(asleep({ reason: 'restart', cannot_resume: reason }))])));
@@ -175,7 +185,7 @@ describe('sleeping panes on the Terminals board and Home', () => {
   it('marks sleeping panes and never counts them as live', () => {
     const meta = { kind: 'agent' as const, lifecycle: 'sleeping' as const };
     expect(paneActivityState(meta, undefined)).toBe('Sleeping');
-    // A sleeping orchestrator keeps its pane but is no live agent: the header counter and the cards leave it out.
+    // A sleeping orchestrator keeps its pane but is no live agent: the header counter leaves it out.
     const counts = agentCounts({
       agents: [{ id: 'agent-1', run_id: 'run-1', pane_id: 'pane-live' }],
       paneMeta: { 'pane-orch': meta, 'pane-live': { kind: 'agent', lifecycle: 'live' } },

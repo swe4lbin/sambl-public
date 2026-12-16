@@ -610,7 +610,7 @@ impl Daemon {
         }) {
             report.never_full.push(lint_item(
                 entry,
-                "only in the index of every worker brief: shorten it, pin it, merge it or name its id in the stage or plan notes that need it".into(),
+                "in full in no worker brief, found only by search: shorten it, pin it, merge it or name its id in the stage or plan notes that need it".into(),
             ));
         }
         if let Some(repos) = crate::knowledge::workspace_repos(&snapshot, workspace_id) {
@@ -642,7 +642,7 @@ impl Daemon {
         let runs = workspace_runs(&snapshot, workspace_id);
         let root = runs.first().map(|run| run.root.as_str()).unwrap_or("");
         let label = format!(
-            "{} knowledge has outgrown worker briefs: {count} active entries, {} characters (soft limits {KNOWLEDGE_SOFT_ENTRIES} entries, {} characters); a worker brief holds {} characters of entries, the rest only as index lines. Run `sambl workspace knowledge lint` to merge, shorten or retire entries.",
+            "{} knowledge has outgrown worker briefs: {count} active entries, {} characters (soft limits {KNOWLEDGE_SOFT_ENTRIES} entries, {} characters); a worker brief holds {} characters of entries, the rest only by search. Run `sambl workspace knowledge lint` to merge, shorten or retire entries.",
             workspace_label(&snapshot, workspace_id, root),
             thousands(total),
             thousands(KNOWLEDGE_SOFT_CHARS),

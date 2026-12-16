@@ -601,7 +601,8 @@ impl Daemon {
                 .outbox
                 .get(&pane.0)
                 .is_some_and(|queue| !queue.is_empty())
-            || self.has_pending_for(pane)?)
+            || self.has_pending_for(pane)?
+            || self.account_move_holds_messages(pane)?)
     }
 
     /// Type the oldest outbox entry of each pane whose input box is idle.
@@ -1222,11 +1223,13 @@ impl Daemon {
             .any(|prompt| cut_end_of(prompt, typed))
     }
 
-    /// The transcript of `agent`'s Claude Code session, once it wrote one.
+    /// The transcript of `agent`'s Claude Code session, once it wrote one
+    /// (in its account's folder).
     fn transcript(&mut self, agent: &AgentId) -> Option<std::path::PathBuf> {
-        let config = self.claude_config.clone()?;
         let pane = self.live_agent_pane(agent).ok()??;
-        let native = self.pane(&pane).ok()?.restart?.profile.native_session?;
+        let profile = self.pane(&pane).ok()?.restart?.profile;
+        let config = self.claude_folder_of(&profile)?;
+        let native = profile.native_session?;
         if native.provider != sambl_harness_claude::PROVIDER {
             return None;
         }
@@ -1268,25 +1271,35 @@ impl Daemon {
 }
 
 /// Longest a cloud follow-up may take (ADR-009 section 3: 3-5 s seen).
+#[cfg(sambl_cloud)]
 pub(crate) const CLOUD_FOLLOW_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Longest text one follow-up carries: Windows caps a command line at
 /// 32767 characters.
+#[cfg(sambl_cloud)]
 const CLOUD_FOLLOW_UP_MAX_CHARS: usize = 30_000;
 
 /// What a cloud follow-up came to: `Ok` only on `{"ok":true}`.
+#[cfg(sambl_cloud)]
 pub(crate) type FollowUp = Result<(), String>;
 
 /// Send `text` to cloud `session` as a follow-up: `claude -p "<text>"
 /// --cloud <session> --output-format json`, from `dir` (the workspace's
 /// launcher clone), without the `SAMBL_*`/`CLAUDE*`/`ANTHROPIC*`
-/// variables, within [`CLOUD_FOLLOW_UP_TIMEOUT`]. This replaces typing into
+/// variables but the config folder of the session's non-default `account`
+/// (`cloud_start::launcher_env`), within [`CLOUD_FOLLOW_UP_TIMEOUT`]. This replaces typing into
 /// a pane for a cloud attempt: there is no input box to wait for and no
 /// submit to confirm. Delivered only when Claude Code answers
 /// `{"ok":true,...}`; anything else is the error to show. In test mode
 /// only the fake `claude` runs (the guard panics on a real one). Runs
 /// outside the daemon lock.
-pub(crate) fn cloud_follow_up(dir: &std::path::Path, session: &str, text: &str) -> FollowUp {
+#[cfg(sambl_cloud)]
+pub(crate) fn cloud_follow_up(
+    dir: &std::path::Path,
+    session: &str,
+    text: &str,
+    account: Option<&ClaudeAccountRef>,
+) -> FollowUp {
     use std::io::Read;
     let path = std::env::var_os("PATH").unwrap_or_default();
     let binary = match crate::test_mode::fake_launch("claude") {
@@ -1317,11 +1330,18 @@ pub(crate) fn cloud_follow_up(dir: &std::path::Path, session: &str, text: &str) 
     command
         .args(args)
         .current_dir(dir)
+        // The real git first, past Git's launcher (`sambl_natives::git`).
+        .env("PATH", sambl_natives::git::child_path(&path))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    for name in crate::cloud_start::dropped_env() {
+    let (dropped, account_env) =
+        crate::cloud_start::launcher_env(crate::cloud_start::dropped_env(), account);
+    for name in dropped {
         command.env_remove(name);
+    }
+    if let Some((name, value)) = account_env {
+        command.env(name, value);
     }
     let mut child = command
         .spawn()
@@ -1363,6 +1383,7 @@ pub(crate) fn cloud_follow_up(dir: &std::path::Path, session: &str, text: &str) 
 
 /// Judge a follow-up's output: `{"ok":true}` on a line of stdout is
 /// delivered; else the answer's error, stderr or the exit code.
+#[cfg(sambl_cloud)]
 pub(crate) fn follow_up_answer(stdout: &str, stderr: &str, code: Option<i32>) -> FollowUp {
     let answer = stdout
         .lines()
@@ -1400,6 +1421,7 @@ pub(crate) fn follow_up_answer(stdout: &str, stderr: &str, code: Option<i32>) ->
 mod tests {
     use super::*;
 
+    #[cfg(sambl_cloud)]
     #[test]
     fn a_follow_up_is_delivered_only_on_ok_true() {
         let ok = r#"{"ok":true,"session_id":"session_1","url":"https://claude.ai/code/session_1"}"#;

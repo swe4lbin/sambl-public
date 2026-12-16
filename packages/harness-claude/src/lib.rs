@@ -6,7 +6,9 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod limit;
 pub mod permission;
+pub mod usage;
 
 /// `NativeSessionRef::provider` for Claude Code sessions.
 pub const PROVIDER: &str = "claude";
@@ -19,7 +21,8 @@ pub const SYSTEM_PROMPT_FLAG: &str = "--append-system-prompt";
 /// act as that session's nested helper, which among other things turns
 /// transcript saving off and so breaks `--resume`. Sambl sessions are
 /// independent, so these are dropped; user preferences such as
-/// `ANTHROPIC_*` or `CLAUDE_CONFIG_DIR` pass through.
+/// `ANTHROPIC_*` or `CLAUDE_CONFIG_DIR` pass through (the default Claude
+/// account's folder; a pane on another account gets its own set).
 pub const PARENT_SESSION_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -52,9 +55,20 @@ pub fn launch_argv(session: Session<'_>, allow_sambl: bool) -> Vec<String> {
     match session {
         Session::Fresh(id) => argv.extend(["--session-id".into(), id.into()]),
         Session::Resume(id) => argv.extend(["--resume".into(), id.into()]),
+        Session::Fork { id, from } => argv.extend([
+            "--session-id".into(),
+            id.into(),
+            FORK_SESSION_FLAG.into(),
+            "--resume".into(),
+            from.into(),
+        ]),
     }
     argv
 }
+
+/// With `--resume`, continues the conversation as a new session (the one
+/// `--session-id` names) instead of appending to the resumed one.
+pub const FORK_SESSION_FLAG: &str = "--fork-session";
 
 /// Bypasses every permission prompt. Opt-in through Sambl settings only.
 pub const SKIP_PERMISSIONS_FLAG: &str = "--dangerously-skip-permissions";
@@ -111,6 +125,23 @@ pub const PERMISSION_COMMAND: &str = "sambl brief permission";
 /// hook's additional context ([`context_hook_output`]), or nothing.
 pub const DIGEST_COMMAND: &str = "sambl agent digest";
 
+/// `StopFailure` errors other than `rate_limit` (Claude Code 2.1.283): the
+/// turn ended without an answer, reported as a plain turn end.
+pub const STOP_FAILURE_ERRORS: [&str; 12] = [
+    "overloaded",
+    "authentication_failed",
+    "oauth_org_not_allowed",
+    "account_on_hold",
+    "verification_required",
+    "billing_error",
+    "invalid_request",
+    "model_not_found",
+    "server_error",
+    "max_output_tokens",
+    "cloud_credential_error",
+    "unknown",
+];
+
 /// Seconds Claude Code gives the permission hook beyond the brief's own
 /// timeout, so the command always ends (and defers) before it is killed.
 const PERMISSION_HOOK_SLACK_SECS: u64 = 60;
@@ -162,16 +193,30 @@ const PERMISSION_HOOK_SLACK_SECS: u64 = 60;
 ///   Sambl's knowledge digest arrives this way. `PostToolUse` takes the same
 ///   output but runs after every tool call: not registered (a process per
 ///   tool call; the agent's next `sambl` command prints the digest anyway).
+/// - `StopFailure` fires instead of `Stop` when an API error ended the
+///   turn (fire-and-forget: its output and exit code are ignored). It adds
+///   `error` (the matcher field: [`STOP_FAILURE_ERRORS`] or `rate_limit`),
+///   optional `error_details` and `last_assistant_message`. `rate_limit` is
+///   a usage limit: `--event limit` reports the window and reset
+///   ([`limit`]); the other errors end the turn like `Stop` (`--event
+///   failure`). Without it a pane at its limit sent no turn end at all.
 /// - Transcript lines are JSON objects; assistant turns have
 ///   `"type":"assistant"` and `message.content` blocks, text in
 ///   `{"type":"text","text":...}`.
 pub fn session_hooks_settings(permission_timeout_secs: Option<u64>) -> String {
     let command = |command: String, timeout: u64| serde_json::json!({ "hooks": [{ "type": "command", "command": command, "timeout": timeout }] });
-    let mut idle = command(format!("{WAITING_COMMAND} --event idle"), 15);
-    idle["matcher"] = "idle_prompt".into();
+    let matching = |matcher: &str, event: &str| {
+        let mut hook = command(format!("{WAITING_COMMAND} --event {event}"), 15);
+        hook["matcher"] = matcher.into();
+        hook
+    };
     let mut hooks = serde_json::json!({
         "Stop": [command(format!("{WAITING_COMMAND} --event stop"), 15)],
-        "Notification": [idle],
+        "StopFailure": [
+            matching("rate_limit", "limit"),
+            matching(&STOP_FAILURE_ERRORS.join("|"), "failure"),
+        ],
+        "Notification": [matching("idle_prompt", "idle")],
         "UserPromptSubmit": [command(DIGEST_COMMAND.into(), 15)],
     });
     if let Some(secs) = permission_timeout_secs {
@@ -207,9 +252,16 @@ pub fn session_hooks_argv(permission_timeout_secs: Option<u64>) -> Vec<String> {
 /// JSON) is taken out and its keys merged into the hooks settings, the
 /// session's hooks winning. Settings that cannot be read are dropped: the
 /// hooks matter more.
+///
+/// `status_line`: add Sambl's usage statusLine ([`usage::status_line_setting`],
+/// it needs `SAMBL_USAGE_DIR` and `SAMBL_AGENT_ID` in the pane's
+/// environment). The caller leaves it out when the user's own settings
+/// define a statusLine ([`usage::user_status_line`]): `--settings` would
+/// replace theirs.
 pub fn with_session_hooks(
     mut argv: Vec<String>,
     permission_timeout_secs: Option<u64>,
+    status_line: bool,
 ) -> Vec<String> {
     let mut settings: serde_json::Value =
         serde_json::from_str(&session_hooks_settings(permission_timeout_secs))
@@ -234,6 +286,9 @@ pub fn with_session_hooks(
             }
         }
     }
+    if status_line {
+        settings["statusLine"] = usage::status_line_setting();
+    }
     argv.splice(0..0, [SETTINGS_FLAG.to_string(), settings.to_string()]);
     argv
 }
@@ -244,6 +299,25 @@ pub enum Session<'a> {
     Fresh(&'a str),
     /// Continue an existing conversation through the official flag.
     Resume(&'a str),
+    /// Continue the conversation in transcript `from` (an absolute `.jsonl`
+    /// path, possibly in another account's config folder) as the new
+    /// session `id` in this launch's folder: `--fork-session` leaves
+    /// `from` as it was. How Claude Code itself launches its background
+    /// sessions (docs/investigations/2026-12-multi-account.md, section 3).
+    Fork { id: &'a str, from: &'a str },
+}
+
+/// Whether `path` can be handed to `--resume` as a transcript file: Claude
+/// Code takes an absolute path ending in `.jsonl` as a file to load rather
+/// than a session ID.
+pub fn fork_source_ok(path: &str) -> bool {
+    let file = Path::new(path);
+    file.is_absolute()
+        && path.ends_with(".jsonl")
+        && file
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(valid_session_id)
 }
 
 /// Canonical lowercase/uppercase hyphenated UUID; nothing else is ever
@@ -292,9 +366,14 @@ pub fn new_session_id() -> String {
     )
 }
 
-/// Claude Code's config root: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+/// Claude Code's config folder variable: one folder per Claude account,
+/// each with its own login. The default account runs without it.
+pub const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
+
+/// Claude Code's config root: `CLAUDE_CONFIG_DIR`, else `~/.claude`. The
+/// default account's folder, in what this process sees.
 pub fn config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()) {
+    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV).filter(|dir| !dir.is_empty()) {
         return Some(PathBuf::from(dir));
     }
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
@@ -464,6 +543,21 @@ mod tests {
             launch_argv(Session::Resume("id"), false),
             vec!["--resume", "id"]
         );
+        let from = if cfg!(windows) {
+            r"C:\Users\u\.claude\projects\p\0d0f9ddc-6f0a-4e1c-9b8a-2b3c4d5e6f70.jsonl"
+        } else {
+            "/home/u/.claude/projects/p/0d0f9ddc-6f0a-4e1c-9b8a-2b3c4d5e6f70.jsonl"
+        };
+        assert_eq!(
+            launch_argv(Session::Fork { id: "new", from }, false),
+            ["--session-id", "new", "--fork-session", "--resume", from]
+        );
+        assert!(fork_source_ok(from));
+        assert!(!fork_source_ok(
+            "projects/p/0d0f9ddc-6f0a-4e1c-9b8a-2b3c4d5e6f70.jsonl"
+        ));
+        assert!(!fork_source_ok(&from.replace(".jsonl", ".json")));
+        assert!(!fork_source_ok(&from.replace("0d0f9ddc", "not-an-id")));
         // The session's own rules follow sambl's; unsafe ones are dropped.
         assert_eq!(
             allowed_tools_argv(true, &["Bash(npm test:*)".into(), "--evil".into()]),
@@ -504,10 +598,18 @@ mod tests {
             parsed,
             serde_json::json!({"hooks":{
                 "Stop":[{"hooks":[{"type":"command","command":"sambl agent waiting --event stop","timeout":15}]}],
+                "StopFailure":[
+                    {"matcher":"rate_limit","hooks":[{"type":"command","command":"sambl agent waiting --event limit","timeout":15}]},
+                    {"matcher":"overloaded|authentication_failed|oauth_org_not_allowed|account_on_hold|verification_required|billing_error|invalid_request|model_not_found|server_error|max_output_tokens|cloud_credential_error|unknown",
+                     "hooks":[{"type":"command","command":"sambl agent waiting --event failure","timeout":15}]}
+                ],
                 "Notification":[{"matcher":"idle_prompt","hooks":[{"type":"command","command":"sambl agent waiting --event idle","timeout":15}]}],
                 "UserPromptSubmit":[{"hooks":[{"type":"command","command":"sambl agent digest","timeout":15}]}]
             }})
         );
+        // A usage limit is never also a plain failure: the matchers are
+        // exact names, the limit's only in the first.
+        assert!(!STOP_FAILURE_ERRORS.contains(&"rate_limit"));
         let with: serde_json::Value =
             serde_json::from_str(&session_hooks_settings(Some(600))).unwrap();
         assert_eq!(
@@ -541,27 +643,52 @@ mod tests {
             file.to_string_lossy().into_owned(),
             "brief".into(),
         ];
-        let merged = with_session_hooks(argv, None);
+        let merged = with_session_hooks(argv, None, false);
         assert_eq!(merged.iter().filter(|arg| *arg == "--settings").count(), 1);
         assert_eq!(merged[0], "--settings");
         assert_eq!(&merged[2..], ["--model", "opus", "brief"]);
         let mut expected: serde_json::Value =
             serde_json::from_str(&session_hooks_settings(None)).unwrap();
         expected["autoMemoryDirectory"] = "C:/m/memory".into();
+        let merged_settings = serde_json::from_str::<serde_json::Value>(&merged[1]).unwrap();
+        assert_eq!(merged_settings, expected);
+        // The limit hook survives the merge: the file's own hooks never
+        // replace the session's.
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&merged[1]).unwrap(),
-            expected
+            merged_settings["hooks"]["StopFailure"][0]["matcher"],
+            "rate_limit"
+        );
+        assert_eq!(
+            merged_settings["hooks"]["StopFailure"][0]["hooks"][0]["command"],
+            "sambl agent waiting --event limit"
         );
         // Without one it is session_hooks_argv in front; an unreadable file
         // is dropped and the hooks stay.
         assert_eq!(
-            with_session_hooks(vec!["x".into()], Some(60)),
+            with_session_hooks(vec!["x".into()], Some(60), false),
             [session_hooks_argv(Some(60)), vec!["x".to_string()]].concat()
         );
         let missing = root.join("missing.json").to_string_lossy().into_owned();
         assert_eq!(
-            with_session_hooks(vec!["--settings".into(), missing], None),
+            with_session_hooks(vec!["--settings".into(), missing], None, false),
             session_hooks_argv(None)
+        );
+        // The usage statusLine rides in the same settings, over a merged
+        // file's own.
+        let with_line = with_session_hooks(
+            vec![
+                "--settings".into(),
+                r#"{"statusLine":{"type":"command","command":"x"}}"#.into(),
+            ],
+            None,
+            true,
+        );
+        assert_eq!(with_line.len(), 2);
+        let settings = serde_json::from_str::<serde_json::Value>(&with_line[1]).unwrap();
+        assert_eq!(settings["statusLine"], usage::status_line_setting());
+        assert_eq!(
+            settings["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "sambl agent waiting --event stop"
         );
     }
 

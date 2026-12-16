@@ -187,11 +187,9 @@ ends both. Backoff, give-up limit and what survives a restart:
   that stops answering; the window uses it to tell sambld from another
   program on the port.
 - `sambl daemon autostart on|off|status [--project <path>] [--json]`: an
-  opt-in `HKCU\…\Run` entry (Windows) that runs `sambl daemon start` at
-  sign-in. Only this command writes it. `--json` prints `{"autostart":
-  "on"|"off", "command": …|null, "notes": [...]}`. Elsewhere it fails with a
-  pointer to systemd/launchd. `$SAMBL_AUTOSTART_KEY` (tests) names another
-  key under `HKEY_CURRENT_USER`.
+  opt-in start at sign-in (Windows) that runs `sambl daemon start`. Only this
+  command writes it. Not in the public build (2026-12): `docs/autostart.md`,
+  which the public export leaves out, has the details.
 - The log's start line ends with `build=debug` or `build=release`.
 
 ## Addendum (2026-10-01): API token and protocol handshake
@@ -255,6 +253,7 @@ list of layers), gives every effective value with its source.
 | `--min-test-level` / `--max-test-level` | the same | `hotfix` / `full` |
 | `--final-verification` | `none`, `full-suites`, `full-suites-e2e` | `full-suites-e2e` |
 | `--final-verification-when` | `before-landing`, `after-landing` | `before-landing` |
+| `--final-verification-scope` | `incremental` (a Verify plan run after a pass skips repos whose tree it tested), `full` | `incremental` |
 | `--real-agent-checks` | `never`, `final-only`, `every-stage` | `final-only` |
 | `--budget-hotfix`, `--budget-change-only`, `--budget-affected`, `--budget-full`, `--budget-final` | minutes, 1..600 | 5, 15, 30, 60, 120 |
 
@@ -441,7 +440,7 @@ Rules:
   passed, and `Log: <path>`. Exit 0 only on pass. `--json` prints the final
   `Check`. `sambl check status [--check <id> | --run <id>] [--wait]
   [--json]`, `sambl check log [--check <id>] [--bytes <n>] [--follow]`,
-  `sambl check cancel --check <id>`, `sambl check rerun --check <id>`,
+  `sambl check cancel --check <id>`, `sambl check rerun --check <id> [--full]`,
   `sambl check fix --check <id> --target this-plan|new-plan`.
 - See docs/daemon-ops.md, "Checks".
 
@@ -583,3 +582,42 @@ word: a field added later needs exactly one entry.
 - After a change the CLI reads the record back and fails with "the daemon
   did not store --<flag>; restart it to update it" when an older daemon
   dropped a field.
+
+## Addendum (2026-12-13): worker handovers
+
+- `StageAttempt.handover` (omitted when none): a short note a worker leaves
+  for the next steps (files that matter and why, decisions made, traps
+  found, what the next step should check first). It is separate from the
+  summary, which stays the report to the orchestrator and the user; there
+  is no fallback to the summary. Worker-reported: shown as "verify before
+  relying on it" and never treated as fact.
+- `worker-done {..., handover?}`: trimmed, at most 1500 characters
+  (`MAX_HANDOVER_CHARS`); a longer one is refused with its length and the
+  limit, never cut, so the worker shortens it. It is journaled as
+  `attempt-handover-set {attempt_id, handover?, by}` in the same batch as
+  the attempt's finish (and kept in the pending-done record, so a restart
+  that settles a merged done keeps it), and the orchestrator's
+  `worker_done` message adds it after the summary under "Handover for the
+  next steps (worker-reported; verify before relying on it):". A reused
+  worker's next-stage prompt carries the handover instead of the first
+  1200 characters of the summary. Old journals have no handover: every
+  field defaults.
+- A cloud session leaves it as `Sambl-Handover: <text>` trailers on its
+  `done` status commit (repeated lines are joined); it is stored as soon
+  as the commit is read. It cannot be sent back to shorten, so one over
+  the limit is cut and marked "[cut by Sambl at the handover limit]".
+- `plan-set-handover {run_id, stage_id, handover, by?}` replaces the
+  handover of the stage's latest finished attempt (`""` clears; same
+  limit; refused when the stage has no finished attempt and when `by` is a
+  worker's agent) and journals `attempt-handover-set` only when the text
+  changed. Briefs built after the change carry the new text.
+- CLI: `sambl worker done ... [--handover <text> | --handover-file
+  <path>]` (UTF-8, a BOM is dropped); `sambl plan handover --run R --stage
+  S [--set <text> | --file <path> | --clear] [--json]`, which without a
+  flag only prints it (`--json`: `{run_id, stage_id, title, attempt_id,
+  handover}`). `sambl plan status` shows each stage's handover (its latest
+  finished attempt's) as one line cut at 120 characters, in full with
+  `--stage`; `--json` adds `handover` and `handover_attempt` per stage.
+- The worker brief's finishing line (local and cloud) asks for the
+  handover in one short sentence; the orchestrator context says handovers
+  exist and can be trimmed with `plan handover`.

@@ -14,8 +14,9 @@ import { RemoteAccessSection } from './RemoteAccess';
 import { isRemoteUi } from './remote';
 import { GlobalTestingSection, WorkspaceTestingFields } from './TestingSettings';
 import { ScratchSection } from './ScratchSection';
-import { CheckHostSettings, WorkspaceCheckHostSettings } from './CheckHostSettings';
-import { CloudWorkersSettings, WorkspaceCloudSettings } from './CloudWorkers';
+import { checkHostPart, cloudSettingsPart } from './private-parts';
+import { ClaudeAccountsSettings } from './ClaudeAccountsSettings';
+import { accountLabel, accountsShown, inheritLabel, pickableAccounts, resolveAccount } from './claude-accounts-model';
 
 /** Daemon-wide preferences, and the selected plan's workspace. Plans override them in Plan settings. */
 export function SettingsModal() {
@@ -133,12 +134,47 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
             disabled={!live}
             onChange={(mb) => usePool.getState().setGlobalSettings({ worker_memory_estimate_mb: mb })}
           />
+          <MibChoiceField
+            label="Commit kept for the daemon"
+            help={COMMIT_FLOOR_HELP}
+            value={settings.commit_floor_mb ?? null}
+            automaticLabel={memory?.commit_floor != null && settings.commit_floor_mb == null ? `Automatic (${capLabel(memory.commit_floor)})` : `Automatic (${memoryLimitLabel(DEFAULT_COMMIT_FLOOR_MB)})`}
+            choices={COMMIT_FLOOR_MB}
+            zero="None"
+            disabled={!live}
+            onChange={(mb) => usePool.getState().setGlobalSettings({ commit_floor_mb: mb })}
+          />
+          <MibChoiceField
+            label="Commit heavy work leaves to agents"
+            help={AGENT_COMMIT_RESERVE_HELP}
+            value={settings.agent_commit_reserve_mb ?? null}
+            automaticLabel={memory?.agent_commit_reserve != null && settings.agent_commit_reserve_mb == null ? `Automatic (${capLabel(memory.agent_commit_reserve)} now)` : 'Automatic (512 MiB + 128 MiB per pane)'}
+            choices={AGENT_COMMIT_RESERVE_MB}
+            zero="None"
+            disabled={!live}
+            onChange={(mb) => usePool.getState().setGlobalSettings({ agent_commit_reserve_mb: mb })}
+          />
+          <MibChoiceField
+            label="Memory a check or setup command needs"
+            help={CHECK_ESTIMATE_HELP}
+            value={settings.check_memory_estimate_mb ?? null}
+            automaticLabel="Automatic (from its last runs, else 2 GiB)"
+            choices={CHECK_ESTIMATE_MB}
+            zero="Never wait"
+            disabled={!live}
+            onChange={(mb) => usePool.getState().setGlobalSettings({ check_memory_estimate_mb: mb })}
+          />
+          <MemoryWaitBriefField
+            value={settings.memory_wait_brief_minutes ?? null}
+            disabled={!live}
+            onChange={(minutes) => usePool.getState().setGlobalSettings({ memory_wait_brief_minutes: minutes })}
+          />
           <HeavyJobsField
             value={settings.max_heavy_jobs ?? DEFAULT_MAX_HEAVY_JOBS}
             disabled={!live}
             onChange={(jobs) => usePool.getState().setGlobalSettings({ max_heavy_jobs: jobs })}
           />
-          {memory && <small>This machine: {capLabel(memory.total_ram)} RAM, {capLabel(memory.commit_limit)} commit limit. Now in effect: {capLabel(memory.pane_limit)} per pane, {capLabel(memory.worker_limit)} per worker, {capLabel(memory.budget)} for all together.</small>}
+          {memory && <small>This machine: {capLabel(memory.total_ram)} RAM, {capLabel(memory.commit_limit)} commit limit. Now in effect: {capLabel(memory.pane_limit)} per pane, {capLabel(memory.worker_limit)} per worker, {capLabel(memory.budget)} for all together{memory.commit_floor != null && memory.agent_commit_reserve != null ? `; heavy work stops at ${freeLabel(memory.commit_floor + memory.agent_commit_reserve)} free, agents at ${freeLabel(memory.commit_floor)}` : ''}.{memory.leaked_tokens != null && ` Windows kernel token leak: ${memory.leaked_tokens.toLocaleString('en-US')} tokens, ~${capLabel(memory.leaked_token_bytes ?? 0)} of paged pool (only a restart of Windows frees them${memory.token_leak_warn ? `; a brief warns at ${memory.token_leak_warn.toLocaleString('en-US')}` : ''}).`}</small>}
           <CacheTrimFields
             mb={settings.cache_trim_mb ?? null}
             hours={settings.cache_trim_idle_hours ?? null}
@@ -178,8 +214,9 @@ function SettingsDialog({ onClose }: { onClose: () => void }) {
           <NotificationSettingsSection live={live} demo={demo} />
           <GlobalTestingSection disabled={!live && !demo} />
           <ScratchSection live={live} />
-          <CheckHostSettings live={live} />
-          <CloudWorkersSettings live={live} demo={demo} />
+          <ClaudeAccountsSettings live={live} demo={demo} />
+          {checkHostPart && <checkHostPart.CheckHostSettings live={live} />}
+          {cloudSettingsPart && <cloudSettingsPart.CloudWorkersSettings live={live} demo={demo} />}
           {!live && <small>Connect to the daemon to change settings.</small>}
           {error && <small className="settings-error" role="alert">Settings were not applied: {error}</small>}
           {run?.root && <WorkspaceBases key={workspaceKey(run.root, run.id)} run={run} live={live} />}
@@ -233,6 +270,44 @@ function WorkspaceClaudeTrust({ id, workspaceId, live }: { id: string; workspace
       <small>{claudeTrustAutoAccepted(override, { auto_accept_claude_trust: global })
         ? 'Claude Code panes of this workspace get "Yes, I trust this folder" for the workspace folder and Sambl\'s worktree folders.'
         : 'Claude Code panes of this workspace wait at the trust prompt for you.'}</small>
+      {error && <small className="settings-error" role="alert">Not applied: {error}</small>}
+    </div>
+  );
+}
+
+/**
+ * The workspace's Claude account: its plans' fresh Claude sessions start on
+ * it unless a plan picks one, and its roles (the Coordinator) always do.
+ * Shown while more than one account is enabled or one is picked.
+ */
+function WorkspaceClaudeAccount({ id, workspaceId, live }: { id: string; workspaceId: string; live: boolean }) {
+  const accounts = usePool((s) => s.claudeAccounts);
+  const value = usePool((s) => s.workspaceClaudeAccount[workspaceId] ?? null);
+  const global = usePool((s) => s.globalSettings.claude_default_account);
+  const [pending, setPending] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  if (!accountsShown(accounts) && !value) return null;
+  const shown = pending ?? value ?? 'inherit';
+  const offered = pickableAccounts(accounts);
+  const kept = value && !offered.some((account) => account.id === value) ? value : null;
+  const choose = (next: string) => {
+    if (!live || next === shown) return;
+    setPending(next);
+    setError(null);
+    void usePool.getState().setWorkspaceClaudeAccount(workspaceId, next === 'inherit' ? null : next).then((refusal) => {
+      setPending(null);
+      if (refusal) setError(refusal);
+    });
+  };
+  return (
+    <div className="settings-field">
+      <label htmlFor={id} className="settings-label">Claude account</label>
+      <select id={id} className="ps-select" value={shown} disabled={!live || !!pending} onChange={(event) => choose(event.target.value)}>
+        <option value="inherit">{inheritLabel(resolveAccount(accounts, [], null, global))}</option>
+        {offered.map((account) => <option key={account.id} value={account.id}>{account.label || account.id}</option>)}
+        {kept && <option value={kept}>{accountLabel(accounts, kept)} (not available)</option>}
+      </select>
+      <small>New Claude Code sessions of this workspace's plans start on it unless a plan picks another; its Coordinator and other roles always do.</small>
       {error && <small className="settings-error" role="alert">Not applied: {error}</small>}
     </div>
   );
@@ -362,9 +437,17 @@ export const WORKER_MEMORY_LIMIT_HELP = "The same cap for each worker pane, and 
 
 export const MEMORY_BUDGET_HELP = 'Caps every pane, check and setup command together, so several runaway commands at their own limits still cannot use up the machine. The allocation that would cross it is refused, and the pane whose command made it is told. Automatic is three quarters of the Windows commit limit. Windows only.';
 
-export const DISPATCH_RESERVE_HELP = 'A queued stage starts its worker only while the free memory (and the room left in the budget above) covers this plus what a worker needs; otherwise it waits ("waiting: memory, X free, Y needed") and starts by itself once one fits. With no worker or check running it starts anyway. Off starts workers whatever is free. Plans can override it.';
+export const DISPATCH_RESERVE_HELP = 'A queued stage starts its worker only while the free memory (and the room left in the budget above) covers this, or the commit heavy work leaves to agents when that is more, plus what a worker needs; otherwise it waits ("waiting: memory, X free, Y needed") and starts by itself once one fits. With no worker or check running it starts anyway while at least 1 GiB is free above that. Off starts workers whatever is free. Plans can override it.';
 
 export const WORKER_ESTIMATE_HELP = "What one starting worker is expected to use, for the memory check above. Automatic is 4 GiB, or a worker's memory limit when that is lower. Available RAM only has to stay above half the reserve.";
+
+export const COMMIT_FLOOR_HELP = "Free commit (Windows memory) that panes never take, so the Sambl daemon and the rest of the machine keep running when builds fill memory: past it, the allocation of whichever pane asks is refused instead. Automatic is 1.5 GiB, at most a sixteenth of the commit limit. None lets panes use everything up to the budget above (not recommended). Windows only.";
+
+export const AGENT_COMMIT_RESERVE_HELP = "Free commit on top of the one above that heavy work leaves to agents and their shells: builds, test runners and node in any pane, and every check and setup command, stop growing there, so agents keep working while a build waits. Its agent is told to run the command later through sambl check run. Automatic is 512 MiB plus 128 MiB per live pane, at most 2 GiB. None lets heavy work go down to the daemon's floor.";
+
+export const CHECK_ESTIMATE_HELP = "What a check command or a worker's setup command run on this PC is expected to need: it waits in its queue until that much is free above the commit heavy work leaves to agents, and starts by itself then. Automatic is the most the same command used in its last 5 runs plus a quarter, else 2 GiB (4 GiB for a final verification). Never wait starts them whatever is free. Windows only.";
+
+export const MEMORY_WAIT_BRIEF_HELP = 'When a check, setup command or worker has waited this long for memory without a break, one brief asks you to sleep idle panes or keep waiting. Never: work just waits.';
 
 export const HEAVY_JOBS_HELP = "Checks (sambl check run, Verify plan, final and after-landing checks) of all plans that may run at once. The rest wait their turn, showing who holds the slot; a slot frees when its check ends, its attempt ends or the daemon restarts.";
 
@@ -372,6 +455,18 @@ export const HEAVY_JOBS_HELP = "Checks (sambl check run, Verify plan, final and 
 const DISPATCH_RESERVE_MB = [0, 1024, 2048, 4096, 8192];
 /** The daemon's reserve when unset (`DEFAULT_DISPATCH_MEMORY_RESERVE_MB`). */
 const DEFAULT_DISPATCH_RESERVE_MB = 2048;
+/** Daemon floors offered in Settings, in MiB; 0 = none. */
+const COMMIT_FLOOR_MB = [0, 1024, 1536, 2048, 3072, 4096];
+/** `DEFAULT_COMMIT_FLOOR_MB` (wire). */
+const DEFAULT_COMMIT_FLOOR_MB = 1536;
+/** Agent reserves offered in Settings, in MiB; 0 = none. */
+const AGENT_COMMIT_RESERVE_MB = [0, 512, 1024, 2048, 3072, 4096];
+/** Check and setup command estimates offered in Settings, in MiB; 0 = never wait. */
+const CHECK_ESTIMATE_MB = [0, 1024, 2048, 4096, 8192];
+/** `DEFAULT_MEMORY_WAIT_BRIEF_MINUTES` (wire). */
+const DEFAULT_MEMORY_WAIT_BRIEF_MINUTES = 45;
+/** Memory-wait brief delays offered in Settings, in minutes; 0 = never. */
+const MEMORY_WAIT_BRIEF_MINUTES = [15, 30, 45, 60, 120, 0];
 /** `DEFAULT_WORKER_MEMORY_ESTIMATE_MB` (wire): at most a worker's limit. */
 const DEFAULT_WORKER_ESTIMATE_MB = 4096;
 const MIB = 1 << 20;
@@ -379,6 +474,9 @@ const MIB = 1 << 20;
 const WORKER_ESTIMATE_MB = [1024, 2048, 4096, 6144, 8192, 12288, 16384];
 /** The daemon's heavy-job limit when unset (`DEFAULT_MAX_HEAVY_JOBS`). */
 export const DEFAULT_MAX_HEAVY_JOBS = 1;
+
+/** Free commit (bytes) for people: 0 is 0, not "No limit". */
+const freeLabel = (bytes: number) => (bytes > 0 ? capLabel(bytes) : '0 MiB');
 
 /** A size in MiB from a list, or Automatic (`null`); `zero` names 0. */
 function MibChoiceField({ label, help, value, automatic, automaticLabel, choices, zero, disabled, onChange }: { label: string; help: string; value: number | null; automatic?: number; automaticLabel?: string; choices: number[]; zero?: string; disabled: boolean; onChange: (mb: number | null) => void }) {
@@ -393,6 +491,23 @@ function MibChoiceField({ label, help, value, automatic, automaticLabel, choices
         {listed.map((mb) => <option key={mb} value={mb}>{name(mb)}</option>)}
       </select>
       <small>{help}</small>
+    </label>
+  );
+}
+
+/** After how many minutes of waiting for memory the brief comes: Automatic (`null`), minutes, or never (0). */
+function MemoryWaitBriefField({ value, disabled, onChange }: { value: number | null; disabled: boolean; onChange: (minutes: number | null) => void }) {
+  const id = useId();
+  const choices = value == null || MEMORY_WAIT_BRIEF_MINUTES.includes(value) ? MEMORY_WAIT_BRIEF_MINUTES : [value, ...MEMORY_WAIT_BRIEF_MINUTES];
+  const name = (minutes: number) => (minutes === 0 ? 'Never' : `${minutes} min`);
+  return (
+    <label htmlFor={id}>
+      <span>Brief after waiting for memory</span>
+      <select id={id} className="ps-select" value={value ?? 'auto'} disabled={disabled} onChange={(event) => onChange(event.target.value === 'auto' ? null : Number(event.target.value))}>
+        <option value="auto">{`Automatic (${name(DEFAULT_MEMORY_WAIT_BRIEF_MINUTES)})`}</option>
+        {choices.map((minutes) => <option key={minutes} value={minutes}>{name(minutes)}</option>)}
+      </select>
+      <small>{MEMORY_WAIT_BRIEF_HELP}</small>
     </label>
   );
 }
@@ -557,6 +672,7 @@ function WorkspaceBases({ run, live }: { run: RunSummary; live: boolean }) {
         <h3 id={headingId}>{label}</h3>
       </div>
       <WorkspaceClaudeTrust id={`${headingId}-trust`} workspaceId={workspaceId} live={live} />
+      <WorkspaceClaudeAccount id={`${headingId}-account`} workspaceId={workspaceId} live={live || demo} />
       <WorkspaceNameField id={`${headingId}-name`} workspaceId={workspaceId} current={run.workspaceName ?? null}
         folder={run.root ?? ''} folderName={workspaceLabel(run.root, run.title)} live={live || demo} />
       <WorkspaceTestingFields workspaceId={workspaceId} live={live} />
@@ -571,8 +687,8 @@ function WorkspaceBases({ run, live }: { run: RunSummary; live: boolean }) {
         <WorkspaceSetupField key={`setup:${repo.repo}`} id={`${headingId}-setup-${index}`} workspaceId={workspaceId} repo={repo.repo}
           suggestion={repo.setup_suggestion ?? null} current={setups?.find((setup) => setup.repo === repo.repo)} live={live} />
       ))}
-      <WorkspaceCheckHostSettings workspaceId={workspaceId} live={live} />
-      <WorkspaceCloudSettings workspaceId={workspaceId} live={live} />
+      {checkHostPart && <checkHostPart.WorkspaceCheckHostSettings workspaceId={workspaceId} live={live} />}
+      {cloudSettingsPart && <cloudSettingsPart.WorkspaceCloudSettings workspaceId={workspaceId} live={live} />}
     </section>
   );
 }

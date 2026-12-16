@@ -126,6 +126,8 @@ mod tests {
                 restart: None,
                 sleeping: None,
                 trust_accepted: None,
+                usage_limit: None,
+                account_move: None,
             },
         }
     }
@@ -156,6 +158,9 @@ mod tests {
                     ownership: Default::default(),
                     kind: RunKind::Plan,
                     session: None,
+                    last_user_contact: None,
+                    contact_recorded: false,
+                    kept: false,
                 },
             })
             .unwrap();

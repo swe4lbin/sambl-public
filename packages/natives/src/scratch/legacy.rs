@@ -836,7 +836,7 @@ mod tests {
         assert!(verdict(&link).is_some_and(|v| v.is_err()));
         assert!(verdict(&target).is_some_and(|v| v.is_err()), "{found:?}");
         // A link inside a folder that stays (young) protects its target too.
-        std::fs::remove_dir(&link).unwrap();
+        unlink_dir(&link);
         let other = folder(&root, &format!("sambl-wt-other-{DEAD}"));
         let holder = folder(&root, "sambl-inv-1");
         assert!(link_dir(&other, &holder.join("node_modules")));
@@ -938,5 +938,14 @@ mod tests {
         {
             std::os::unix::fs::symlink(target, link).is_ok()
         }
+    }
+
+    /// Remove a link of `link_dir`, never what it points at: a junction goes
+    /// as a folder, a unix symlink as a file.
+    fn unlink_dir(link: &Path) {
+        #[cfg(windows)]
+        std::fs::remove_dir(link).unwrap();
+        #[cfg(not(windows))]
+        std::fs::remove_file(link).unwrap();
     }
 }

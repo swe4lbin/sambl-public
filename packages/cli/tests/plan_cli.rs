@@ -86,6 +86,8 @@ fn plan_create_and_list_span_plans() {
             test_level: None,
             test_level_reason: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -195,10 +197,11 @@ fn plan_create_and_list_span_plans() {
         "{text}"
     );
     assert!(
-        lines[0].ends_with("1 stages (1 queued), 1 proposed"),
+        lines[0].ends_with("1 stages (1 queued), 1 proposed  · never"),
         "{text}"
     );
-    assert!(lines[1].ends_with("0 stages"), "{text}");
+    // Plans created now record the user's contact: none yet is "never".
+    assert!(lines[1].ends_with("0 stages  · never"), "{text}");
 }
 
 fn stage_titles(snapshot: &serde_json::Value) -> Vec<(String, bool)> {
@@ -259,6 +262,8 @@ fn plan_stage_verbs_and_snapshot_use_daemon_url() {
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
     }
@@ -389,7 +394,7 @@ fn plan_pause_and_resume_verbs_toggle_the_durable_pause() {
         .unwrap();
     assert!(!refused.status.success());
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("stop_workers applies only when pausing"),
+        String::from_utf8_lossy(&refused.stderr).contains("unknown flag '--stop-workers'"),
         "{}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -998,6 +1003,8 @@ fn plan_list_carries_specs_edit_refuses_empty_spec_and_move_reorders() {
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
     }
@@ -1183,6 +1190,22 @@ fn runs_on_and_cloud_worker_settings_round_trip() {
         error.contains("bad --runs-on 'remote'; use local or cloud"),
         "{error}"
     );
+    // A cloud primary needs a multi-repo workspace; the flag reaches the
+    // daemon, and only with --stage.
+    let error = sambl_fails(&env, &[&edit[..], &["--cloud-primary", "web"]].concat());
+    assert!(error.contains("is not a multi-repo workspace"), "{error}");
+    assert_eq!(
+        listed_stages(&env)[0]["cloud_primary"],
+        serde_json::Value::Null
+    );
+    let error = sambl_fails(
+        &env,
+        &["plan", "edit", "--run", "run-1", "--cloud-primary", "web"],
+    );
+    assert!(
+        error.contains("--cloud-primary edits a stage and needs --stage"),
+        "{error}"
+    );
 
     // Off by default, on machine-wide, off again for this workspace.
     let global = json(&env, &["settings", "--json"]);
@@ -1227,5 +1250,310 @@ fn runs_on_and_cloud_worker_settings_round_trip() {
     assert!(
         text.contains("cloud_workers.enabled: on (global)\n"),
         "{text}"
+    );
+}
+
+#[test]
+fn plan_archive_takes_several_runs_and_reports_each() {
+    let _serial = serial();
+    let base = sambl_natives::scratch::TempGuard::new("plan-archive-many");
+    let mut daemon = Daemon::in_memory().unwrap();
+    for name in ["first", "second", "third"] {
+        daemon
+            .execute(Command::RunCreate {
+                by: None,
+                name: name.into(),
+                root: root_str(&base),
+                base_branches: Vec::new(),
+                parent: None,
+                waits: Vec::new(),
+                workspace_name: None,
+                testing: Default::default(),
+            })
+            .unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || http::serve_on(listener, daemon));
+    let env = Env {
+        url: &url,
+        run: None,
+        cwd: &base,
+    };
+    let started = Instant::now();
+    let archived = |env: &Env| -> Vec<(String, bool)> {
+        loop {
+            let out = sambl_test_fakes::command(env!("CARGO_BIN_EXE_sambl"))
+                .args(["snapshot", "--json"])
+                .env("SAMBL_DAEMON_URL", env.url)
+                .output()
+                .unwrap();
+            if out.status.success() {
+                let snapshot: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                break snapshot["runs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|run| {
+                        (
+                            run["id"].as_str().unwrap().to_string(),
+                            run["archived"] == true,
+                        )
+                    })
+                    .collect();
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "daemon not up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let flags = |env: &Env| -> Vec<bool> { archived(env).into_iter().map(|(_, a)| a).collect() };
+    assert_eq!(flags(&env), [false, false, false]);
+
+    // An unknown plan in the list refuses only itself: the others are
+    // archived, each is reported, and the exit says not all were.
+    let out = sambl_test_fakes::command(env!("CARGO_BIN_EXE_sambl"))
+        .args(["plan", "archive", "--run", "run-1,run-404, run-3"])
+        .env("SAMBL_DAEMON_URL", &url)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "run-1 archived\nrun-404 refused: unknown run run-404\nrun-3 archived\n"
+    );
+    assert_eq!(flags(&env), [true, false, true]);
+
+    // --json keeps the daemon's answer.
+    let answer = json(&env, &["plan", "archive", "--run", "run-2,run-3", "--json"]);
+    assert_eq!(
+        answer["result"]["plans"],
+        serde_json::json!([{"run_id": "run-2"}, {"run_id": "run-3"}])
+    );
+    assert_eq!(flags(&env), [true, true, true]);
+
+    // Restore the same way; a single run still takes the old request.
+    assert_eq!(
+        sambl(&env, &["plan", "restore", "--run", "run-1,run-2"]),
+        "run-1 restored\nrun-2 restored\n"
+    );
+    sambl(&env, &["plan", "restore", "--run", "run-3"]);
+    assert_eq!(flags(&env), [false, false, false]);
+    let refused = sambl_fails(&env, &["plan", "archive", "--run", "run-404"]);
+    assert!(refused.contains("unknown run run-404"), "{refused}");
+
+    let help = sambl(&env, &[]);
+    assert!(
+        help.contains("sambl plan archive|restore --run <id>[,<id>...]"),
+        "{help}"
+    );
+}
+
+/// `plan keep` pins and `--off` unpins; `plan list` marks kept plans and
+/// filters with `--kept`/`--not-kept`; `plan status` says so;
+/// `plan archive-suggestions` lists done, landed plans without recent
+/// contact (never kept ones), honors `--days` and the workspace setting,
+/// and prints the batch archive command.
+#[test]
+fn plan_keep_and_archive_suggestions() {
+    let _serial = serial();
+    let base = sambl_natives::scratch::TempGuard::new("plan-keep");
+    let root = root_str(&base);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let day = 86_400_000;
+    let mut journal = sambl_journal::Journal::open_in_memory().unwrap();
+    // run-1 still runs; run-2 and run-3 are done and landed 30 days ago,
+    // the user's last contact 20 and 10 days ago.
+    for (id, done, contact_days) in [
+        ("run-1", false, 1),
+        ("run-2", true, 20),
+        ("run-3", true, 10),
+    ] {
+        let mut branch = serde_json::json!({
+            "repo": "", "base_branch": "main", "plan_branch": format!("sambl/plan/{id}"),
+            "worktree": "", "forked_from": "0000000",
+        });
+        if done {
+            branch["landed"] = serde_json::json!({
+                "from": "1111111", "to": "2222222", "at": (now - 30 * day).to_string(),
+            });
+        }
+        let run = serde_json::json!({
+            "id": id, "title": format!("Plan {id}"), "status": "running", "root": root,
+            "pipeline": {"stages": []}, "contact_recorded": true, "branches": [branch],
+            "last_user_contact": {"at": (now - contact_days * day).to_string(), "kind": "chat"},
+        });
+        journal
+            .append(&sambl_wire::Event::RunCreated {
+                run: serde_json::from_value(run).unwrap(),
+            })
+            .unwrap();
+        let stage = serde_json::json!({
+            "id": format!("{id}-work"), "kind": "implementor", "title": "Work",
+            "status": if done { "done" } else { "running" }, "progress": 0.0,
+            "done_items": 0, "total_items": 0, "owner": null, "gate": false,
+            "proposed_by": "human", "accepted": true,
+        });
+        journal
+            .append(&sambl_wire::Event::StageAdded {
+                run_id: sambl_wire::RunId(id.into()),
+                stage: serde_json::from_value(stage).unwrap(),
+                after: None,
+            })
+            .unwrap();
+    }
+    let daemon = Daemon::over_journal(journal).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || http::serve_on(listener, daemon));
+    let env = Env {
+        url: &url,
+        run: None,
+        cwd: &base,
+    };
+    let started = Instant::now();
+    while sambl_test_fakes::command(env!("CARGO_BIN_EXE_sambl"))
+        .args(["snapshot", "--json"])
+        .env("SAMBL_DAEMON_URL", &url)
+        .output()
+        .map_or(true, |out| !out.status.success())
+    {
+        assert!(started.elapsed() < Duration::from_secs(5), "daemon not up");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let listed = |flags: &[&str]| -> Vec<String> {
+        let mut args = vec!["plan", "list", "--json"];
+        args.extend_from_slice(flags);
+        json(&env, &args)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Pin run-2; pinning again changes nothing.
+    assert_eq!(
+        sambl(&env, &["plan", "keep", "--run", "run-2"]),
+        "run-2 kept: archive suggestions and the daemon's own cleanup skip it\n"
+    );
+    assert_eq!(
+        sambl(&env, &["plan", "keep", "--run", "run-2"]),
+        "run-2 was kept already\n"
+    );
+    let text = sambl(&env, &["plan", "list", "--flat"]);
+    let line = |id: &str| -> String {
+        text.lines()
+            .find(|line| line.starts_with(&format!("{id} ")))
+            .unwrap()
+            .to_string()
+    };
+    assert!(
+        line("run-2").starts_with("run-2  done  kept  \"Plan run-2\""),
+        "{text}"
+    );
+    assert!(!line("run-3").contains("kept"), "{text}");
+    assert_eq!(listed(&["--kept"]), ["run-2"]);
+    assert_eq!(listed(&["--not-kept"]), ["run-1", "run-3"]);
+    assert_eq!(listed(&[]).len(), 3);
+    let both = sambl_fails(&env, &["plan", "list", "--kept", "--not-kept"]);
+    assert!(both.contains("not both"), "{both}");
+    let status = sambl(&env, &["plan", "status", "--run", "run-2"]);
+    assert!(
+        status.starts_with("Plan \"Plan run-2\" (run-2) · kept\n"),
+        "{status}"
+    );
+    assert_eq!(
+        json(&env, &["plan", "status", "--run", "run-2", "--json"])["kept"],
+        true
+    );
+
+    // Kept run-2 is never suggested; run-3's contact is 10 days old.
+    assert_eq!(
+        sambl(&env, &["plan", "archive-suggestions"]),
+        "No plans to suggest archiving (no user contact for the workspace's archive_suggest_after_days).\n"
+    );
+    let found = sambl(&env, &["plan", "archive-suggestions", "--days", "7"]);
+    assert!(
+        found.starts_with("1 plan to consider archiving (done, landed, released where there is a release train, not kept, no user contact for 7 days):\n"),
+        "{found}"
+    );
+    assert!(
+        found.contains("  run-3  \"Plan run-3\"  last contact: talked 10d ago (chat); landed 30d ago; released: n/a (no release train); after 7 days\n"),
+        "{found}"
+    );
+    assert!(
+        found.ends_with("Archive them with:\n  sambl plan archive --run run-3\n"),
+        "{found}"
+    );
+
+    // The pin off: run-2 is suggested again, oldest contact first.
+    assert_eq!(
+        sambl(&env, &["plan", "keep", "--run", "run-2", "--off"]),
+        "run-2 no longer kept\n"
+    );
+    assert_eq!(listed(&["--kept"]), Vec::<String>::new());
+    let found = sambl(
+        &env,
+        &[
+            "plan",
+            "archive-suggestions",
+            "--root",
+            &root,
+            "--days",
+            "7",
+        ],
+    );
+    assert!(
+        found.ends_with("  sambl plan archive --run run-2,run-3\n"),
+        "{found}"
+    );
+    let answer = json(&env, &["plan", "archive-suggestions", "--json"]);
+    let suggestions = answer["result"]["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 1, "{answer}");
+    assert_eq!(suggestions[0]["run_id"], "run-2");
+    assert_eq!(suggestions[0]["after_days"], 14);
+    assert_eq!(suggestions[0]["released"]["state"], "not_applicable");
+    // The workspace's own day count.
+    sambl(
+        &env,
+        &[
+            "workspace",
+            "settings",
+            "--root",
+            &root,
+            "--archive-suggest-after-days",
+            "7",
+        ],
+    );
+    let found = sambl(&env, &["plan", "archive-suggestions"]);
+    assert!(found.starts_with("2 plans"), "{found}");
+    // Another workspace has none; a bad day count is refused.
+    let other = sambl_natives::scratch::TempGuard::new("plan-keep-other");
+    let none = sambl(
+        &env,
+        &[
+            "plan",
+            "archive-suggestions",
+            "--root",
+            &root_str(&other),
+            "--days",
+            "1",
+        ],
+    );
+    assert!(none.starts_with("No plans"), "{none}");
+    let bad = sambl_fails(&env, &["plan", "archive-suggestions", "--days", "soon"]);
+    assert!(bad.contains("--days"), "{bad}");
+
+    let help = sambl(&env, &[]);
+    assert!(
+        help.contains("sambl plan keep --run <id> [--off]"),
+        "{help}"
+    );
+    assert!(
+        help.contains("sambl plan archive-suggestions [--root <dir>] [--days <n>]"),
+        "{help}"
     );
 }

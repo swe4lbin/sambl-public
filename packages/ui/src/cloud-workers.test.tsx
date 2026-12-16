@@ -6,8 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StepView } from './StepView';
 import { StepComposer } from './StepComposer';
 import { StepDetailModal } from './StepDetail';
-import { CloudWorkersSettings, WorkspaceCloudSettings } from './CloudWorkers';
-import { CLOUD_STATE_LABEL, cloudBranches, cloudState, githubBranchUrl, parseDenyPaths, pushApproval } from './cloud-model';
+import { CLOUD_STATE_LABEL, cloudBranches, cloudRepoBranches, cloudState, githubBranchUrl, parseDenyPaths, sessionChecksLogUrl } from './cloud-model';
 import { usePool } from './store';
 import { DEFAULT_GLOBAL_SETTINGS, DEFAULT_PLAN_SETTINGS } from './runs-model';
 import { fetchSnapshot, postCmd } from './daemon';
@@ -24,9 +23,8 @@ vi.mock('./daemon', () => ({
 /*
  * Cloud workers, build stage 6 (docs/adr/009-cloud-workers.md): the cloud
  * attempt card the step view shows instead of a terminal, the Local/Cloud
- * chip of the step forms (only where cloud workers are on), and the
- * settings: the machine's switch and caps, a workspace's switch, push
- * approval (with Ask again) and extra secret paths.
+ * chip of the step forms (only where cloud workers are on). The settings
+ * are tested in cloud-workers-settings.test.tsx (private build only).
  */
 
 const WS = 'root:c:/repo';
@@ -59,7 +57,6 @@ let root: Root;
 const render = (node: React.ReactNode) => act(() => root.render(node));
 const load = (snap: Snapshot) => act(() => { usePool.getState().applySnapshot(snap); usePool.setState({ conn: 'live', runId: 'run-1' }); });
 const card = () => host.querySelector<HTMLElement>('.sv-cloud-card');
-const buttonOf = (scope: ParentNode, label: string) => [...scope.querySelectorAll('button')].find((button) => button.textContent === label);
 const click = async (element: Element | undefined | null) => {
   expect(element).toBeTruthy();
   await act(async () => { element!.dispatchEvent(new MouseEvent('click', { bubbles: true })); await Promise.resolve(); await Promise.resolve(); });
@@ -89,7 +86,8 @@ describe('cloud attempt state', () => {
     expect(cloudState(attempt({ status: 'created', cloud: { ...CLOUD, start_begun_at: null, started_at: null } }))).toBe('pushed');
     expect(cloudState(attempt({ status: 'created', cloud: { ...CLOUD, started_at: null } }))).toBe('starting');
     expect(cloudState(attempt({ status: 'created', cloud: { ...CLOUD, start_held: 'usage limit reached' } }))).toBe('held');
-    const intake = (phase: 'landing' | 'checking' | 'returned') => attempt({ cloud: { ...CLOUD, intake: { round: 1, phase, summary: 's' } } });
+    const intake = (phase: 'landing' | 'checking' | 'returned' | 'checks-failed') => attempt({ cloud: { ...CLOUD, intake: { round: 1, phase, summary: 's' } } });
+    expect(cloudState(intake('checks-failed'), true)).toBe('checks-failed');
     expect(cloudState(intake('landing'), true)).toBe('landing');
     expect(cloudState(intake('checking'))).toBe('checking');
     expect(cloudState(intake('returned'))).toBe('returned');
@@ -172,11 +170,141 @@ describe('cloud attempt card', () => {
     expect(postCmd).toHaveBeenLastCalledWith('http://daemon.test', { kind: 'stage-run-locally', run_id: 'run-1', stage_id: 'stage-cloud' });
   });
 
+  it("shows the session's own checks as self-reported, per command, with the log on GitHub", () => {
+    const session_checks = {
+      state: 'passed' as const, commit: 'c'.repeat(40), log: 'checks.log',
+      commands: [
+        { command: 'cargo fmt --all -- --check', exit_code: 0, duration_ms: 4000 },
+        { command: 'npm test', repo: 'acme-web', exit_code: 0, duration_ms: 150_000 },
+      ],
+    };
+    load(snapshot([attempt({ cloud: { ...CLOUD, intake: { round: 1, phase: 'checking', summary: 's', session_checks } } })]));
+    render(step());
+    const checks = card()!.querySelector<HTMLElement>('[data-session-checks]')!;
+    expect(checks.dataset.sessionChecks).toBe('passed');
+    expect(checks.textContent).toContain('Checks run in the cloud session (self-reported): passed');
+    const lines = [...checks.querySelectorAll('li')].map((line) => line.textContent);
+    expect(lines).toEqual(['cargo fmt --all -- --check: passed, 4 s', 'npm test in acme-web: passed, 3 min']);
+    expect(checks.querySelector('[data-session-checks-log]')?.getAttribute('href')).toBe(`https://github.com/o/r/blob/${'c'.repeat(40)}/checks.log`);
+    expect(checks.textContent).toContain('Advisory only');
+    // Landed and checking: no Run locally.
+    expect(card()!.querySelector('[data-cloud-action]')).toBeNull();
+  });
+
+  it('holds a result whose session checks failed: the failing command, not run when missing, and Run locally', async () => {
+    const failed = {
+      state: 'failed' as const, commit: 'c'.repeat(40), log: 'checks.log',
+      commands: [{ command: 'cargo test -p acme-api', exit_code: 101, duration_ms: 80_000 }],
+    };
+    load(snapshot([attempt({ cloud: { ...CLOUD, intake: { round: 1, phase: 'checks-failed', summary: 's', session_checks: failed } } })]));
+    render(step());
+    const shown = card()!;
+    expect(shown.dataset.cloudState).toBe('checks-failed');
+    expect(shown.querySelector('.sv-cloud-state')?.textContent).toBe(CLOUD_STATE_LABEL['checks-failed']);
+    expect(shown.querySelector('[data-session-check]')?.textContent).toBe('cargo test -p acme-api: failed, exit 101, 80 s');
+    await click(shown.querySelector('[data-cloud-action="run-locally"]'));
+    expect(postCmd).toHaveBeenCalledWith('http://daemon.test', { kind: 'stage-run-locally', run_id: 'run-1', stage_id: 'stage-cloud' });
+
+    const notRun = { state: 'not-run' as const, commit: 'c'.repeat(40), note: 'no checks.json in its done commit' };
+    load(snapshot([attempt({ cloud: { ...CLOUD, origin: 'C:/fake/origin.git', intake: { round: 1, phase: 'checking', summary: 's', session_checks: notRun } } })]));
+    render(step());
+    const checks = card()!.querySelector<HTMLElement>('[data-session-checks]')!;
+    expect(checks.textContent).toContain('(self-reported): not run · no checks.json in its done commit');
+    expect(checks.querySelector('li')).toBeNull();
+    expect(checks.querySelector('[data-session-checks-log]')).toBeNull();
+    expect(sessionChecksLogUrl('C:/fake/origin.git', { commit: 'c', log: 'checks.log' })).toBeUndefined();
+    expect(sessionChecksLogUrl('git@github.com:o/r.git', { commit: 'c', log: null })).toBeUndefined();
+  });
+
   it('leaves a local step its terminal', () => {
     load(snapshot([{ id: 'att-l', number: 1, run_id: 'run-1', stage_id: 'stage-cloud', status: 'created', exit_reason: 'Waiting for a free worker slot (max workers 1)' }]));
     render(step());
     expect(card()).toBeNull();
     expect(host.querySelector('.sv-term')).not.toBeNull();
+  });
+});
+
+/*
+ * A multi-repo cloud stage (ADR-009 amendment 2026-12, A8 stage 6): the
+ * session starts in acme-web and attaches acme-api with add_repo, which
+ * waits for the user's tap on claude.ai (the daemon's repo approval brief).
+ */
+const MULTI: CloudAttempt = {
+  ...CLOUD, repo: 'acme-web', origin: 'https://github.com/o/acme-web.git',
+  repos: [
+    { repo: 'acme-web', origin: 'https://github.com/o/acme-web.git', brief_commit: 'b'.repeat(40), base_commit: 'a'.repeat(40), pushed_at: ago(9),
+      stray_branches: ['claude/work-x1y2'] },
+    { repo: 'acme-api', origin: 'https://github.com/o/acme-api.git', brief_commit: 'c'.repeat(40), base_commit: 'd'.repeat(40), pushed_at: ago(9) },
+  ],
+};
+const repoApproval = (patch: Partial<Brief> = {}): Brief => ({
+  id: 'brief-repos', run_id: 'run-1', stage_id: 'stage-cloud', attempt_id: 'att-c', from: 'daemon', kind: 'approval', to: 'user', urgency: 'blocking',
+  title: "Approve o/acme-api for the cloud step 'Cloud step' on claude.ai?", answer_spec: 'action', status: 'open', created_at: ago(1), updated_at: ago(1),
+  actions: [
+    { id: 'approved-on-claude', label: 'Approved on claude.ai', recommended: true },
+    { id: 'run-locally', label: 'Run locally', command: { kind: 'stage-run-locally', run_id: 'run-1', stage_id: 'stage-cloud' } },
+  ],
+  ...patch,
+});
+
+describe('multi-repo cloud attempt', () => {
+  it('lists each repo with its own branches: the status branch only in the primary, -result unless unchanged', () => {
+    const [web, api] = cloudRepoBranches(MULTI);
+    expect(web).toEqual({ repo: 'acme-web', origin: 'https://github.com/o/acme-web.git', primary: true,
+      branches: ['sambl/cloud/run-1/att-c', 'sambl/cloud/run-1/att-c-result', 'sambl/cloud/run-1/att-c-status'], stray: ['claude/work-x1y2'] });
+    expect(api.primary).toBe(false);
+    expect(api.branches).toEqual(['sambl/cloud/run-1/att-c', 'sambl/cloud/run-1/att-c-result']);
+    // After the intake: a repo with no result commit was unchanged (no -result); a conflict round's base branch is per repo.
+    const rebases = [{ branch: 'sambl/cloud/run-1/att-c-base2', brief_commit: 'e', base_commit: 'f', pushed_at: '1' }];
+    const taken = { ...MULTI, intake: { round: 2, phase: 'returned' as const, summary: 's' },
+      repos: [{ ...MULTI.repos![0], result_commit: '1'.repeat(40) }, { ...MULTI.repos![1], rebases }] };
+    expect(cloudRepoBranches(taken).map((entry) => entry.branches)).toEqual([
+      ['sambl/cloud/run-1/att-c', 'sambl/cloud/run-1/att-c-result', 'sambl/cloud/run-1/att-c-status'],
+      ['sambl/cloud/run-1/att-c', 'sambl/cloud/run-1/att-c-base2'],
+    ]);
+    // A single-repo attempt is one entry, its stray branches the attempt's own.
+    expect(cloudRepoBranches({ ...CLOUD, stray_branches: ['claude/a'] })).toEqual([
+      { repo: '', origin: CLOUD.origin, primary: true, branches: cloudBranches(CLOUD), stray: ['claude/a'] },
+    ]);
+    expect(cloudState(attempt({ cloud: MULTI }), true, true)).toBe('approval');
+  });
+
+  it('shows each repo, the stray claude/ branch, the session and the approval it waits for, and answers it', async () => {
+    load(snapshot([attempt({ cloud: MULTI })], undefined, false, [repoApproval()]));
+    render(step());
+    const shown = card()!;
+    expect(shown.dataset.cloudState).toBe('approval');
+    expect(shown.querySelector('.sv-cloud-state')?.textContent).toBe(CLOUD_STATE_LABEL.approval);
+    expect(shown.querySelector('[data-cloud-session-link]')?.getAttribute('href')).toBe('https://claude.ai/code/session_01abc');
+    expect(shown.querySelector('[data-cloud-note]')?.textContent).toContain('progress 40%');
+    const wait = shown.querySelector<HTMLElement>('[data-cloud-approval]')!;
+    expect(wait.dataset.cloudApproval).toBe('brief-repos');
+    expect(wait.textContent).toContain('Waiting for your approval on claude.ai: acme-api.');
+    expect(wait.textContent).toContain('allow add_repo for each repo: one tap per repo');
+    expect(wait.querySelector('[data-cloud-approval-link]')?.getAttribute('href')).toBe('https://claude.ai/code/session_01abc');
+    const repos = [...shown.querySelectorAll<HTMLElement>('[data-cloud-repo]')];
+    expect(repos.map((repo) => repo.dataset.cloudRepo)).toEqual(['acme-web', 'acme-api']);
+    expect(repos[0].textContent).toContain('the session starts and reports here');
+    const branchesOf = (repo: HTMLElement) => [...repo.querySelectorAll<HTMLElement>('[data-cloud-branch]')].map((item) => item.dataset.cloudBranch);
+    expect(branchesOf(repos[0])).toEqual(['sambl/cloud/run-1/att-c', 'sambl/cloud/run-1/att-c-result', 'sambl/cloud/run-1/att-c-status', 'claude/work-x1y2']);
+    expect(branchesOf(repos[1])).toEqual(['sambl/cloud/run-1/att-c', 'sambl/cloud/run-1/att-c-result']);
+    const stray = repos[0].querySelector<HTMLElement>('[data-cloud-stray]')!;
+    expect(stray.textContent).toContain('pushed by the session, not landed');
+    expect(stray.querySelector('a')?.getAttribute('href')).toBe('https://github.com/o/acme-web/tree/claude/work-x1y2');
+    expect(repos[1].querySelector('a')?.getAttribute('href')).toBe('https://github.com/o/acme-api/tree/sambl/cloud/run-1/att-c');
+    await click(wait.querySelector('[data-cloud-action="approved"]'));
+    expect(postCmd).toHaveBeenCalledWith('http://daemon.test', { kind: 'brief-answer', brief_id: 'brief-repos', answer: { action: 'approved-on-claude' } });
+  });
+
+  it('runs the step locally through the approval brief, and drops the wait once it is answered', async () => {
+    load(snapshot([attempt({ cloud: MULTI })], undefined, false, [repoApproval()]));
+    render(step());
+    await click(card()!.querySelector('[data-cloud-action="approval-run-locally"]'));
+    expect(postCmd).toHaveBeenCalledWith('http://daemon.test', { kind: 'brief-answer', brief_id: 'brief-repos', answer: { action: 'run-locally' } });
+    load(snapshot([attempt({ cloud: MULTI })], undefined, false, [repoApproval({ status: 'answered', answer: { action: 'approved-on-claude' } })]));
+    render(step());
+    expect(card()!.dataset.cloudState).toBe('running');
+    expect(card()!.querySelector('[data-cloud-approval]')).toBeNull();
   });
 });
 
@@ -245,93 +373,17 @@ describe('Local/Cloud chip of the step forms', () => {
     render(modal());
     expect(chip()).toBeNull();
   });
-});
 
-describe('cloud worker settings', () => {
-  const approvalBrief = (id: string, patch: Partial<Brief>): Brief => ({
-    id, run_id: 'run-1', from: 'daemon', kind: 'approval', to: 'user', urgency: 'soon', title: 'Let Sambl push?', answer_spec: 'action',
-    status: 'open', created_at: ago(30), updated_at: ago(30),
-    actions: [
-      { id: 'allow', label: 'Allow pushes', command: { kind: 'cloud-push-approve', workspace_id: WS, repo: '', origin: 'https://github.com/o/r.git' } },
-      { id: 'not-now', label: 'Not now' },
-    ],
-    ...patch,
-  });
-
-  it('reads the push approval: not asked, waiting, declined (until Ask again), approved', () => {
-    expect(pushApproval(WS, undefined, []).state).toBe('not-asked');
-    expect(pushApproval(WS, undefined, [approvalBrief('b1', {})])).toEqual({ state: 'waiting', briefId: 'b1' });
-    const declined = approvalBrief('b1', { status: 'answered', answer: { action: 'not-now' }, updated_at: ago(20) });
-    expect(pushApproval(WS, undefined, [declined]).state).toBe('declined');
-    expect(pushApproval(WS, undefined, [approvalBrief('b2', { status: 'dismissed', dismissed_at: ago(20) })]).state).toBe('declined');
-    // Asked again after it: forgotten; another workspace's brief never counts.
-    expect(pushApproval(WS, { push_asked_again_at: ago(10) }, [declined]).state).toBe('not-asked');
-    expect(pushApproval('root:d:/other', undefined, [declined]).state).toBe('not-asked');
-    expect(pushApproval(WS, { push_approved: { origin: 'https://github.com/o/r.git', approved_at: ago(5) } }, [declined]).state).toBe('approved');
-  });
-
-  it('shows the workspace state, asks again after Not now and saves the deny paths', async () => {
-    const declined = approvalBrief('brief-a', { status: 'answered', answer: { action: 'not-now' }, updated_at: ago(20) });
-    load(snapshot([], { enabled: true, deny_paths: ['config/prod.yml'] }, false, [declined]));
-    render(<WorkspaceCloudSettings workspaceId={WS} live />);
-    const approval = host.querySelector<HTMLElement>('[data-push-approval]')!;
-    expect(approval.dataset.pushApproval).toBe('declined');
-    expect(approval.textContent).toContain('you said Not now');
-    expect(host.textContent).toContain('https://github.com/apps/claude');
-    expect(host.querySelector<HTMLSelectElement>('select')!.value).toBe('on');
-    await click(host.querySelector('[data-cloud-action="ask-again"]'));
-    expect(postCmd).toHaveBeenCalledWith('http://daemon.test', { kind: 'cloud-push-ask-again', workspace_id: WS });
-
-    const area = host.querySelector<HTMLTextAreaElement>('textarea')!;
-    expect(area.value).toBe('config/prod.yml');
-    const save = buttonOf(host, 'Save paths')!;
-    expect(save.disabled).toBe(true);
-    await act(async () => {
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
-      setter.call(area, 'config/prod.yml\n*.secret\n\n');
-      area.dispatchEvent(new Event('input', { bubbles: true }));
-    });
-    expect(save.disabled).toBe(false);
-    await act(async () => { host.querySelector('form.cloud-deny')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); await Promise.resolve(); });
-    expect(postCmd).toHaveBeenCalledWith('http://daemon.test', { kind: 'workspace-set-cloud-deny-paths', workspace_id: WS, deny_paths: ['config/prod.yml', '*.secret'] });
-
-    await act(async () => {
-      const select = host.querySelector<HTMLSelectElement>('select')!;
-      select.value = 'follow';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      await Promise.resolve();
-    });
-    expect(postCmd).toHaveBeenCalledWith('http://daemon.test', { kind: 'workspace-set-cloud-workers', workspace_id: WS, enabled: null });
-  });
-
-  it('shows an approved origin and a waiting brief without Ask again', () => {
-    load(snapshot([], { push_approved: { origin: 'https://github.com/o/r.git', approved_at: ago(5) } }));
-    render(<WorkspaceCloudSettings workspaceId={WS} live />);
-    expect(host.querySelector<HTMLElement>('[data-push-approval]')!.dataset.pushApproval).toBe('approved');
-    expect(host.querySelector('[data-push-approval]')!.textContent).toContain('https://github.com/o/r.git');
-    load(snapshot([], { enabled: true }, false, [approvalBrief('brief-w', {})]));
-    render(<WorkspaceCloudSettings workspaceId={WS} live />);
-    expect(host.querySelector<HTMLElement>('[data-push-approval]')!.dataset.pushApproval).toBe('waiting');
-    expect(host.querySelector('[data-cloud-action="ask-again"]')).toBeNull();
-  });
-
-  it('turns cloud workers on for the machine with the cap and poll interval kept', async () => {
-    load(snapshot([]));
-    render(<CloudWorkersSettings live demo={false} />);
-    const toggle = host.querySelector<HTMLButtonElement>('[role="switch"]')!;
-    expect(toggle.getAttribute('aria-checked')).toBe('false');
-    await click(toggle);
-    expect(postCmd).toHaveBeenCalledWith('http://daemon.test', expect.objectContaining({
-      kind: 'settings-set', settings: expect.objectContaining({ cloud_workers: { enabled: true, max_parallel: 2, poll_seconds: 60 } }),
-    }));
-    await act(async () => {
-      const select = host.querySelector<HTMLSelectElement>('select[aria-label="Cloud sessions at once"]')!;
-      select.value = '1';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      await Promise.resolve();
-    });
-    expect(postCmd).toHaveBeenLastCalledWith('http://daemon.test', expect.objectContaining({
-      settings: expect.objectContaining({ cloud_workers: { enabled: false, max_parallel: 1, poll_seconds: 60 } }),
-    }));
+  it('stays offered and enabled for a multi-repo step', async () => {
+    const snap = snapshot([], { enabled: true });
+    snap.stages[0] = { ...snap.stages[0], status: 'queued', repos: ['acme-api', 'acme-web'], cloud_primary: 'acme-web' };
+    load(snap);
+    const stage = usePool.getState().stages[0];
+    render(<StepDetailModal stage={stage} index={0} tone="" statusWord="Queued" assigned="" setups={[]} actions={[]} agent={null}
+      onOpenAgent={() => {}} editing onCancelEdit={() => {}} onSave={(fields) => usePool.getState().stageEdit(stage.id, fields)} onClose={() => {}} />);
+    const chip = document.querySelector<HTMLButtonElement>('[data-step-dialog] [data-runs-on-picker]')!;
+    expect(chip.dataset.runsOn).toBe('cloud');
+    expect(chip.disabled).toBe(false);
+    expect(chip.title).toContain('one per repo of the step');
   });
 });

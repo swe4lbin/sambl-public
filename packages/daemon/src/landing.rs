@@ -38,6 +38,42 @@ fn notify_land_failed<A: Access>(
     d.with(|d| d.notify_land_failed(run_id, subject, body))
 }
 
+/// What a `RunLand` lands past, each with its reason: Sambl's Verify plan
+/// stage that has not passed (`skip_verify`, the user only) and failed
+/// stages (`allow_failed`). `by` = the asking agent, `None` the user.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LandOverrides {
+    pub(crate) skip_verify: Option<String>,
+    pub(crate) allow_failed: Option<String>,
+    pub(crate) by: Option<String>,
+}
+
+impl LandOverrides {
+    /// Split the stage refusals into those still standing and the record
+    /// of those these overrides go past ("skip-verify by the user: <why>
+    /// (<the refusal>)").
+    pub(crate) fn apply(
+        &self,
+        verify: Option<String>,
+        failed: Vec<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let who = self.by.as_deref().unwrap_or("the user");
+        let mut standing = Vec::new();
+        let mut passed = Vec::new();
+        let mut each = |reason: String, flag: &str, why: &Option<String>| match why {
+            Some(why) => passed.push(format!("{flag} by {who}: {why} ({reason})")),
+            None => standing.push(reason),
+        };
+        if let Some(reason) = verify {
+            each(reason, "skip-verify", &self.skip_verify);
+        }
+        for reason in failed {
+            each(reason, "allow-failed", &self.allow_failed);
+        }
+        (standing, passed)
+    }
+}
+
 fn record_pending_landings<A: Access>(d: &mut A, pending: &[crate::reconcile::PendingLanding]) {
     d.with(|d| d.record_pending_landings(pending));
 }
@@ -64,12 +100,26 @@ pub(crate) fn land_run<A: Access>(
     repos: Option<&[String]>,
     expect: &[LandExpectation],
     keep_worktrees: bool,
+    overrides: &LandOverrides,
 ) -> Result<Vec<u64>, DaemonError> {
-    let landed = land_run_steps(d, run_id, repos, expect, keep_worktrees);
+    let landed = land_run_steps(d, run_id, repos, expect, keep_worktrees, overrides);
     // Whatever happened is recorded now; only a crash leaves the pending
     // landings for the restart (`settle_pending_landings`).
     d.with(|d| d.clear_pending_landings(run_id));
     landed
+}
+
+/// Whether a SHA confirmed for a landing names `actual`: the full SHA or a
+/// prefix of at least 7 hex digits in any case (the preview prints 10).
+/// Shorter or non-hex is an error saying so.
+pub(crate) fn sha_confirms(given: &str, actual: &str) -> Result<bool, String> {
+    let given = given.trim();
+    if given.len() < 7 || !given.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "confirmed SHA '{given}' is not a SHA: give at least 7 hex characters of the SHA the landing preview showed"
+        ));
+    }
+    Ok(actual.len() >= given.len() && actual[..given.len()].eq_ignore_ascii_case(given))
 }
 
 fn land_run_steps<A: Access>(
@@ -78,9 +128,12 @@ fn land_run_steps<A: Access>(
     repos: Option<&[String]>,
     expect: &[LandExpectation],
     keep_worktrees: bool,
+    overrides: &LandOverrides,
 ) -> Result<Vec<u64>, DaemonError> {
     let reject = DaemonError::Rejected;
-    let checks = d.with(|d| d.landing_inputs(run_id, repos))?.checks()?;
+    let checks = d
+        .with(|d| d.landing_inputs(run_id, repos, overrides))?
+        .checks()?;
     let multi = checks.iter().any(|check| !check.plan.repo.is_empty());
     let named = |check: &LandingCheck, text: &str| {
         if multi {
@@ -147,19 +200,23 @@ fn land_run_steps<A: Access>(
                 )),
                 &mut problems,
             ),
-            Some(confirmed)
-                if confirmed.base_sha != check.base_sha
-                    || confirmed.plan_sha != check.plan_sha =>
-            {
-                note(
+            Some(confirmed) => match (
+                sha_confirms(&confirmed.base_sha, &check.base_sha),
+                sha_confirms(&confirmed.plan_sha, &check.plan_sha),
+            ) {
+                (Err(bad), _) | (_, Err(bad)) => note(
+                    named(check, &format!("{bad}; nothing was changed")),
+                    &mut problems,
+                ),
+                (Ok(true), Ok(true)) => {}
+                _ => note(
                     named(check, &format!(
                         "{base} is at {} and {plan_branch} at {}, but the confirmed preview showed {} and {}; preview again and confirm what you see. Nothing was changed",
                         check.base_sha, check.plan_sha, confirmed.base_sha, confirmed.plan_sha
                     )),
                     &mut problems,
-                );
-            }
-            Some(_) => {}
+                ),
+            },
         }
     }
     if problems.is_empty() {
@@ -420,6 +477,7 @@ fn land_run_steps<A: Access>(
                 from: check.base_sha.clone(),
                 to: tip,
                 at: Daemon::now_millis().to_string(),
+                overrides: check.overrides.clone(),
             },
         )?);
         landed.push(check);
@@ -435,16 +493,51 @@ fn land_run_steps<A: Access>(
     Ok(seqs)
 }
 
-/// `RunLand`: refused while the Verify plan checks run; a landing past a
-/// stale verification is recorded, not refused. After landing, dependent
-/// plans are reconciled, final verification starts in the background and
-/// the plan's knowledge is reviewed against what landed.
+/// `RunLand`: refused while the Verify plan checks run, while Sambl's
+/// Verify plan stage has not passed and while a stage is failed, unless
+/// `overrides` go past the last two; a landing past a stale verification
+/// is recorded, not refused. Only the user skips Verify: an agent's
+/// `skip_verify` is refused and a brief asks the user, whose answer lands.
+/// After landing, dependent plans are reconciled, final verification
+/// starts in the background and the plan's knowledge is reviewed against
+/// what landed.
 pub(crate) fn run_land<A: Access>(
     d: &mut A,
     run_id: &RunId,
     repos: Option<&[String]>,
     expect: &[LandExpectation],
+    overrides: &LandOverrides,
 ) -> Result<Vec<u64>, DaemonError> {
+    for (flag, why) in [
+        ("--skip-verify", &overrides.skip_verify),
+        ("--allow-failed", &overrides.allow_failed),
+    ] {
+        if why.as_deref().is_some_and(|why| why.trim().is_empty()) {
+            return Err(DaemonError::Rejected(format!(
+                "{flag} needs a reason: --reason '<why>'; nothing was changed"
+            )));
+        }
+    }
+    if overrides.skip_verify.is_some() && overrides.by.is_some() {
+        let refused = d.with(|d| d.ask_user_to_skip_verify(run_id, repos, expect, overrides))?;
+        if let Some(refused) = refused {
+            return Err(DaemonError::Rejected(refused));
+        }
+    }
+    // A finished plan that never had its Verify plan stage gets it now and
+    // starts it, unless the user lands past it.
+    if overrides.skip_verify.is_none() || overrides.by.is_some() {
+        d.with(|d| -> Result<(), DaemonError> {
+            let Some(run) = d.run_by_id(run_id) else {
+                return Ok(());
+            };
+            if !d.ensure_verify_stage(&run, true)?.is_empty() {
+                tracing::info!(run = %run_id.0, "verify plan stage added at land");
+                d.reconcile_runnable_stage(run_id)?;
+            }
+            Ok(())
+        })?;
+    }
     let (since, tips, unverified) = d.with(|d| -> Result<_, DaemonError> {
         if let Some(check) = d.running_final_check(run_id)? {
             return Err(DaemonError::Rejected(format!(
@@ -465,7 +558,7 @@ pub(crate) fn run_land<A: Access>(
         };
         Ok((since, tips, unverified))
     })?;
-    let mut seqs = land_run(d, run_id, repos, expect, false)?;
+    let mut seqs = land_run(d, run_id, repos, expect, false, overrides)?;
     d.with(|d| -> Result<(), DaemonError> {
         if let Some((check_id, stale)) = unverified {
             seqs.extend(d.land_unverified_notice(run_id, &check_id, &stale)?);
@@ -490,7 +583,7 @@ pub(crate) fn run_land<A: Access>(
 }
 
 /// Commands served by stepwise functions here and in `sessions` (and
-/// `disk::prune`, `multirepo::worker_repo_add`), which a serving daemon runs with the lock taken per look
+/// `disk::prune`, `multirepo::worker_repo_add`, `claude_setup::add`), which a serving daemon runs with the lock taken per look
 /// (`http`), a brief's answer that carries one out included.
 pub(crate) fn runs_outside_lock(cmd: &Command) -> bool {
     matches!(
@@ -504,6 +597,7 @@ pub(crate) fn runs_outside_lock(cmd: &Command) -> bool {
             | Command::ReleasePushSha { .. }
             | Command::WorktreePrune { .. }
             | Command::WorkerRepoAdd { .. }
+            | Command::ClaudeAccountAdd { .. }
     )
 }
 
@@ -515,7 +609,20 @@ pub(crate) fn execute<A: Access>(d: &mut A, cmd: Command) -> Result<Vec<u64>, Da
             run_id,
             repos,
             expect,
-        } => run_land(d, &run_id, repos.as_deref(), &expect)?,
+            skip_verify,
+            allow_failed,
+            by,
+        } => run_land(
+            d,
+            &run_id,
+            repos.as_deref(),
+            &expect,
+            &LandOverrides {
+                skip_verify,
+                allow_failed,
+                by,
+            },
+        )?,
         Command::SessionLand { run_id } => crate::sessions::land_session(d, &run_id)?,
         Command::SessionDiscard { run_id } => crate::sessions::discard_session(d, &run_id)?,
         Command::SessionPromote { run_id, title } => {
@@ -553,8 +660,200 @@ pub(crate) fn execute<A: Access>(d: &mut A, cmd: Command) -> Result<Vec<u64>, Da
             seqs.extend(d.with(|d| d.note_worker_progress(&agent_id.0))?);
             return Ok(seqs);
         }
+        // Its folder and the copy of the default account's files.
+        Command::ClaudeAccountAdd {
+            id,
+            label,
+            copy_settings,
+        } => return crate::claude_setup::add(d, id, label, copy_settings),
         other => return d.with(|d| d.execute(other)),
     };
     seqs.extend(d.with(|d| d.note_resolved_landing_conflicts())?);
     Ok(seqs)
+}
+
+impl Daemon {
+    /// An agent's `RunLand` with `skip_verify`: only the user skips Verify.
+    /// When Sambl's Verify plan stage does block the landing, an approval
+    /// brief asks the user to land past it (its action is this landing,
+    /// as the user's) and the refusal says so; `None` when Verify blocks
+    /// nothing, so the flag changes nothing.
+    fn ask_user_to_skip_verify(
+        &mut self,
+        run_id: &RunId,
+        repos: Option<&[String]>,
+        expect: &[LandExpectation],
+        overrides: &LandOverrides,
+    ) -> Result<Option<String>, DaemonError> {
+        let reject = DaemonError::Rejected;
+        let run = self
+            .run_by_id(run_id)
+            .ok_or_else(|| reject(format!("unknown run {}", run_id.0)))?;
+        let stages = self.journal.stages_of_run(run_id)?;
+        let running = self.running_final_check(run_id)?.is_some();
+        let (Some(blocking), _) = self.landing_stage_gates(&run, &stages, running)? else {
+            return Ok(None);
+        };
+        let agent = overrides.by.clone().unwrap_or_default();
+        let why = overrides.skip_verify.clone().unwrap_or_default();
+        let text = format!(
+            "{agent} asks to land **{}** ({}) although its Verify plan has not passed.
+
+Their reason: {why}
+
+Why Land refuses: {blocking}
+
+Land anyway records the skip on the landing, with you as the one who decided.",
+            run.title, run.id.0
+        );
+        let (id, _) = self.create_brief(
+            crate::briefs::NewBrief {
+                run_id: run_id.clone(),
+                from: BRIEF_FROM_DAEMON.into(),
+                attempt_id: None,
+                stage_id: None,
+                to: Some(BriefTarget::User),
+                urgency: BriefUrgency::Soon,
+                title: format!("Land {} without a passing Verify plan?", run.title),
+                blocks: vec![BriefBlock::Markdown { text }],
+                answer_spec: Some(BriefAnswerKind::Action),
+                default_answer: None,
+                timeout_secs: None,
+                needs_desk: false,
+                kind: Some(BRIEF_KIND_APPROVAL.into()),
+                permission: None,
+                actions: vec![
+                    BriefAction {
+                        id: "land-skip-verify".into(),
+                        label: "Land anyway".into(),
+                        command: Some(Command::RunLand {
+                            run_id: run_id.clone(),
+                            repos: repos.map(<[String]>::to_vec),
+                            expect: expect.to_vec(),
+                            skip_verify: Some(why.clone()),
+                            allow_failed: overrides.allow_failed.clone(),
+                            by: None,
+                        }),
+                        recommended: false,
+                    },
+                    BriefAction {
+                        id: "wait-for-verify".into(),
+                        label: "Wait for Verify".into(),
+                        command: None,
+                        recommended: true,
+                    },
+                ],
+            },
+            None,
+        )?;
+        tracing::info!(run = %run_id.0, brief = %id, %agent, "skip-verify from an agent: asked the user");
+        Ok(Some(format!(
+            "only the user can skip Verify: {id} asks the user to land {} past it (your reason is in it). Nothing was changed; {blocking}",
+            run_id.0
+        )))
+    }
+
+    /// `PlanRemoveStage` of `stage`: removing Sambl's Verify plan stage
+    /// (it has not passed while it can be removed) skips the plan's final
+    /// verification, as `--skip-verify` does. It needs `reason`, returned
+    /// to be recorded on the plan (`StageRemoved::verify_skip`) and its
+    /// landing; from an agent (`by`) it is refused and an approval brief
+    /// asks the user, whose answer removes it. `None` for every other
+    /// stage, the after-landing check included.
+    pub(crate) fn verify_removal_skip(
+        &mut self,
+        run_id: &RunId,
+        stage: &Stage,
+        reason: Option<String>,
+        by: Option<String>,
+    ) -> Result<Option<String>, DaemonError> {
+        if !Self::is_auto_verify(stage) || crate::cloud_verify::is_after_landing_stage(stage) {
+            return Ok(None);
+        }
+        let Some(why) = reason.filter(|why| !why.trim().is_empty()) else {
+            return Err(DaemonError::Rejected(format!(
+                "removing Sambl's Verify plan stage {} skips this plan's final verification, as `sambl plan land --skip-verify` would: it needs --reason '<why>', recorded on the plan and its landing, and only the user removes it. Nothing was changed",
+                stage.id.0
+            )));
+        };
+        let Some(agent) = by.filter(|agent| !agent.trim().is_empty()) else {
+            return Ok(Some(why));
+        };
+        let title = self
+            .run_by_id(run_id)
+            .map(|run| run.title)
+            .unwrap_or_else(|| run_id.0.clone());
+        let text = format!(
+            "{agent} asks to remove the Verify plan stage ({}) of **{title}** ({}) before it passed, which skips this plan's final verification.
+
+Their reason: {why}
+
+Remove anyway records the skip on the plan and its landing, with you as the one who decided; Land then no longer waits for Verify.",
+            stage.id.0, run_id.0
+        );
+        let (id, _) = self.create_brief(
+            crate::briefs::NewBrief {
+                run_id: run_id.clone(),
+                from: BRIEF_FROM_DAEMON.into(),
+                attempt_id: None,
+                stage_id: None,
+                to: Some(BriefTarget::User),
+                urgency: BriefUrgency::Soon,
+                title: format!("Remove the Verify plan of {title} and skip it?"),
+                blocks: vec![BriefBlock::Markdown { text }],
+                answer_spec: Some(BriefAnswerKind::Action),
+                default_answer: None,
+                timeout_secs: None,
+                needs_desk: false,
+                kind: Some(BRIEF_KIND_APPROVAL.into()),
+                permission: None,
+                actions: vec![
+                    BriefAction {
+                        id: "remove-verify".into(),
+                        label: "Remove anyway".into(),
+                        command: Some(Command::PlanRemoveStage {
+                            run_id: run_id.clone(),
+                            stage_id: stage.id.clone(),
+                            reason: Some(why),
+                            by: None,
+                        }),
+                        recommended: false,
+                    },
+                    BriefAction {
+                        id: "keep-verify".into(),
+                        label: "Keep Verify".into(),
+                        command: None,
+                        recommended: true,
+                    },
+                ],
+            },
+            None,
+        )?;
+        tracing::info!(run = %run_id.0, brief = %id, %agent, "verify removal from an agent: asked the user");
+        Err(DaemonError::Rejected(format!(
+            "only the user can skip Verify: {id} asks the user to remove {} from {} (your reason is in it). Nothing was changed",
+            stage.id.0, run_id.0
+        )))
+    }
+
+    /// The skip of `run`'s final verification its removed Verify plan stage
+    /// recorded, as a landing override ("skip-verify by the user: <why>
+    /// (...)"); `None` without one, or once Sambl's Verify is back.
+    pub(crate) fn removed_verify_skip(&self, run: &Run) -> Result<Option<String>, DaemonError> {
+        let Some((stage, why)) = self.journal.verify_skip_recorded(&run.id)? else {
+            return Ok(None);
+        };
+        let stages = self.journal.stages_of_run(&run.id)?;
+        let back = run.pipeline.stages.iter().any(|id| {
+            stages
+                .iter()
+                .any(|other| other.id == *id && Self::is_auto_verify(other))
+        });
+        Ok((!back).then(|| {
+            format!(
+                "skip-verify by the user: {why} (plan {}: Sambl's Verify plan stage {} was removed before it passed)",
+                run.id.0, stage.0
+            )
+        }))
+    }
 }

@@ -10,7 +10,8 @@
 //   2. Sends `git archive HEAD` of apps/mobile, packages/wire/schema and packages/ui/package.json
 //      (gen-terminal-page reads xterm's pinned version there) into ~/sambl/<run>/mobile-<sha>-<mode>
 //      on the Mac. Only HEAD is built: commit first. Nothing else on the Mac changes.
-//   3. With node 24 first on PATH: pnpm install --frozen-lockfile, expo prebuild --platform ios
+//   3. With node 24 first on PATH: pnpm install --frozen-lockfile, the terminal page
+//      (scripts/gen-terminal-page.mjs; the install runs no scripts), expo prebuild --platform ios
 //      --clean (pod install included), then xcodebuild Release.
 //        --simulator  -sdk iphonesimulator, signed ad hoc (CODE_SIGN_IDENTITY=-, no account): unsigned,
 //                     the app has no entitlements and expo-secure-store's keychain writes fail
@@ -153,6 +154,8 @@ fi
 if [ "$REUSE" != 1 ]; then
   step "pnpm install"
   pnpm install --frozen-lockfile
+  step "terminal page"
+  node scripts/gen-terminal-page.mjs
   step "expo prebuild"
   npx expo prebuild --platform ios --clean
 fi

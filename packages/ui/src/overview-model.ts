@@ -112,23 +112,6 @@ export function freshNeed(order: BoardOrder | null, ids: readonly string[], need
 }
 
 /* ------------------------------------------------------------------ */
-/* Columns                                                             */
-/* ------------------------------------------------------------------ */
-
-/** Board columns by window width: 4 from 1280px, 3 from 1000px, 2 from 700px, else 1 (the CSS breakpoints). */
-export function columnsFor(width: number): number {
-  if (width >= 1280) return 4;
-  if (width >= 1000) return 3;
-  if (width >= 700) return 2;
-  return 1;
-}
-
-/** Columns a section spans: one per card, at least one, at most the board's. Sections then share rows. */
-export function sectionSpan(cards: number, columns: number): number {
-  return Math.min(Math.max(cards, 1), Math.max(columns, 1));
-}
-
-/* ------------------------------------------------------------------ */
 /* Live agents                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -157,18 +140,15 @@ export interface AgentCounts {
   waiting: number;
   /** Sleeping agent panes: not counted in total. */
   asleep: number;
-  /** Live agents per plan or session id. */
-  byRun: ReadonlyMap<string, number>;
 }
 
 /**
  * Every live agent process: orchestrators, workers and plan-less session
  * agents. An agent whose pane sleeps or stopped does not count, and a plain
  * shell is no agent. A plan's agents that are neither its orchestrator nor
- * a session count as workers. The header counter and every card read this.
+ * a session count as workers. The header counter reads this.
  */
 export function agentCounts(input: AgentCountInput): AgentCounts {
-  const byRun = new Map<string, number>();
   const counts = { orchestrators: 0, workers: 0, sessions: 0, working: 0, waiting: 0 };
   for (const agent of input.agents) {
     const meta = input.paneMeta[agent.pane_id];
@@ -180,10 +160,9 @@ export function agentCounts(input: AgentCountInput): AgentCounts {
     else counts.sessions += 1;
     if (input.isWaiting(agent)) counts.waiting += 1;
     else counts.working += 1;
-    byRun.set(agent.run_id, (byRun.get(agent.run_id) ?? 0) + 1);
   }
   const asleep = input.paneIds.filter((id) => input.paneMeta[id]?.lifecycle === 'sleeping' && input.paneMeta[id]?.kind !== 'terminal').length;
-  return { ...counts, total: counts.orchestrators + counts.workers + counts.sessions, asleep, byRun };
+  return { ...counts, total: counts.orchestrators + counts.workers + counts.sessions, asleep };
 }
 
 const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? one : many}`;
@@ -192,11 +171,6 @@ const plural = (n: number, one: string, many = one + 's') => `${n} ${n === 1 ? o
 export function agentBreakdown(counts: AgentCounts): string {
   const roles = `${plural(counts.orchestrators, 'orchestrator')} · ${plural(counts.workers, 'worker')} · ${plural(counts.sessions, 'session agent')}`;
   return `${roles} — ${counts.working} working, ${counts.waiting} waiting${counts.asleep ? ` · ${counts.asleep} asleep` : ''}`;
-}
-
-/** Live agents of a card: the plan's own plus its subplans', so the cards add up to the header. */
-export function cardAgents(counts: AgentCounts, ids: readonly string[]): number {
-  return ids.reduce((sum, id) => sum + (counts.byRun.get(id) ?? 0), 0);
 }
 
 /* ------------------------------------------------------------------ */

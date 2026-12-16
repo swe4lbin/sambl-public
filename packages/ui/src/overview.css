@@ -67,8 +67,6 @@
 .hc-spacer { display: none; }
 .hc-scroll { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .hc-inner { position: relative; max-width: 1400px; margin: 0 auto; padding: var(--s5) clamp(16px, 3vw, 40px) 48px; }
-.hc-grid { --cols: 4; display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); gap: 30px 12px; align-items: start; }
-.hc-sec { display: grid; grid-template-columns: subgrid; row-gap: 10px; align-content: start; min-width: 0; }
 .hc-sec-h { grid-column: 1 / -1; display: flex; align-items: center; gap: 9px; min-width: 0; height: 26px; margin: 0; padding: 0 2px; color: var(--text); font: 500 var(--text-md)/1.3 var(--f); }
 .hc-sec-h .ic { flex: none; display: grid; place-items: center; width: 21px; height: 21px; border-radius: var(--rs); background: var(--hov2); color: var(--text); font-size: 9px; font-weight: 650; }
 .hc-sec-h .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -76,21 +74,13 @@
 .hc-sec-h .home-h-count { flex: none; }
 .hc-sec-h.sessions .t { color: var(--dim); }
 .hc-sec-empty { grid-column: 1 / -1; margin: 0; padding: 0 2px; color: var(--faint); font-size: var(--text-sm); }
-.hc-list { display: contents; }
-.hc-card.plan-card { position: relative; isolation: isolate; height: auto; background: transparent; }
-.hc-card.plan-card:hover { background: transparent; }
 .hc-card-bg { position: absolute; z-index: -1; inset: 0; border-radius: var(--r); background: var(--panel); transition: background-color var(--fast); }
 .hc-card:hover > .hc-card-bg { background: color-mix(in srgb, var(--panel) 80%, var(--text) 4%); }
 .hc-card.selected > .hc-card-bg { box-shadow: inset 0 0 0 1px var(--line2); }
-.plan-card-top .badge.need { margin-left: auto; }
-.plan-card-top .badge.need + .plan-card-ws { margin-left: 0; }
-.hc-card .plan-card-sub .badge.need { flex: none; min-height: 16px; padding: 0 5px; font-size: 9.5px; }
-.hc-session-meta { margin: 0; overflow: hidden; color: var(--dim); font-size: var(--text-sm); text-overflow: ellipsis; white-space: nowrap; }
-.hc-session-cwd { margin: -4px 0 0; overflow: hidden; color: var(--faint); font: 10.5px var(--m); text-overflow: ellipsis; white-space: nowrap; }
 
 /* Newly needs you while the board is open: highlighted in place, re-sorted on the next open. */
 .badge.need.hc-fresh { border-color: var(--need); background: var(--need); color: var(--ink); font-weight: 650; animation: fade-in var(--slow) linear; }
-.hc-grid[hidden], .hc-terms[hidden], .hc-plans[hidden] { display: none; }
+.hc-terms[hidden], .hc-plans[hidden] { display: none; }
 /* All terminals: workspace, then one group per plan or session, its terminals as real tiles. */
 .hc-tsec + .hc-tsec { margin-top: 30px; }
 .hc-tsec > .hc-sec-h { margin-bottom: 10px; }
@@ -156,8 +146,6 @@
 .hc-ov.hc-ov-compact { display: none; }
 .side .brand-core, .hc-head .brand-core { min-height: var(--control-sm); }
 .hc-ring:focus { outline: 1px solid var(--accent); outline-offset: 2px; box-shadow: 0 0 0 3px var(--accent-soft); }
-@media (max-width: 1279px) { .hc-grid { --cols: 3; } }
-@media (max-width: 999px) { .hc-grid { --cols: 2; } }
 @media (max-width: 960px) {
   /* Hamburger layout: the sidebar is a drawer, so the Overview takes the whole app; its header carries the compact
      pressed Overview button (where the top bar has its own), the counters and icons; the tabs wrap below. */
@@ -170,12 +158,11 @@
   .ov-title { display: none; }
 }
 @media (max-width: 699px) {
-  .hc-grid { --cols: 1; gap: 24px 10px; }
   .hc-inner { padding: var(--s3) var(--s3) 32px; }
   .hc-head { column-gap: 6px; padding: 7px 9px; }
   .ov-display { display: none; }
   /* 44px tap targets. */
-  .ov-tabs [role='tab'], .hc-ov, .hc-head .sfoot-ib, .hc-agents-pill, .need-pill, .plan-card-pause, .plan-card-sub button, .hc-tgroup-h,
+  .ov-tabs [role='tab'], .hc-ov, .hc-head .sfoot-ib, .hc-agents-pill, .need-pill, .hc-tgroup-h,
   .needs-drawer .btn, .needs-drawer .drawer-head .ib, .need-inline .btn { min-height: 44px; }
   .hc-ov.hc-ov-compact, .hc-head .sfoot-ib, .needs-drawer .drawer-head .ib { min-width: 44px; }
 }
@@ -373,3 +360,23 @@
   .ov-act { top: 22px; }
   .ov-ws-toggle, .ov-fold, .ov-tidy, .ov-need-acts .btn { min-height: 44px; }
 }
+
+/* A row's last contact sits at the end of its name cell. */
+.ov-name .contact-hint { margin-left: auto; padding-left: 4px; }
+/* Tidy up's per-plan results. */
+.ov-tidy-results li { display: flex; align-items: baseline; gap: 8px; }
+.ov-tidy-results li[data-result='refused'] small { color: var(--bad); }
+
+/* Archive suggestions: a quiet fold under the plans, collapsed until clicked. */
+.ov-sugg { margin: 18px 0 0; }
+.ov-sugg-toggle { display: inline-flex; align-items: center; gap: 6px; height: 28px; margin-left: -10px; padding: 0 10px; border-radius: var(--r); color: var(--faint); font-size: var(--text-sm); white-space: nowrap; transition: background-color var(--fast), color var(--fast); }
+.ov-sugg-toggle:hover, .ov-sugg-toggle[aria-expanded='true'] { color: var(--text-2); }
+.ov-sugg-toggle .ws-caret { width: 10px; text-align: center; }
+.ov-sugg-body { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.ov-sugg-list { display: grid; margin: 0 -10px; padding: 0; border-top: 1px solid var(--line); list-style: none; }
+.ov-sugg-list li { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 36px; padding: 0 10px; border-bottom: 1px solid var(--line); }
+.ov-sugg-list .t { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--text-2); font-size: var(--text-md); text-overflow: ellipsis; white-space: nowrap; }
+.ov-sugg-why { flex: 1 1 auto; min-width: 0; overflow: hidden; color: var(--faint); font-size: var(--text-xs); text-overflow: ellipsis; white-space: nowrap; }
+.ov-sugg-err { flex: none; color: var(--bad); font-size: var(--text-xs); }
+.ov-sugg-acts { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+.ov-sugg-foot { display: flex; align-items: center; gap: 8px; color: var(--sec); font-size: var(--text-sm); }

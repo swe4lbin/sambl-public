@@ -4,10 +4,13 @@
 //! TS types generate from these files (`pnpm gen:wire` in `packages/ui`).
 
 use sambl_wire::{
-    AppApi, BranchListing, CheckHostKey, CheckHostPower, CheckHostProbe, Command, Event, ProdLog,
-    ProdShow, RemoteCheckResult, RemotePairing, RemoteStatusInfo, RoleInfo, RoleStateHistory,
+    AppApi, ArchiveSuggestions, BranchListing, CheckHostPower, Command, Event, ProdLog, ProdShow,
+    RemoteCheckResult, RemotePairing, RemoteStatusInfo, RoleInfo, RoleStateHistory,
     RpcNotification, RpcRequest, RpcResponse, ScratchListing, Snapshot, TailscaleReport,
+    UsageReport,
 };
+#[cfg(sambl_check_host)]
+use sambl_wire::{CheckHostKey, CheckHostProbe};
 
 fn roots() -> Vec<(&'static str, serde_json::Value)> {
     vec![
@@ -63,10 +66,14 @@ fn roots() -> Vec<(&'static str, serde_json::Value)> {
             "remote_check_result",
             serde_json::to_value(schemars::schema_for!(RemoteCheckResult)).unwrap(),
         ),
+        // Private build only (build.rs): the check host's key parts.
+        #[cfg(sambl_check_host)]
         (
             "check_host_probe",
             serde_json::to_value(schemars::schema_for!(CheckHostProbe)).unwrap(),
         ),
+        // Private build only (build.rs): the check host's key parts.
+        #[cfg(sambl_check_host)]
         (
             "check_host_key",
             serde_json::to_value(schemars::schema_for!(CheckHostKey)).unwrap(),
@@ -90,6 +97,14 @@ fn roots() -> Vec<(&'static str, serde_json::Value)> {
         (
             "prod_log",
             serde_json::to_value(schemars::schema_for!(ProdLog)).unwrap(),
+        ),
+        (
+            "archive_suggestions",
+            serde_json::to_value(schemars::schema_for!(ArchiveSuggestions)).unwrap(),
+        ),
+        (
+            "usage_report",
+            serde_json::to_value(schemars::schema_for!(UsageReport)).unwrap(),
         ),
     ]
 }

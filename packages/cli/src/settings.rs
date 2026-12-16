@@ -24,6 +24,9 @@ pub(crate) enum Kind {
     Bytes,
     /// A folder, made absolute against the current directory.
     Path,
+    /// A Claude account's id (`sambl claude-account list`); the daemon
+    /// refuses one that is not registered and enabled.
+    Account,
     /// `HH:MM-HH:MM` in local time.
     QuietHours,
     /// Set with another verb or flag set (named), not with a flag here.
@@ -180,6 +183,10 @@ pub(crate) const PLAN_FIELDS: &[Field] = &[
         },
     )
     .clear("none", "none"),
+    // Inherit follows the parent plan, the workspace, then the global
+    // default: `plan settings` prints the account it resolves to.
+    field("claude_account", "--claude-account", Kind::Account).clear("inherit", "inherit"),
+    field("claude_stay_on_account", "--stay-on-account", Kind::Switch),
 ];
 
 /// `GlobalSettings`, set with `settings-set`.
@@ -221,6 +228,48 @@ pub(crate) const GLOBAL_FIELDS: &[Field] = &[
         Kind::Mib,
     )
     .clear("auto", "4096, at most a worker's memory cap"),
+    field("commit_floor_mb", "--commit-floor-mb", Kind::Mib)
+        .clear("auto", "1536, at most 1/16 of the commit limit"),
+    field(
+        "agent_commit_reserve_mb",
+        "--agent-commit-reserve-mb",
+        Kind::Mib,
+    )
+    .clear(
+        "auto",
+        "512 + 128 per live pane, at most 2048 and 1/16 of the commit limit",
+    ),
+    field(
+        "check_memory_estimate_mb",
+        "--check-memory-estimate-mb",
+        Kind::Mib,
+    )
+    .clear(
+        "auto",
+        "from the command's last 5 peaks x 1.25, else 2048 (4096 for final verification)",
+    ),
+    field(
+        "memory_wait_brief_minutes",
+        "--memory-wait-brief-minutes",
+        MINUTES,
+    )
+    .clear("auto", "45"),
+    field("check_reserve_minutes", "--check-reserve-minutes", MINUTES).clear("auto", "20"),
+    field(
+        "pagefile_disk_margin_mb",
+        "--pagefile-disk-margin-mb",
+        Kind::Mib,
+    )
+    .clear("auto", "10240"),
+    field(
+        "token_leak_warn_tokens",
+        "--token-leak-warn-tokens",
+        Kind::Number {
+            min: 0,
+            max: 1_000_000_000,
+        },
+    )
+    .clear("auto", "1500000"),
     field(
         "max_heavy_jobs",
         "--max-heavy-jobs",
@@ -228,6 +277,11 @@ pub(crate) const GLOBAL_FIELDS: &[Field] = &[
     ),
     field("cache_trim_mb", "--cache-trim-mb", Kind::Mib).clear("auto", "2048"),
     field("cache_trim_idle_hours", "--cache-trim-idle-hours", MINUTES).clear("auto", "24"),
+    field("warm_build_mb", "--warm-build-mb", Kind::Mib).clear("auto", "5120"),
+    field("warm_build_dir", "--warm-build-dir", Kind::Path).clear(
+        "auto",
+        "sambl-warm-build/<instance> under the daemon's worktree root",
+    ),
     field("worker_stall_minutes", "--worker-stall-minutes", MINUTES),
     field(
         "claude_skip_permissions",
@@ -238,6 +292,11 @@ pub(crate) const GLOBAL_FIELDS: &[Field] = &[
         "claude_permission_minutes",
         "--claude-permission-minutes",
         MINUTES,
+    ),
+    field(
+        "claude_usage_status_line",
+        "--claude-usage-status-line",
+        Kind::Switch,
     ),
     field(
         "claude_permission_mode",
@@ -282,6 +341,25 @@ pub(crate) const GLOBAL_FIELDS: &[Field] = &[
     ),
     field("attachment_max_mb", "--attachment-max-mb", Kind::Mib).clear("auto", "25"),
     elsewhere("check_host", "sambl check-host"),
+    elsewhere("claude_accounts", "sambl claude-account"),
+    field(
+        "claude_default_account",
+        "--claude-default-account",
+        Kind::Account,
+    )
+    .clear("default", "main"),
+    field(
+        "claude_switch_at_five_hour_pct",
+        "--claude-switch-at-5h",
+        SWITCH_PCT,
+    )
+    .clear("default", "97"),
+    field(
+        "claude_switch_at_seven_day_pct",
+        "--claude-switch-at-7d",
+        SWITCH_PCT,
+    )
+    .clear("default", "97"),
     field("cloud_workers.enabled", "--cloud-workers", Kind::Switch),
     field(
         "cloud_workers.max_parallel",
@@ -293,6 +371,27 @@ pub(crate) const GLOBAL_FIELDS: &[Field] = &[
         "--cloud-poll-seconds",
         CLOUD_POLL_SECONDS,
     ),
+];
+
+/// Percent of a usage window at which Claude work switches accounts
+/// (`GlobalSettings::claude_switch_at_*`).
+const SWITCH_PCT: Kind = Kind::Number { min: 1, max: 100 };
+
+/// `sambl claude-account settings`: the switch thresholds under short
+/// flags (the same fields as `sambl settings --claude-switch-at-5h/7d`).
+pub(crate) const CLAUDE_ACCOUNT_FIELDS: &[Field] = &[
+    field(
+        "claude_switch_at_five_hour_pct",
+        "--switch-at-5h",
+        SWITCH_PCT,
+    )
+    .clear("default", "97"),
+    field(
+        "claude_switch_at_seven_day_pct",
+        "--switch-at-7d",
+        SWITCH_PCT,
+    )
+    .clear("default", "97"),
 ];
 
 /// Most cloud sessions at once (`CloudWorkers::max_parallel`).
@@ -313,6 +412,15 @@ pub(crate) const WORKSPACE_FIELDS: &[Field] = &[
         Kind::Switch,
     )
     .inherits("auto_accept_claude_trust"),
+    field(
+        "claude_usage_status_line",
+        "--claude-usage-status-line",
+        Kind::Switch,
+    )
+    .inherits("claude_usage_status_line"),
+    field("claude_account", "--claude-account", Kind::Account)
+        .clear("inherit", "main")
+        .inherits("claude_default_account"),
     elsewhere("display_name", "sambl workspace rename"),
     elsewhere("setup_commands", "sambl workspace setup"),
     elsewhere("testing", "sambl workspace testing"),
@@ -329,18 +437,51 @@ pub(crate) const WORKSPACE_FIELDS: &[Field] = &[
         "sambl workspace cloud --deny-paths",
     ),
     elsewhere(
+        "cloud_workers.allow_paths",
+        "sambl workspace cloud --allow-paths",
+    ),
+    elsewhere(
         "cloud_workers.push_asked_again_at",
         "sambl workspace cloud --ask-again",
     ),
+    elsewhere(
+        "cloud_workers.default_runs_on",
+        "sambl workspace cloud --default-runs-on",
+    ),
+    elsewhere(
+        "cloud_workers.default_cloud_primary",
+        "sambl workspace cloud --default-cloud-primary",
+    ),
+    elsewhere(
+        "cloud_workers.verify_in_cloud",
+        "sambl workspace cloud --verify-in-cloud",
+    ),
+    elsewhere(
+        "cloud_workers.secret_checks_run",
+        "sambl workspace cloud --secret-checks-run",
+    ),
     elsewhere("production", "sambl workspace prod"),
+    field(
+        "archive_suggest_after_days",
+        "--archive-suggest-after-days",
+        ARCHIVE_SUGGEST_DAYS,
+    )
+    .clear("default", "14"),
 ];
+
+/// Days without user contact before `sambl plan archive-suggestions`
+/// lists a plan (`WorkspaceSettings::archive_suggest_after_days`).
+const ARCHIVE_SUGGEST_DAYS: Kind = Kind::Number { min: 1, max: 3650 };
 
 /// The daemon command that stores a workspace field.
 fn workspace_command(key: &str) -> Option<&'static str> {
     match key {
         "min_free_bytes" | "worktree_root" => Some("workspace-set-disk-settings"),
         "auto_accept_claude_trust" => Some("workspace-set-claude-trust"),
+        "claude_usage_status_line" => Some("workspace-set-claude-usage-status-line"),
+        "claude_account" => Some("workspace-set-claude-account"),
         "cloud_workers.enabled" => Some("workspace-set-cloud-workers"),
+        "archive_suggest_after_days" => Some("workspace-set-archive-suggest"),
         _ => None,
     }
 }
@@ -357,6 +498,7 @@ pub(crate) fn usage(table: &[Field]) -> String {
             Kind::Mib => "<MiB|size>".to_string(),
             Kind::Bytes => "<size>".to_string(),
             Kind::Path => "<dir>".to_string(),
+            Kind::Account => "<id>".to_string(),
             Kind::QuietHours => "<HH:MM-HH:MM>".to_string(),
             Kind::Elsewhere(_) | Kind::Id => continue,
         };
@@ -504,6 +646,19 @@ fn parse_value(field: &Field, text: &str) -> Result<Value, String> {
             .map(Value::from)
             .ok_or_else(|| allowed(&["a size like 5GiB or 512MiB"])),
         Kind::Path if text.is_empty() => Err(allowed(&["a folder"])),
+        Kind::Account => {
+            let ok = !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if ok {
+                Ok(text.to_ascii_lowercase().into())
+            } else {
+                Err(allowed(&[
+                    "a Claude account id (sambl claude-account list)",
+                ]))
+            }
+        }
         Kind::Path => std::path::absolute(text)
             .map(|path| path.to_string_lossy().into_owned().into())
             .map_err(|error| format!("bad {flag} '{text}': {error}")),
@@ -704,6 +859,53 @@ fn snapshot(common: &Common) -> Value {
     super::lean_snapshot(common, false)
 }
 
+/// Change some `GlobalSettings` fields of `table` from the flags in `rest`
+/// (`settings-set` with every other value kept); the settings after.
+pub(crate) fn set_global(common: &Common, table: &'static [Field], rest: &[String]) -> Value {
+    let changes = parse_flags(table, rest).unwrap_or_else(|error| fail(&error));
+    let mut snap = snapshot(common);
+    if !changes.is_empty() {
+        let mut settings = snap["settings"].clone();
+        if !settings.is_object() {
+            settings = serde_json::json!({});
+        }
+        apply(&mut settings, &changes);
+        rpc_result(
+            common,
+            serde_json::json!({"kind": "settings-set", "settings": settings}),
+        );
+        snap = snapshot(common);
+        check_stored(Scope::Global, &snap["settings"], &changes);
+    }
+    snap["settings"].clone()
+}
+
+/// The switch thresholds as `sambl claude-account settings` prints them.
+pub(crate) fn format_switch_at(settings: &Value) -> String {
+    CLAUDE_ACCOUNT_FIELDS
+        .iter()
+        .map(|field| {
+            let (value, source) = resolve(Scope::Global, field, settings, &Value::Null);
+            let window = if field.key.contains("five_hour") {
+                "5-hour"
+            } else {
+                "weekly"
+            };
+            let source = if source == "default" {
+                "default"
+            } else {
+                "set"
+            };
+            format!(
+                "switch at {}% of the {window} window ({source}; {} <pct>|default)
+",
+                show(field, &value),
+                field.flag
+            )
+        })
+        .collect()
+}
+
 /// `sambl settings`: every `GlobalSettings` field with its value and
 /// source, or change some (`settings-set` with every other value kept).
 pub(crate) fn cmd_settings(args: &[String]) -> ! {
@@ -762,7 +964,47 @@ pub(crate) fn format_memory_applied(memory: &Value) -> String {
         size("budget"),
         size("total_ram"),
         size("commit_limit"),
+    ) + &match memory["leaked_tokens"].as_u64() {
+        Some(tokens) => format!(
+            "  kernel token leak: {}
+",
+            token_leak_text(
+                tokens,
+                memory["leaked_token_bytes"].as_u64().unwrap_or(0),
+                memory["token_leak_warn"].as_u64()
+            )
+        ),
+        None => String::new(),
+    }
+}
+
+/// The Windows kernel token leak for people: "1,612,345 leaked tokens,
+/// ~4.2 GiB of paged pool (warns at 1,500,000; a restart of Windows frees
+/// them)". `warn`: the daemon's threshold, when known (0 = off).
+pub(crate) fn token_leak_text(tokens: u64, bytes: u64, warn: Option<u64>) -> String {
+    let warns = match warn {
+        Some(0) => "warning off; ".to_string(),
+        Some(at) => format!("warns at {}; ", grouped(at)),
+        None => String::new(),
+    };
+    format!(
+        "{} leaked tokens, ~{} of paged pool ({warns}a restart of Windows frees them)",
+        grouped(tokens),
+        super::approx_size(bytes)
     )
+}
+
+/// `n` with thousands separators: 1,612,345.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// `sambl plan settings`: every `PlanSettings` field with its effective
@@ -796,22 +1038,83 @@ pub(crate) fn cmd_plan_settings(common: &Common, rest: &[String], run_id: &str) 
         println!("{}", plan_info(&snap, &run));
     } else {
         print!(
-            "{run_id}\n{}",
-            format_fields(Scope::Plan, &run["settings"], &snap["settings"])
+            "{run_id}\n{}{}",
+            format_fields(Scope::Plan, &run["settings"], &snap["settings"]),
+            claude_account_line(&snap, run_id)
         );
     }
     std::process::exit(0);
+}
+
+/// The Claude account a plan's fresh Claude sessions start under, as
+/// `resolve_claude_account` picks it from the snapshot (parent plans, the
+/// workspace, the global default): `  Claude account now: Work (from
+/// workspace)`. Empty when the snapshot does not parse.
+pub(crate) fn claude_account_line(snap: &Value, run_id: &str) -> String {
+    match claude_account_now(snap, run_id) {
+        Some((label, source)) => format!("  Claude account now: {label} ({source})\n"),
+        None => String::new(),
+    }
+}
+
+/// The label of the account `run_id` resolves to and where it comes from.
+pub(crate) fn claude_account_now(snap: &Value, run_id: &str) -> Option<(String, &'static str)> {
+    use sambl_wire::{GlobalSettings, Run, WorkspaceSettings};
+    let global: GlobalSettings = serde_json::from_value(snap["settings"].clone()).ok()?;
+    let runs: Vec<Run> = snap["runs"]
+        .as_array()?
+        .iter()
+        .filter_map(|run| serde_json::from_value(run.clone()).ok())
+        .collect();
+    let workspaces: Vec<WorkspaceSettings> = snap["workspace_settings"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter_map(|ws| serde_json::from_value(ws.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let run = runs.iter().find(|run| run.id.0 == run_id)?;
+    let key = sambl_wire::workspace_key(&run.root, &run.id);
+    let mut chain = vec![&run.settings];
+    let mut parent = run.parent.as_ref();
+    while let Some(id) = parent {
+        let Some(up) = runs.iter().find(|run| &run.id == id) else {
+            break;
+        };
+        if chain.len() > runs.len() {
+            break;
+        }
+        chain.push(&up.settings);
+        parent = up.parent.as_ref();
+    }
+    let workspace = workspaces.iter().find(|ws| ws.workspace_id == key);
+    let choice = sambl_wire::resolve_claude_account(&global, workspace, &chain);
+    let label = match choice.account.label.trim() {
+        "" => choice.account.id.clone(),
+        label => label.to_string(),
+    };
+    let source = match choice.source {
+        sambl_wire::ClaudeAccountSource::Plan => "set on this plan",
+        other => other.as_words(),
+    };
+    Some((label, source))
 }
 
 /// `plan settings --json`: the plan's stored settings, effective values and
 /// their sources.
 pub(crate) fn plan_info(snap: &Value, run: &Value) -> Value {
     let (effective, sources) = info(Scope::Plan, &run["settings"], &snap["settings"]);
+    let account = run["id"]
+        .as_str()
+        .and_then(|run_id| claude_account_now(snap, run_id))
+        .map(|(label, source)| serde_json::json!({"label": label, "source": source}));
     serde_json::json!({
         "run_id": run["id"],
         "settings": run["settings"],
         "effective": effective,
         "sources": sources,
+        "claude_account_now": account,
     })
 }
 
@@ -853,6 +1156,21 @@ fn workspace_commands(
                 "workspace_id": workspace_id,
                 "enabled": get(updated, "cloud_workers.enabled"),
             }),
+            "workspace-set-archive-suggest" => serde_json::json!({
+                "kind": kind,
+                "workspace_id": workspace_id,
+                "days": get(updated, "archive_suggest_after_days"),
+            }),
+            "workspace-set-claude-usage-status-line" => serde_json::json!({
+                "kind": kind,
+                "workspace_id": workspace_id,
+                "on": get(updated, "claude_usage_status_line"),
+            }),
+            "workspace-set-claude-account" => serde_json::json!({
+                "kind": kind,
+                "workspace_id": workspace_id,
+                "account": get(updated, "claude_account"),
+            }),
             _ => serde_json::json!({
                 "kind": kind,
                 "workspace_id": workspace_id,
@@ -862,30 +1180,158 @@ fn workspace_commands(
         .collect()
 }
 
+/// A `--deny-paths`/`--allow-paths` value: comma-separated paths, `none`
+/// for an empty list.
+fn cloud_path_list(value: &str) -> Vec<String> {
+    if value.trim() == "none" {
+        return Vec::new();
+    }
+    value
+        .split(',')
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+/// What `sambl workspace cloud` prints for the workspace's cloud worker
+/// record `own`; `global` is whether cloud workers are on globally.
+fn cloud_record_text(workspace_id: &str, own: &serde_json::Value, global: bool) -> String {
+    let enabled = match own["enabled"].as_bool() {
+        Some(true) => "on (workspace)".to_string(),
+        Some(false) => "off (workspace)".to_string(),
+        None => format!("{} (global)", if global { "on" } else { "off" }),
+    };
+    let paths = |key: &str| -> Vec<&str> {
+        own[key]
+            .as_array()
+            .map(|paths| paths.iter().filter_map(|path| path.as_str()).collect())
+            .unwrap_or_default()
+    };
+    let (deny, allow) = (paths("deny_paths"), paths("allow_paths"));
+    let approved_for: Vec<&str> = own["push_approved"]["allow_paths"]
+        .as_array()
+        .map(|paths| paths.iter().filter_map(|path| path.as_str()).collect())
+        .unwrap_or_default();
+    let approved = match own["push_approved"]["origin"].as_str() {
+        // An approval given for another allow list asks again.
+        Some(_) if approved_for != allow => {
+            "not approved for this allow list: the next cloud step asks again (approval brief)"
+                .to_string()
+        }
+        Some(origin) => format!("approved for {origin}"),
+        None => "not approved: a cloud step asks (approval brief)".into(),
+    };
+    let mut text = format!(
+        "{workspace_id}\ncloud workers: {enabled}\npushes: {approved}\ndeny paths: {}\nallow paths: {}\n",
+        if deny.is_empty() {
+            "none (the built-in list only)".to_string()
+        } else {
+            deny.join(", ")
+        },
+        if allow.is_empty() {
+            "none (no reviewed allow list: a secret file passes only when origin has it)".to_string()
+        } else {
+            allow.join(", ")
+        }
+    );
+    if let Some(at) = own["push_asked_again_at"].as_str() {
+        text.push_str(&format!("asked again at: {at} (epoch ms)\n"));
+    }
+    text.push_str(&match own["default_runs_on"].as_str() {
+        Some("cloud") => {
+            "new steps: cloud (a local step needs --runs-on local --local-reason '<why>')\n"
+                .to_string()
+        }
+        _ => "new steps: local (cloud only with --runs-on cloud)\n".to_string(),
+    });
+    text.push_str(&format!(
+        "default cloud primary: {}\n",
+        own["default_cloud_primary"]
+            .as_str()
+            .unwrap_or("none (the first of a step's repos)")
+    ));
+    text.push_str(if own["verify_in_cloud"].as_bool() == Some(true) {
+        "verify in cloud: on (Verify plan runs as a cloud session whose report is the gate; sambl plan verify-locally runs it here)\n"
+    } else {
+        "verify in cloud: off (Verify plan runs on this PC or the check host)\n"
+    });
+    text.push_str(&match own["secret_checks_run"].as_str() {
+        Some(place) => format!("secret checks: run {place}, not in cloud steps\n"),
+        None => "secret checks: deferred until the user decides\n".to_string(),
+    });
+    text
+}
+
 /// `sambl workspace cloud [--root <dir> | --workspace <id>] [--deny-paths
-/// <p>,<p> | --deny-paths none] [--ask-again]`: the workspace's cloud
-/// worker record (on/off, push approval, deny paths), or change its deny
-/// paths, or ask the push approval again after a "Not now".
+/// <p>,<p> | --deny-paths none] [--allow-paths <p>,<p> | --allow-paths
+/// none] [--ask-again]`: the workspace's cloud worker record (on/off, push
+/// approval, deny and allow paths), or change its deny paths or its
+/// reviewed allow list, or ask the push approval again after a "Not now".
 pub(crate) fn cmd_workspace_cloud(common: &Common, rest: &[String]) -> ! {
     let snap = snapshot(common);
     let workspace_id = workspace_target(rest, &snap);
     let deny = take_flag(rest, "--deny-paths", false);
+    let allow = take_flag(rest, "--allow-paths", false);
     let ask_again = has_flag(rest, "--ask-again");
-    if let Some(deny) = deny {
-        let paths: Vec<String> = if deny.trim() == "none" {
-            Vec::new()
+    let default_runs_on = take_flag(rest, "--default-runs-on", false).map(|value| {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "cloud" => "cloud",
+            "local" => "local",
+            _ => fail(&format!(
+                "bad --default-runs-on '{value}'; use cloud or local"
+            )),
+        }
+    });
+    let default_primary = take_flag(rest, "--default-cloud-primary", false).map(|value| {
+        if value.trim() == "none" {
+            String::new()
         } else {
-            deny.split(',')
-                .map(|path| path.trim().to_string())
-                .filter(|path| !path.is_empty())
-                .collect()
-        };
+            value
+        }
+    });
+    let verify_in_cloud = take_flag(rest, "--verify-in-cloud", false).map(|value| {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "on" => true,
+            "off" => false,
+            _ => fail(&format!("bad --verify-in-cloud '{value}'; use on or off")),
+        }
+    });
+    // Where secret-needing checks run instead of cloud steps; "" clears it.
+    let secret_checks_run = take_flag(rest, "--secret-checks-run", false);
+    if default_runs_on.is_some()
+        || default_primary.is_some()
+        || verify_in_cloud.is_some()
+        || secret_checks_run.is_some()
+    {
+        rpc_result(
+            common,
+            serde_json::json!({
+                "kind": "workspace-set-cloud-defaults",
+                "workspace_id": workspace_id,
+                "default_runs_on": default_runs_on,
+                "default_cloud_primary": default_primary,
+                "verify_in_cloud": verify_in_cloud,
+                "secret_checks_run": secret_checks_run,
+            }),
+        );
+    }
+    if let Some(deny) = deny {
         rpc_result(
             common,
             serde_json::json!({
                 "kind": "workspace-set-cloud-deny-paths",
                 "workspace_id": workspace_id,
-                "deny_paths": paths,
+                "deny_paths": cloud_path_list(&deny),
+            }),
+        );
+    }
+    if let Some(allow) = allow {
+        rpc_result(
+            common,
+            serde_json::json!({
+                "kind": "workspace-set-cloud-allow-paths",
+                "workspace_id": workspace_id,
+                "allow_paths": cloud_path_list(&allow),
             }),
         );
     }
@@ -905,35 +1351,10 @@ pub(crate) fn cmd_workspace_cloud(common: &Common, rest: &[String]) -> ! {
         );
         std::process::exit(0);
     }
-    let enabled = match own["enabled"].as_bool() {
-        Some(true) => "on (workspace)".to_string(),
-        Some(false) => "off (workspace)".to_string(),
-        None => {
-            let global = snap["settings"]["cloud_workers"]["enabled"]
-                .as_bool()
-                .unwrap_or(false);
-            format!("{} (global)", if global { "on" } else { "off" })
-        }
-    };
-    let approved = match own["push_approved"]["origin"].as_str() {
-        Some(origin) => format!("approved for {origin}"),
-        None => "not approved: a cloud step asks (approval brief)".into(),
-    };
-    let deny: Vec<&str> = own["deny_paths"]
-        .as_array()
-        .map(|paths| paths.iter().filter_map(|path| path.as_str()).collect())
-        .unwrap_or_default();
-    print!(
-        "{workspace_id}\ncloud workers: {enabled}\npushes: {approved}\ndeny paths: {}\n",
-        if deny.is_empty() {
-            "none (the built-in list only)".to_string()
-        } else {
-            deny.join(", ")
-        }
-    );
-    if let Some(at) = own["push_asked_again_at"].as_str() {
-        println!("asked again at: {at} (epoch ms)");
-    }
+    let global = snap["settings"]["cloud_workers"]["enabled"]
+        .as_bool()
+        .unwrap_or(false);
+    print!("{}", cloud_record_text(&workspace_id, own, global));
     std::process::exit(0);
 }
 
@@ -983,6 +1404,86 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn cloud_allow_and_deny_path_values_parse_and_none_clears() {
+        assert_eq!(
+            cloud_path_list(" certs/test/ ,, keys/*.pem,"),
+            vec!["certs/test/".to_string(), "keys/*.pem".into()]
+        );
+        assert!(cloud_path_list("none").is_empty());
+        assert!(cloud_path_list(" none ").is_empty());
+        let rest = args(&["--allow-paths", "certs/test/,a.p12", "--deny-paths", "none"]);
+        assert_eq!(
+            take_flag(&rest, "--allow-paths", false).as_deref(),
+            Some("certs/test/,a.p12")
+        );
+        assert_eq!(
+            take_flag(&rest, "--deny-paths", false).as_deref(),
+            Some("none")
+        );
+    }
+
+    #[test]
+    fn workspace_cloud_prints_the_allow_list_and_whether_the_approval_holds() {
+        let none = cloud_record_text("ws", &serde_json::json!(null), false);
+        assert_eq!(
+            none,
+            "ws\ncloud workers: off (global)\npushes: not approved: a cloud step asks (approval brief)\n\
+             deny paths: none (the built-in list only)\n\
+             allow paths: none (no reviewed allow list: a secret file passes only when origin has it)\n\
+             new steps: local (cloud only with --runs-on cloud)\n\
+             default cloud primary: none (the first of a step's repos)\n\
+             verify in cloud: off (Verify plan runs on this PC or the check host)\n\
+             secret checks: deferred until the user decides\n"
+        );
+        let defaults =
+            serde_json::json!({"default_runs_on": "cloud", "default_cloud_primary": "acme-api"});
+        let text = cloud_record_text("ws", &defaults, true);
+        assert!(
+            text.contains(
+                "new steps: cloud (a local step needs --runs-on local --local-reason '<why>')\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("default cloud primary: acme-api\n"), "{text}");
+        let text = cloud_record_text(
+            "ws",
+            &serde_json::json!({"secret_checks_run": "in staging"}),
+            false,
+        );
+        assert!(
+            text.contains("secret checks: run in staging, not in cloud steps\n"),
+            "{text}"
+        );
+        let own = serde_json::json!({
+            "enabled": true,
+            "deny_paths": ["*.secret"],
+            "allow_paths": ["certs/test/", "a.p12"],
+            "push_approved": {"origin": "https://github.com/o/r", "approved_at": "1",
+                "allow_paths": ["certs/test/", "a.p12"]},
+        });
+        let text = cloud_record_text("ws", &own, false);
+        assert!(text.contains("cloud workers: on (workspace)\n"), "{text}");
+        assert!(
+            text.contains("pushes: approved for https://github.com/o/r\n"),
+            "{text}"
+        );
+        assert!(text.contains("deny paths: *.secret\n"), "{text}");
+        assert!(text.contains("allow paths: certs/test/, a.p12\n"), "{text}");
+        // Approved for another allow list (here: none): asks again.
+        let stale = serde_json::json!({
+            "allow_paths": ["certs/test/"],
+            "push_approved": {"origin": "https://github.com/o/r", "approved_at": "1"},
+        });
+        assert!(cloud_record_text("ws", &stale, true)
+            .contains("pushes: not approved for this allow list: the next cloud step asks again"));
+        // An older approval without a list holds while there is none.
+        let older = serde_json::json!({
+            "push_approved": {"origin": "https://github.com/o/r", "approved_at": "1"},
+        });
+        assert!(cloud_record_text("ws", &older, true).contains("pushes: approved for"));
     }
 
     fn find(table: &'static [Field], key: &str) -> &'static Field {
@@ -1122,12 +1623,20 @@ mod tests {
             sambl_wire::DEFAULT_CACHE_TRIM_IDLE_HOURS.to_string()
         );
         assert_eq!(
+            unset("warm_build_mb"),
+            sambl_wire::DEFAULT_WARM_BUILD_MB.to_string()
+        );
+        assert_eq!(
             unset("attachment_max_mb"),
             sambl_wire::DEFAULT_ATTACHMENT_MAX_MB.to_string()
         );
         assert_eq!(
             find(WORKSPACE_FIELDS, "min_free_bytes").unset,
             show_size(sambl_wire::DEFAULT_MIN_FREE_BYTES)
+        );
+        assert_eq!(
+            find(WORKSPACE_FIELDS, "archive_suggest_after_days").unset,
+            sambl_wire::DEFAULT_ARCHIVE_SUGGEST_AFTER_DAYS.to_string()
         );
     }
 
@@ -1247,7 +1756,9 @@ mod tests {
              auto_accept_stages: off (plan)\n\
              auto_accept_knowledge: off (default)\n\
              testing: see sambl plan testing\n\
-             max_workers: 3 (plan)\n"
+             max_workers: 3 (plan)\n\
+             claude_account: inherit (default)\n\
+             claude_stay_on_account: off (default)\n"
         );
         // A legacy plan record: defaults; an unset limit shows as none.
         let text = format_fields(Scope::Plan, &serde_json::json!({}), &serde_json::json!({}));
@@ -1259,7 +1770,11 @@ mod tests {
             text.contains("\nmemory_limit_mb: auto (default)\n"),
             "{text}"
         );
-        assert!(text.ends_with("\nmax_workers: none (default)\n"), "{text}");
+        assert!(text.contains("\nmax_workers: none (default)\n"), "{text}");
+        assert!(
+            text.ends_with("\nclaude_stay_on_account: off (default)\n"),
+            "{text}"
+        );
         assert!(
             text.contains("\nclaude_permission_mode: inherit (default)\n"),
             "{text}"
@@ -1423,6 +1938,12 @@ mod tests {
             "max_heavy_jobs: 2 (global)\n",
             "dispatch_memory_reserve_mb: 0 (global)\n",
             "worker_memory_estimate_mb: 4096, at most a worker's memory cap (default)\n",
+            "commit_floor_mb: 1536, at most 1/16 of the commit limit (default)\n",
+            "agent_commit_reserve_mb: 512 + 128 per live pane, at most 2048 and 1/16 of the commit limit (default)\n",
+            "check_memory_estimate_mb: from the command's last 5 peaks x 1.25, else 2048 (4096 for final verification) (default)\n",
+            "memory_wait_brief_minutes: 45 (default)\n",
+            "check_reserve_minutes: 20 (default)\n",
+            "pagefile_disk_margin_mb: 10240 (default)\n",
         ] {
             assert!(text.contains(line), "{line}in\n{text}");
         }
@@ -1433,6 +1954,101 @@ mod tests {
         assert_eq!(sources["memory_limit_mb"], "default");
         assert_eq!(effective["cache_trim_mb"], Value::Null);
         assert_eq!(effective["worker_stall_minutes"], 10);
+    }
+
+    /// `--claude-account` on plans and workspaces, `--stay-on-account`,
+    /// `--claude-default-account`, and the account `plan settings` says a
+    /// plan starts on now.
+    #[test]
+    fn claude_account_flags_and_the_account_now() {
+        let plan = parse_flags(
+            PLAN_FIELDS,
+            &args(&["--claude-account", "Work", "--stay-on-account", "on"]),
+        )
+        .unwrap();
+        let mut stored = serde_json::json!({"granularity": "balanced"});
+        apply(&mut stored, &plan);
+        assert_eq!(stored["claude_account"], "work");
+        assert_eq!(stored["claude_stay_on_account"], true);
+        let inherit = parse_flags(PLAN_FIELDS, &args(&["--claude-account", "inherit"])).unwrap();
+        apply(&mut stored, &inherit);
+        assert!(stored.get("claude_account").is_none());
+        assert_eq!(
+            parse_flags(PLAN_FIELDS, &args(&["--claude-account", "a b"])).unwrap_err(),
+            "bad --claude-account 'a b'; use a Claude account id (sambl claude-account list) or inherit"
+        );
+        let global = parse_flags(
+            GLOBAL_FIELDS,
+            &args(&["--claude-default-account", "default"]),
+        )
+        .unwrap();
+        assert_eq!(global[0].1, Value::Null);
+
+        let workspace =
+            parse_flags(WORKSPACE_FIELDS, &args(&["--claude-account", "home"])).unwrap();
+        let mut record = serde_json::json!({"workspace_id": "ws"});
+        apply(&mut record, &workspace);
+        assert_eq!(
+            workspace_commands("ws", &record, &workspace),
+            [
+                serde_json::json!({"kind": "workspace-set-claude-account", "workspace_id": "ws", "account": "home"})
+            ]
+        );
+        let text = format_fields(
+            Scope::Workspace,
+            &record,
+            &serde_json::json!({"claude_default_account": "work"}),
+        );
+        assert!(
+            text.contains("claude_account: home (workspace)\n"),
+            "{text}"
+        );
+        let text = format_fields(
+            Scope::Workspace,
+            &serde_json::json!({"workspace_id": "ws"}),
+            &serde_json::json!({"claude_default_account": "work"}),
+        );
+        assert!(text.contains("claude_account: work (global)\n"), "{text}");
+
+        // The account now: the subplan inherits its parent's, else the
+        // workspace's, else the global default.
+        let account = |id: &str, label: &str| serde_json::json!({"id": id, "label": label, "config_dir": format!("C:/u/.claude-{id}"), "enabled": true, "added_at": "1"});
+        let run = |id: &str, parent: Option<&str>, account: Option<&str>| {
+            let mut settings = serde_json::json!({"granularity": "balanced", "worker_assignment": "fresh", "start_policy": "auto"});
+            if let Some(account) = account {
+                settings["claude_account"] = account.into();
+            }
+            let mut run = serde_json::json!({"id": id, "title": id, "status": "running", "pipeline": {"stages": []}, "root": "C:/w", "settings": settings});
+            if let Some(parent) = parent {
+                run["parent"] = parent.into();
+            }
+            run
+        };
+        let mut snap = serde_json::json!({
+            "settings": {"claude_accounts": [{"id": "main", "label": "Main", "enabled": true, "added_at": ""}, account("work", "Work"), account("home", "Home")], "claude_default_account": "home"},
+            "runs": [run("run-1", None, Some("work")), run("run-2", Some("run-1"), None), run("run-3", None, None)],
+            "workspace_settings": [],
+        });
+        assert_eq!(
+            claude_account_line(&snap, "run-1"),
+            "  Claude account now: Work (set on this plan)\n"
+        );
+        assert_eq!(
+            claude_account_now(&snap, "run-2"),
+            Some(("Work".into(), "from parent plan"))
+        );
+        assert_eq!(
+            claude_account_now(&snap, "run-3"),
+            Some(("Home".into(), "from global default"))
+        );
+        snap["workspace_settings"] = serde_json::json!([{"workspace_id": sambl_wire::workspace_key("C:/w", &sambl_wire::RunId("run-3".into())), "claude_account": "work"}]);
+        assert_eq!(
+            claude_account_now(&snap, "run-3"),
+            Some(("Work".into(), "from workspace"))
+        );
+        assert_eq!(claude_account_now(&snap, "run-9"), None);
+        let info = plan_info(&snap, &snap["runs"][1].clone());
+        assert_eq!(info["claude_account_now"]["label"], "Work");
     }
 
     #[test]
@@ -1483,6 +2099,8 @@ mod tests {
              min_free_bytes: 5 GiB (default)\n\
              worktree_root: D:\\wt (workspace)\n\
              auto_accept_claude_trust: off (workspace)\n\
+             claude_usage_status_line: on (default)\n\
+             claude_account: main (default)\n\
              display_name: see sambl workspace rename\n\
              setup_commands: see sambl workspace setup\n\
              testing: see sambl workspace testing\n\
@@ -1491,8 +2109,14 @@ mod tests {
              cloud_workers.enabled: off (default)\n\
              cloud_workers.push_approved: see the push approval brief of cloud workers\n\
              cloud_workers.deny_paths: see sambl workspace cloud --deny-paths\n\
+             cloud_workers.allow_paths: see sambl workspace cloud --allow-paths\n\
              cloud_workers.push_asked_again_at: see sambl workspace cloud --ask-again\n\
-             production: see sambl workspace prod\n"
+             cloud_workers.default_runs_on: see sambl workspace cloud --default-runs-on\n\
+             cloud_workers.default_cloud_primary: see sambl workspace cloud --default-cloud-primary\n\
+             cloud_workers.verify_in_cloud: see sambl workspace cloud --verify-in-cloud\n\
+             cloud_workers.secret_checks_run: see sambl workspace cloud --secret-checks-run\n\
+             production: see sambl workspace prod\n\
+             archive_suggest_after_days: 14 (default)\n"
         );
         let fresh = format_fields(
             Scope::Workspace,
@@ -1510,7 +2134,7 @@ mod tests {
         let (effective, sources) = info(Scope::Workspace, &record, &global);
         assert_eq!(
             effective,
-            serde_json::json!({"min_free_bytes": null, "worktree_root": "D:\\wt", "auto_accept_claude_trust": false, "cloud_workers.enabled": false})
+            serde_json::json!({"min_free_bytes": null, "worktree_root": "D:\\wt", "auto_accept_claude_trust": false, "claude_usage_status_line": true, "claude_account": null, "cloud_workers.enabled": false, "archive_suggest_after_days": null})
         );
         assert_eq!(sources["min_free_bytes"], "default");
     }
@@ -1591,6 +2215,30 @@ mod tests {
     }
 
     #[test]
+    fn the_kernel_token_leak_shows_with_its_threshold() {
+        assert_eq!(
+            token_leak_text(1_612_345, 4_514_566_000, Some(1_500_000)),
+            "1,612,345 leaked tokens, ~4.2 GiB of paged pool (warns at 1,500,000; a restart of Windows frees them)"
+        );
+        assert_eq!(
+            token_leak_text(950, 3 << 20, None),
+            "950 leaked tokens, ~3 MiB of paged pool (a restart of Windows frees them)"
+        );
+        assert_eq!(
+            token_leak_text(2_000_000, 6 << 30, Some(0)),
+            "2,000,000 leaked tokens, ~6.0 GiB of paged pool (warning off; a restart of Windows frees them)"
+        );
+        let memory = serde_json::json!({
+            "pane_limit": 0, "worker_limit": 0, "budget": 0, "total_ram": 0, "commit_limit": 0,
+            "leaked_tokens": 1_000_000, "leaked_token_bytes": 3u64 << 30, "token_leak_warn": 1_500_000,
+        });
+        assert!(format_memory_applied(&memory).ends_with(
+            "  kernel token leak: 1,000,000 leaked tokens, ~3.0 GiB of paged pool (warns at 1,500,000; a restart of Windows frees them)
+"
+        ));
+    }
+
+    #[test]
     fn sizes_parse_and_show() {
         assert_eq!(parse_size("5GiB", 1), Some(5 << 30));
         assert_eq!(parse_size("5 gb", 1), Some(5 << 30));
@@ -1616,12 +2264,36 @@ mod tests {
             "{plan}"
         );
         assert!(plan.contains("[--agent-cli omp|claude|inherit]"), "{plan}");
-        assert!(plan.ends_with("[--max-workers <1-8>|none]"), "{plan}");
+        assert!(
+            plan.ends_with(
+                "[--max-workers <1-8>|none] [--claude-account <id>|inherit] [--stay-on-account on|off]"
+            ),
+            "{plan}"
+        );
         assert!(usage(GLOBAL_FIELDS).contains("[--quiet-hours <HH:MM-HH:MM>|off]"));
+        assert!(usage(GLOBAL_FIELDS).contains("[--claude-default-account <id>|default]"));
         assert_eq!(
             usage(WORKSPACE_FIELDS),
-            "[--min-free-bytes <size>|default] [--worktree-root <dir>|default] [--auto-accept-claude-trust on|off|inherit] [--cloud-workers on|off|inherit]"
+            "[--min-free-bytes <size>|default] [--worktree-root <dir>|default] [--auto-accept-claude-trust on|off|inherit] [--claude-usage-status-line on|off|inherit] [--claude-account <id>|inherit] [--cloud-workers on|off|inherit] [--archive-suggest-after-days <n>|default]"
         );
+        let days = parse_flags(
+            WORKSPACE_FIELDS,
+            &args(&["--archive-suggest-after-days", "30"]),
+        )
+        .unwrap();
+        let mut record = serde_json::json!({"workspace_id": "ws"});
+        apply(&mut record, &days);
+        assert_eq!(
+            workspace_commands("ws", &record, &days),
+            [
+                serde_json::json!({"kind": "workspace-set-archive-suggest", "workspace_id": "ws", "days": 30})
+            ]
+        );
+        assert!(parse_flags(
+            WORKSPACE_FIELDS,
+            &args(&["--archive-suggest-after-days", "0"])
+        )
+        .is_err());
     }
 
     #[test]

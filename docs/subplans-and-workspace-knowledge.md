@@ -27,7 +27,7 @@ tables `knowledge`/`knowledge_proposals` (schema 3); `daemon/src/knowledge.rs`
 knowledge digests (`knowledge_digest.rs`), `render` with the size cap); injection into
 orchestrator contexts, worker briefs (single- and multi-repo), reused
 workers (entries written since launch) and ad-hoc agents; the orchestrator
-prompt rules; `sambl workspace knowledge show|preview|propose|accept|reject|add|edit|retire|verify|flag`
+prompt rules; `sambl workspace knowledge show|search|preview|propose|accept|reject|add|edit|retire|verify|flag`
 and knowledge counts in `workspace show`; the UI's knowledge panel.
 Deviation: every worker brief carries the one-line propose instruction,
 also in a workspace without knowledge, since that is where knowledge has to
@@ -761,7 +761,19 @@ hold read: `knowledge::run_knowledge`).
 ### Format
 
 The block has two parts: entries in full (the bodies), then an index of
-every other applicable entry, one line each.
+every other applicable entry, one line each. The index is the
+orchestrator's only: a worker block (workers, ad-hoc agents, cloud steps)
+ends with one line instead, since on a 500-entry workspace the index was
+about 17,000 of a 41,000-char brief and told a worker little (run-466980):
+
+```
+4 more entries: sambl workspace knowledge search <words>... [--section <s>], then show <kn-id>...
+```
+
+Which entries go in full does not change (the same tiers and bodies cap).
+A cloud brief, which cannot run `sambl`, gets the same block with that line
+reading `4 more entries are not available here: the entries above are all
+you get.` (`cloud::cloud_knowledge`). An orchestrator block:
 
 ```
 Workspace knowledge for acme-booking (accepted by the user or orchestrators; 7 entries). Never include secret values in knowledge.
@@ -784,21 +796,31 @@ subplans see it; retired|reviewed when it lands): ...`), `PENDING LANDING`,
 repeated** in the index, so every applicable entry appears exactly once.
 When everything fits in full there is no index. `sambl workspace knowledge
 show <kn-id>...` prints the named entries in full, retired ones included,
-from any workspace.
+from any workspace. `sambl workspace knowledge search <words>... [--section
+<s>] [--limit <n>]` finds active entries by the words of their title, body
+and paths, best first (the word weighting of the similar tier, the query
+in place of the stage; default 10 hits): id, section, title and the first
+line of the body. It sees what `show` sees: an agent's plan its own
+plan-scoped and pending-landing entries, the user and roles workspace-wide
+ones. Read-only, served off the daemon lock over the journal's own read
+connection.
 
 ### Size cap
 
 Hard caps on the bodies part (header included): **worker 6,000 chars,
 orchestrator 10,000 chars** (`KNOWLEDGE_WORKER_CAP`,
-`KNOWLEDGE_ORCHESTRATOR_CAP`). The index has its own budget,
+`KNOWLEDGE_ORCHESTRATOR_CAP`). The orchestrator's index has its own budget,
 `KNOWLEDGE_INDEX_CAP` (9,000 chars), sized so 60 lines fit with titles
 shortened to `KNOWLEDGE_INDEX_TITLE_MAX` (80 chars, ending in `...`), the
-longest section name and both tags; the index is always complete (should it
-not fit, titles are shortened further, down to none, before any entry is
-left out). Workspace-wide entries have no cap, so with a few hundred of
-them even title-less lines can pass `KNOWLEDGE_INDEX_CAP`; the index then
-goes over its budget and the command-line limit below moves the text to a
-file if it must. Plan-scoped entries have a cap,
+longest section name and both tags. Should the lines not fit, titles are
+shortened to 40, then 20 chars. Workspace-wide entries have no cap, so with
+a few hundred of them even 20-char lines pass `KNOWLEDGE_INDEX_CAP`; the
+index is then cut: the first entries in fill order that fit, titles at 30
+chars, then `... and <n> more not listed; find them: sambl workspace
+knowledge search <words>... [--section <s>]`. Every line keeps a title (an
+entry without one shows its first body line): before 2026-12-13 a big
+index dropped every title instead, leaving lines like `- [kn-77847]
+environment:`. Plan-scoped entries have a cap,
 `KNOWLEDGE_PLAN_ACTIVE_MAX` (15 active per plan): they expire with their
 plan, and a plan's notes for itself should not crowd out what every plan
 needs. Reasons for the caps: the Windows
@@ -828,8 +850,9 @@ entries cut) and never fails silently:
    worker brief, the first prompt; omp's `--system-prompt` of an
    orchestrator) the launch's knowledge block is rendered again with a
    smaller bodies cap (`render_knowledge_capped`) and swapped in place,
-   until it fits: the entries dropped move to the index, which stays
-   complete, and the log names them.
+   until it fits: the entries dropped move to the index (an
+   orchestrator's, which stays complete) or the worker block's count of
+   entries to search, and the log names them.
 3. **A file to read.** When not even dropping every body would fit (long
    notes), nothing is cut: the whole text goes to a file and the argument
    becomes "Your Sambl context/brief is N characters, more than a Windows
@@ -854,7 +877,7 @@ bodies are shown grouped by section, sections in the stage kind's order
 workspace, `knowledge-size:<workspace_id>`, kind `knowledge-size`
 (`ATTENTION_KNOWLEDGE_SIZE`): `acme-booking knowledge has outgrown worker briefs:
 40 active entries, 41,230 characters (soft limits ...); a worker brief holds
-6,000 characters of entries, the rest only as index lines. Run sambl
+6,000 characters of entries, the rest only by search. Run sambl
 workspace knowledge lint ...`. Plan-scoped entries do not count (they expire
 with their plan). It is refreshed after every knowledge write (propose,
 accept, reject, user write, expiry on landing) and on the periodic knowledge
@@ -1003,7 +1026,8 @@ stage's repos in a multi-repo workspace, each entry in the version the plan
 sees via `knowledge_sync::version_for`) and the propose line; for the
 orchestrator, `plan_context`'s block. A stats line follows: entries in
 full, entries index-only, and the chars used of the bodies cap and of the
-index cap. Then every applicable entry in fill order with its tier, and for
+index cap (a worker block: entries by search only and the chars of its
+search line; `index_cap` is 0). Then every applicable entry in fill order with its tier, and for
 each entry in full the reason: pinned, its id in the stage or plan notes,
 the matching link (`path <p>`, `cli <a>`, `repo <r>`, `title names repo
 <r>`) or the similarity score with its top 3 matching words
@@ -1582,8 +1606,12 @@ pub struct TestCommands {     // wire: packages/wire/src/testing.rs
 
 Each list is the level's own additions: a stage at `affected` runs
 `change_only` and `affected`, at `full` also `full`; `hotfix` runs only its
-own list. Commands are one line each, at most 12 per list and 300 characters
-each, secret-scanned like bodies. Placeholders the worker fills in:
+own list. Commands are one line each, at most 12 per list and 2000 characters
+each (as for `sambl check run --commands`; it was 300 until 2026-12-05, only
+to keep briefs short), secret-scanned like bodies. Briefs and the
+orchestrator's knowledge block show a command over 300 characters cut, with
+"cut here from N characters"; what runs is always the whole command, and
+`sambl workspace knowledge show --section test-commands` shows it. Placeholders the worker fills in:
 `{changed_files}`, `{changed_packages}`, `{test_filter}`; the brief explains
 the ones its commands use.
 
@@ -1605,6 +1633,67 @@ without one behaves as before.
 Workers don't see `test-commands` entries in their knowledge block (the
 generated section has them); orchestrators do, as one line per entry.
 
+### Check environment: SAMBL_CHECK_LEVEL, SAMBL_BASE, SAMBL_STAGE_BASE and SAMBL_RELEASED
+
+Every check command, here and on a check host, gets:
+
+- `SAMBL_CHECK_LEVEL`: the level the check runs at, `hotfix`,
+  `change-only`, `affected` or `full`. A worker's check: its `--level`, else
+  the stage's level. Verify plan, `--final` and after-landing checks run the
+  full level and get `full`; so does a check with no level. The check log
+  shows it as `# SAMBL_CHECK_LEVEL=<level>`. Setup commands a check runs
+  get it too: the workspace's setup command in a Verify plan or
+  after-landing checkout, and the setup step on a check host (the
+  workspace's setup command or the host's `--setup`). A setup the host
+  skips ("dependencies unchanged since check-N") runs nothing.
+- `SAMBL_BASE` / `SAMBL_BASE_<REPO>`: the plan base to diff against
+  (daemon-ops.md, Checks). It is the merge-base with the plan's base
+  branch, so a repo an earlier stage of the plan changed counts as changed
+  in every later stage.
+- `SAMBL_STAGE_BASE` / `SAMBL_STAGE_BASE_<REPO>` (named like the bases),
+  for checks of a stage attempt only: the commit the attempt started from
+  in that repo (its checkout's HEAD when the attempt began; for a reused
+  worker, when this attempt began). `git diff --quiet
+  "$SAMBL_STAGE_BASE_<REPO>" HEAD` tells whether this stage touched the
+  repo. Unset for Verify plan, after-landing and checks without an attempt,
+  for a repo the attempt has no start commit for, and on a check host
+  without that commit. The check log shows `# SAMBL_STAGE_BASE_<REPO>=<sha>
+  (start of attempt-N)` or why it is not set.
+- `SAMBL_RELEASED` / `SAMBL_RELEASED_<REPO>` (named like the bases): the
+  commit of the repo's last release that went through, a Push whose push
+  and every step after it passed (`sambl release last`). Unset for a repo
+  never released; on a check host only set when that commit is in the repo
+  there. The check log shows `# SAMBL_RELEASED_<REPO>=<sha> (last release,
+  brief-N, 2 days ago)`. A release train script can skip a repo whose tree
+  is still the released one:
+  `[ "$(git rev-parse HEAD^{tree})" = "$(git rev-parse "$SAMBL_RELEASED^{tree}")" ] && exit 0`.
+  Sambl does the same for check reuse on its own: a repo at its released
+  tree counts as passed at full for the commands of that repo that passed
+  in the check that released it ("unchanged since release brief-N
+  (check-N)", daemon-ops.md, Checks).
+- `SAMBL_CHECK_ID` and `VERIFY_OUT` (the command's output folder).
+
+Values of these in the daemon's environment, or in a check host's
+`env.sh`, never reach a command. The level lets one script stand in for a
+changed-tests command and its whole-suite fallback without running the
+suite twice: put it in the `change_only` list (it then runs at every level
+from change-only up) and leave `npm test` out of `affected` and `full`:
+
+```sh
+#!/bin/sh
+# scripts/test-level.sh: related tests at change-only, the whole suite above.
+case "${SAMBL_CHECK_LEVEL:-full}" in
+affected | full) exec npm test ;;
+esac
+files=$(git diff --name-only "${SAMBL_BASE:-origin/main}" -- 'src/*.ts')
+[ -n "$files" ] || { echo "no changed source files: nothing to test"; exit 0; }
+exec npx jest --findRelatedTests $files
+```
+
+A check host runs it as is. Local checks on Windows run commands through
+`cmd.exe`, where `bash` may reach WSL: there the same logic goes in a node
+script (`process.env.SAMBL_CHECK_LEVEL`) or a `.cmd` (`%SAMBL_CHECK_LEVEL%`).
+
 ### The generated section
 
 `testing_brief::testing_section` (`packages/daemon/src/testing_brief.rs`)
@@ -1618,7 +1707,9 @@ workspace's command sets:
 - Run: the commands for the level (bare, with their own limits in plain
   words: "own limits: stopped after 60 min without output", and a line on
   keeping them with `--commands`), plus ONE reproducing test at hotfix and
-  the workspace's e2e scripts "relevant to this stage" at full. Without
+  the workspace's e2e scripts "relevant to this stage" at full, and one
+  line that `sambl check run` gives each command
+  `SAMBL_CHECK_LEVEL=<level>`. Without
   commands for the level, the generic description of the level
   (`TestLevel::what_to_run`) and a line asking the worker to propose the
   workspace's commands;

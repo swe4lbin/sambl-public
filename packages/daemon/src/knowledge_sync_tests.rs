@@ -26,6 +26,7 @@ pub(crate) fn no_final_verification() -> TestingSettings {
         final_verification: FinalVerification {
             mode: Some(FinalVerificationMode::None),
             when: None,
+            scope: None,
         },
         ..TestingSettings::default()
     }
@@ -144,6 +145,8 @@ impl Fixture {
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -154,7 +157,10 @@ impl Fixture {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: attempt_id.clone(),
                     run_id: run.id.clone(),
                     stage_id: stage_id.clone(),
@@ -321,6 +327,7 @@ impl Fixture {
                 agent_id: plan.agent.clone(),
                 outcome: AttemptStatus::Succeeded,
                 summary: summary.into(),
+                handover: None,
             })
             .unwrap();
     }
@@ -342,6 +349,9 @@ impl Fixture {
                 run_id,
                 repos: None,
                 expect,
+                skip_verify: None,
+                allow_failed: None,
+                by: None,
             })
             .unwrap();
     }
@@ -363,10 +373,12 @@ impl Fixture {
                 pane: Pane {
                     sleeping: None,
                     trust_accepted: None,
+                    usage_limit: None,
                     id: pane_id,
                     run_id,
                     title: "Orchestrator".into(),
                     restart: None,
+                    account_move: None,
                 },
             })
             .unwrap();
@@ -689,6 +701,9 @@ fn landing_while_serving_syncs_origins_outside_the_lock() {
             run_id,
             repos: None,
             expect,
+            skip_verify: None,
+            allow_failed: None,
+            by: None,
         },
     )
     .unwrap();
@@ -1252,6 +1267,9 @@ fn above_the_scale_limit_the_read_group_keeps_touched_sections() {
         slider_suggestions: Vec::new(),
         forked_from: None,
         ownership: Default::default(),
+        last_user_contact: None,
+        contact_recorded: false,
+        kept: false,
     };
     let mut entries: Vec<KnowledgeEntry> = (0..KNOWLEDGE_REVIEW_READ_ALL_MAX)
         .map(|n| entry(&format!("kn-{n}"), KnowledgeSection::Environment))

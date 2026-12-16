@@ -388,6 +388,12 @@ impl Daemon {
             } else {
                 ROLE_WAKE_STARTED
             };
+            // Every Claude account at its limit: it waits for a reset
+            // instead of failing its starts (`account_switch`).
+            let run_id = crate::role_panes::role_run_id(&role.workspace_id, &role.id);
+            if self.start_held(&run_id) {
+                return Ok(None);
+            }
             return Ok(Some(Due::Start(reason)));
         };
         if keep.agent.as_ref() != Some(&agent) {
@@ -407,6 +413,7 @@ impl Daemon {
         if now.saturating_sub(keep.started) >= START_GRACE_MS {
             keep.failures = 0;
         }
+        let started = keep.started;
         let reason = if keep
             .tokens
             .is_some_and(|tokens| tokens >= role.refresh_tokens)
@@ -414,8 +421,9 @@ impl Daemon {
             ROLE_WAKE_SIZE_REFRESH
         } else if keep.turns >= role.refresh_turns {
             ROLE_WAKE_TURN_REFRESH
+        } else if self.role_account_out(role, &pane_id)? {
+            ROLE_WAKE_ACCOUNT_REFRESH
         } else {
-            let started = keep.started;
             let offset = self.role_tz_offset();
             let (_, minute) = crate::role_duties::local_day(now, offset);
             let Some(at) = crate::role_duties::minute_of(&role.refresh_at) else {
@@ -592,15 +600,16 @@ impl Daemon {
                 .pane_session_dir(pane_id)?
                 .map(|dir| ChatSource::Omp { dir }));
         }
+        // Its account's folder: the only one its transcript is in.
+        let Some(config) = self.claude_folder_of(&restart.profile) else {
+            return Ok(None);
+        };
         let Some(native) = restart.profile.native_session else {
             return Ok(None);
         };
         if native.provider != sambl_harness_claude::PROVIDER {
             return Ok(None);
         }
-        let Some(config) = self.claude_config.clone() else {
-            return Ok(None);
-        };
         let path = self.sleep.transcripts.get(&native.value).cloned();
         Ok(Some(ChatSource::Claude {
             config,

@@ -386,6 +386,29 @@ describe('live plan projection', () => {
     expect(usePool.getState().archivePlanError).toBeNull();
   });
 
+  it('archives several plans with one batch request and resolves the result per plan', async () => {
+    usePool.getState().applySnapshot(workspaceSnapshot(95));
+    vi.mocked(postCmd).mockReset().mockResolvedValue({ result: { seqs: [3], plans: [{ run_id: 'plan-a' }, { run_id: 'plan-b', refused: 'unknown run plan-b' }] } });
+    vi.mocked(fetchSnapshot).mockReset().mockResolvedValue(workspaceSnapshot(96));
+
+    const results = await usePool.getState().archivePlans(['plan-a', 'plan-b']);
+    expect(postCmd).toHaveBeenCalledOnce();
+    expect(postCmd).toHaveBeenCalledWith('http://daemon.test', { kind: 'runs-set-archived', run_ids: ['plan-a', 'plan-b'], archived: true });
+    expect(results).toEqual([{ run_id: 'plan-a' }, { run_id: 'plan-b', refused: 'unknown run plan-b' }]);
+    expect(usePool.getState().archivingPlanIds).toEqual([]);
+  });
+
+  it('reads the keep pin and last user contact from the snapshot (none from older daemons)', () => {
+    const snapshot = workspaceSnapshot(97);
+    snapshot.runs[0] = { ...snapshot.runs[0]!, kept: true, contact_recorded: true, last_user_contact: { at: '1700000000000', kind: 'chat', backfilled: true } };
+    usePool.getState().applySnapshot(snapshot);
+    const [a, b] = usePool.getState().runs;
+    expect(a).toMatchObject({ kept: true, contactRecorded: true, lastUserContact: { at: '1700000000000', kind: 'chat', backfilled: true } });
+    expect(b?.kept).toBeUndefined();
+    expect(b?.lastUserContact).toBeUndefined();
+    expect(b?.contactRecorded).toBeUndefined();
+  });
+
   it('archives a single plan while Tidy up works through its list', async () => {
     usePool.getState().applySnapshot(workspaceSnapshot(90));
     const tidy = deferred<unknown>();

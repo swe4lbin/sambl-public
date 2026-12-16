@@ -406,8 +406,8 @@ fn knowledge_rank_booking_karma_stage_gets_the_karma_entry_in_full() {
         .text
         .contains("- [kn-74498] Run acme-booking unit tests headless (Karma): "));
     assert!(block.body_chars <= KNOWLEDGE_WORKER_CAP);
-    // The index stays complete.
-    assert_eq!(block.full + block.index_only, 39);
+    // Every entry is in full or counted by the search line.
+    assert_eq!(block.full + block.unlisted, 39);
 }
 
 #[test]
@@ -517,6 +517,8 @@ fn add_stage(daemon: &mut Daemon, run_id: &RunId, kind: StageKind, spec: &str) -
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
     daemon.snapshot().unwrap().stages.pop().unwrap()
@@ -696,7 +698,7 @@ fn knowledge_rank_preview_shows_each_entry_tier() {
     assert_eq!(tier(&similar), KnowledgeTier::Order);
     // The worker brief is ranked the same way.
     let attempt = daemon.active_attempt(&run.id, &stage.id).unwrap().unwrap();
-    let (brief, briefed) = daemon
+    let (brief, briefed, _) = daemon
         .worker_brief_with_knowledge(&attempt, &stage)
         .unwrap();
     assert!(brief.contains(&format!("- [{}] Signing key rotation", similar.0)));
@@ -878,7 +880,7 @@ fn knowledge_rank_booking_prisma_stage_gets_the_acme_web_test_and_crlf_entries()
         (KnowledgeTier::Linked, true),
         "stale Prisma client"
     );
-    assert_eq!(block.full + block.index_only, 39);
+    assert_eq!(block.full + block.unlisted, 39);
 }
 
 #[test]

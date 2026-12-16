@@ -40,6 +40,8 @@ pub fn stub_profile() -> AgentProfile {
         skip_permissions: None,
         permission_mode: None,
         allowed_tools: Vec::new(),
+        claude_account: None,
+        claude_fork_from: None,
     }
 }
 

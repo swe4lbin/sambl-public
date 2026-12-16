@@ -85,6 +85,8 @@ export const STALE_WORKTREES = 'stale-worktrees';
 export const DAEMON_RESTARTED = 'daemon-restarted';
 /** Attention kind of a pane whose process tree hit its memory limit; `attention-dismiss` clears it. */
 export const MEMORY_LIMIT = 'memory-limit';
+/** A pane's agent hit a Claude usage limit; the label names the window and its reset time. */
+export const USAGE_LIMIT = 'usage-limit';
 /** Attention kind of a worker that made no visible progress and did not react to a nudge. */
 export const WORKER_STALLED = 'worker-stalled';
 /** Attention kind of an attempt running longer than a multiple of its testing level's budget: nothing is stopped; `attention-dismiss` acknowledges it. */

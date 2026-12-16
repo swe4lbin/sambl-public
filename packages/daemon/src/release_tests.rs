@@ -103,6 +103,7 @@ impl Release {
                 from: self.pushed.clone(),
                 to: to.into(),
                 at: self.f.daemon.now().to_string(),
+                overrides: Vec::new(),
             })
             .unwrap();
         self.f.daemon.notify_plan_landed(&plan, since).unwrap();
@@ -321,15 +322,33 @@ fn the_release_brief_lists_the_work_and_pushes_only_on_the_users_push() {
     assert_eq!(pushes[0].plans, vec![r.f.plan.clone()]);
     assert_eq!(pushes[0].by, "user");
     assert_eq!(r.coordinator_messages("release_pushed").len(), 1);
+    // The last release: the pushed commit and its tree, from the brief.
+    let records = r.f.daemon.journal.release_records().unwrap();
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!((record.repo.as_str(), record.branch.as_str()), ("", "main"));
+    assert_eq!(record.commit, r.landed);
+    assert_eq!(record.from, r.pushed);
+    assert_eq!(
+        record.tree,
+        git(&r.repo, &["rev-parse", &format!("{}^{{tree}}", r.landed)])
+    );
+    assert_eq!(record.brief_id.as_deref(), Some(ids[0].as_str()));
+    assert_eq!(record.check_id, None, "no check read that tree");
+    let workspace = r.f.workspace.clone();
+    assert_eq!(r.f.daemon.last_releases(&workspace, None).unwrap(), records);
 
     // Replayed from the journal file: a fresh connection reads it, and the
     // state shows it as the last push with nothing left to push.
     let file = r.f.daemon.journal_file().unwrap();
     let reopened = sambl_journal::Journal::open(&file).unwrap();
     assert_eq!(reopened.release_pushes().unwrap(), pushes);
+    assert_eq!(reopened.release_records().unwrap(), records);
     let state = r.status();
     assert_eq!(state.ahead, 0);
     assert_eq!(state.last_push.as_ref(), Some(&pushes[0]));
+    assert_eq!(state.last_release.as_ref(), Some(&records[0]));
+    assert!(state.unchanged_since_release);
     let nothing = r.propose(None).unwrap_err();
     assert!(nothing.contains("nothing to release"), "{nothing}");
 
@@ -367,6 +386,55 @@ fn the_release_brief_lists_the_work_and_pushes_only_on_the_users_push() {
     );
 }
 
+/// A push Git refuses (origin is gone) records nothing; a base whose tip
+/// has the tree of the last release has nothing to release, even with
+/// commits ahead; a real change makes it pushable again.
+#[test]
+fn a_failed_push_records_nothing_and_an_unchanged_base_has_nothing_to_release() {
+    let mut r = Release::new("unchanged");
+    let ids = r.propose(None).unwrap();
+    let away = r.origin.with_extension("away");
+    std::fs::rename(&r.origin, &away).unwrap();
+    let failed = r.answer(&ids[0], "push", None).unwrap_err();
+    assert!(failed.contains("git push origin main failed"), "{failed}");
+    assert!(r.f.daemon.journal.release_pushes().unwrap().is_empty());
+    assert!(r.f.daemon.journal.release_records().unwrap().is_empty());
+    assert!(r.status().last_release.is_none());
+    std::fs::rename(&away, &r.origin).unwrap();
+
+    let ids = r.propose(None).unwrap();
+    r.answer(&ids[0], "push", None).unwrap();
+    assert_eq!(r.f.daemon.journal.release_records().unwrap().len(), 1);
+
+    // A commit that changes no file: ahead of origin, same tree.
+    git(&r.repo, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+    let state = r.status();
+    assert_eq!(state.ahead, 1);
+    assert!(state.unchanged_since_release);
+    assert!(!state.pushable());
+    assert!(
+        state.warnings[0].starts_with(&format!(
+            "unchanged since release {} ({} to main): nothing to release",
+            ids[0],
+            &r.landed[..7]
+        )),
+        "{:?}",
+        state.warnings
+    );
+    let nothing = r.propose(None).unwrap_err();
+    assert!(
+        nothing.contains(&format!("the repo: unchanged since release {}", ids[0])),
+        "{nothing}"
+    );
+
+    // A real change: something to release again.
+    commit(&r.repo, "new.txt", "new\n", "a change");
+    let state = r.status();
+    assert!(!state.unchanged_since_release);
+    assert!(state.pushable());
+    assert!(r.propose(None).is_ok());
+}
+
 #[test]
 fn a_push_is_refused_when_a_tip_moved_and_not_yet_holds_the_tips() {
     let mut r = Release::new("moved");
@@ -387,6 +455,7 @@ fn a_push_is_refused_when_a_tip_moved_and_not_yet_holds_the_tips() {
     );
     assert_eq!(r.coordinator_messages("release_push_failed").len(), 1);
     assert!(r.f.daemon.journal.release_pushes().unwrap().is_empty());
+    assert!(r.f.daemon.journal.release_records().unwrap().is_empty());
 
     // The Coordinator proposes the new tips; the user says Not yet.
     if r.f.agent().is_none() {
@@ -449,4 +518,159 @@ fn roles_may_read_fetch_and_propose_releases_but_never_push() {
         to: String::new(),
     })
     .is_some());
+}
+
+impl Release {
+    /// `branch` from `from` with one commit `origin` lacks; the root
+    /// checkout goes back to main.
+    fn branch_with_work(&self, branch: &str, from: &str) -> String {
+        git(&self.repo, &["checkout", "-q", "-b", branch, from]);
+        let file = format!("{}.txt", branch.replace('/', "-"));
+        let tip = commit(&self.repo, &file, "work\n", &format!("work on {branch}"));
+        git(&self.repo, &["checkout", "-q", "main"]);
+        tip
+    }
+
+    /// The plan, based on `base`, landed `to` into it.
+    fn landed_into(&mut self, base: &str, to: &str) {
+        let plan = self.f.plan.clone();
+        let event = Event::RunLanded {
+            run_id: plan,
+            repo: String::new(),
+            base_branch: base.into(),
+            from: self.pushed.clone(),
+            to: to.into(),
+            at: self.f.daemon.now().to_string(),
+            overrides: Vec::new(),
+        };
+        self.f.daemon.journal.append(&event).unwrap();
+    }
+
+    fn open_release_briefs(&self) -> Vec<Brief> {
+        self.f
+            .daemon
+            .journal
+            .briefs()
+            .unwrap()
+            .into_iter()
+            .filter(|brief| brief.is_open() && brief.kind.as_deref() == Some(BRIEF_KIND_RELEASE))
+            .collect()
+    }
+}
+
+#[test]
+fn only_the_release_branch_of_a_repo_is_proposed_never_plan_session_or_other_bases() {
+    let mut r = Release::new("branches");
+    // A plan based on another plan's branch, landings into that branch, a
+    // session branch and a feature branch: all with work origin lacks.
+    let parent = "sambl/plan/1/run-7";
+    let parent_tip = r.branch_with_work(parent, "main");
+    let session_tip = r.branch_with_work("sambl/session/1/session-9", "main");
+    let feature_tip = r.branch_with_work("feature/admin-ui", "main");
+    let plan = r.f.plan.clone();
+    r.f.daemon
+        .journal
+        .append(&Event::PlanBranchCreated {
+            run_id: plan,
+            branch: PlanRepoBranch {
+                repo: String::new(),
+                base_branch: parent.into(),
+                plan_branch: "sambl/plan/1/run-8".into(),
+                worktree: r
+                    .repo
+                    .parent()
+                    .unwrap()
+                    .join("plan-wt")
+                    .to_string_lossy()
+                    .into_owned(),
+                forked_from: parent_tip.clone(),
+                landed: None,
+                unchanged: false,
+            },
+        })
+        .unwrap();
+    r.landed_into(parent, &parent_tip);
+    r.landed_into("sambl/session/1/session-9", &session_tip);
+    r.landed_into("feature/admin-ui", &feature_tip);
+
+    // No workspace base: the branch checked out in the root (main).
+    let ids = r.propose(None).unwrap();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert!(r.brief(&ids[0]).title.contains("push main "));
+    let state = r.status();
+    assert_eq!(state.base_branch, "main");
+    r.f.daemon.refresh_releases();
+    let bases: Vec<String> = (r.f.daemon.snapshot().unwrap().releases)
+        .into_iter()
+        .map(|state| state.base_branch)
+        .collect();
+    assert_eq!(bases, ["main"]);
+
+    // A root checkout on a Sambl branch has no release branch.
+    git(&r.repo, &["checkout", "-q", parent]);
+    let none = r.propose(None).unwrap_err();
+    assert!(none.contains("never released"), "{none}");
+    git(&r.repo, &["checkout", "-q", "main"]);
+
+    // The workspace base (develop) is the release branch: its brief only,
+    // and main's older brief is withdrawn.
+    git(&r.repo, &["branch", "develop", &r.pushed]);
+    git(&r.repo, &["push", "-q", "origin", "develop"]);
+    git(&r.repo, &["checkout", "-q", "develop"]);
+    let develop_tip = commit(&r.repo, "develop.txt", "work\n", "work on develop");
+    git(&r.repo, &["checkout", "-q", "main"]);
+    r.f.daemon
+        .execute(Command::WorkspaceSetBaseBranch {
+            workspace_id: r.f.workspace.clone(),
+            repo: String::new(),
+            base_branch: "develop".into(),
+            create_local: false,
+        })
+        .unwrap();
+    let ids = r.propose(None).unwrap();
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let brief = r.brief(&ids[0]);
+    assert_eq!(
+        brief.title,
+        format!(
+            "Release the repo: push develop {}..{}",
+            &r.pushed[..7],
+            &develop_tip[..7]
+        )
+    );
+    let open = r.open_release_briefs();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].id, ids[0]);
+    assert_eq!(r.status().base_branch, "develop");
+    let workspace = r.f.workspace.clone();
+    let asked = release::propose(&mut r.f.daemon, &workspace, Some(""), None).unwrap();
+    assert_eq!(asked.0, ids, "the same brief for --repo");
+
+    // The user's Push pushes develop and nothing else.
+    r.answer(&ids[0], "push", None).unwrap();
+    assert_eq!(git(&r.origin, &["rev-parse", "develop"]), develop_tip);
+    assert_eq!(r.origin_main(), r.pushed);
+    for branch in [parent, "sambl/session/1/session-9", "feature/admin-ui"] {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&r.origin)
+            .args(["rev-parse", "--verify", "-q", branch])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{branch} pushed");
+    }
+
+    // develop has nothing left to push: nothing is raised, whatever the
+    // other branches hold. Its tip is the tree the Push just released, so
+    // the reason names that release.
+    let nothing = r.propose(None).unwrap_err();
+    assert!(
+        nothing.contains(&format!("the repo: unchanged since release {}", ids[0])),
+        "{nothing}"
+    );
+    let nothing = release::propose(&mut r.f.daemon, &workspace, Some(""), None)
+        .unwrap_err()
+        .to_string();
+    assert!(nothing.contains("nothing to release"), "{nothing}");
+    assert!(r.open_release_briefs().is_empty());
 }

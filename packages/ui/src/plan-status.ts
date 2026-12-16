@@ -183,6 +183,19 @@ export function questionAttemptId(item: NeedAttention): string | undefined {
   return item.id?.startsWith(QUESTION_ATTENTION) ? item.id.slice(QUESTION_ATTENTION.length) || undefined : undefined;
 }
 
+/**
+ * `message_type` of an agent's reply to the user, journaled by the daemon at
+ * its turn end (docs/daemon-ops.md, "Agent replies as chat lines"). The phone
+ * chat shows these; desktop message lists leave them out, since the agent's
+ * terminal shows the reply already and they would flood the list.
+ */
+export const AGENT_REPLY = 'agent_reply';
+
+/** Messages for a desktop list: without agent replies (`AGENT_REPLY`). */
+export function deskMessages<T extends { message_type: string }>(messages: readonly T[]): T[] {
+  return messages.filter((message) => message.message_type !== AGENT_REPLY);
+}
+
 export interface NeedMessage {
   id: string;
   run_id: string;

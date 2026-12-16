@@ -1,11 +1,13 @@
 // The Plans area's data: list grouping and order, status mapping, step waits, checks, agents, actions.
 import type { HomeChat } from '@/chat/model';
 import { emptyData, type SyncState } from '@/sync/types';
-import type { AppAgentCard, AppPlanCard, Brief } from '@/wire/app';
+import type { AppAgentCard, AppPlanCard, Brief, UserContact } from '@/wire/app';
 import { agent, attempt, brief, card, check, planDetail, RUN, stage, T0 } from './fixtures';
 import {
   acceptStep,
+  accountLine,
   agentGroups,
+  agentRow,
   allowed,
   checkLine,
   checkMark,
@@ -13,6 +15,7 @@ import {
   checkTail,
   checkTitle,
   commandRows,
+  contactHint,
   duration,
   failedChecks,
   landBrief,
@@ -24,6 +27,7 @@ import {
   planStatus,
   rejectStep,
   segments,
+  setKept,
   setPaused,
   stepRows,
   stepWaits,
@@ -117,6 +121,49 @@ describe('the plan list', () => {
   });
 });
 
+describe('last user contact and the keep pin', () => {
+  const DAY = 24 * 3600_000;
+  const contact = (ago: number, extra: Partial<UserContact> = {}): UserContact => ({ at: String(NOW - ago), kind: 'chat', ...extra });
+
+  it('says talked or backfilled with a coarse age, and never makes up a time', () => {
+    expect(contactHint(contact(3 * DAY + 5 * 3600_000), true, NOW)).toEqual({ state: 'talked', text: 'talked 3d ago', detail: 'Last contact 3d ago (chat)' });
+    expect(contactHint(contact(185 * 60_000, { kind: 'pane_input' }), true, NOW)).toMatchObject({ text: 'talked 3h ago', detail: 'Last contact 3h ago (pane input)' });
+    expect(contactHint(contact(20_000, { kind: 'brief_answer' }), true, NOW)).toMatchObject({ text: 'talked just now', detail: 'Last contact just now (brief answer)' });
+    // Found in older journal entries: marked, on old plans that were not recorded live.
+    const backfilled = contactHint(contact(20 * DAY, { backfilled: true }), false, NOW);
+    expect(backfilled).toMatchObject({ state: 'backfilled', text: 'backfilled 20d ago' });
+    expect(backfilled.detail).toMatch(/backfilled: found in older journal entries/);
+    // None: never (recorded since the plan began) or unknown (from before recording), both without a time.
+    expect(contactHint(null, true, NOW)).toEqual({ state: 'never', text: 'no recorded contact', detail: 'No recorded contact since the plan began' });
+    expect(contactHint(undefined, undefined, NOW)).toMatchObject({ state: 'unknown', text: 'no recorded contact' });
+    expect(contactHint(undefined, undefined, NOW).detail).toMatch(/unknown/);
+    // A time that does not read is no contact, not "talked 54y ago".
+    expect(contactHint({ at: 'garbage', kind: 'chat' }, true, NOW)).toMatchObject({ state: 'never', text: 'no recorded contact' });
+    expect(contactHint({ at: '0', kind: 'chat' }, false, NOW)).toMatchObject({ state: 'unknown', text: 'no recorded contact' });
+  });
+
+  it('carries the hint and the pin on each plan row', () => {
+    const pc = home('pc', 'PC', [
+      card({ run_id: 'a', news_at: String(NOW), kept: true, contact_recorded: true, last_user_contact: contact(2 * DAY) }),
+      card({ run_id: 'b', news_at: String(NOW - 1), contact_recorded: true }),
+      card({ run_id: 'c', news_at: String(NOW - 2) }),
+    ]);
+    const rows = planSections([pc], 'all', NOW)[0]!.rows;
+    expect(rows.map((r) => [r.runId, r.kept, r.contact.text])).toEqual([
+      ['a', true, 'talked 2d ago'],
+      ['b', false, 'no recorded contact'],
+      ['c', false, 'no recorded contact'],
+    ]);
+  });
+
+  it('builds the keep request, which any paired phone may send while live', () => {
+    expect(setKept(RUN, true)).toEqual({ kind: 'run-set-kept', run_id: RUN, kept: true });
+    expect(setKept(RUN, false)).toEqual({ kind: 'run-set-kept', run_id: RUN, kept: false });
+    expect(allowed(false, true).keep).toBe(true);
+    expect(allowed(true, false).keep).toBe(false);
+  });
+});
+
 describe('a plan', () => {
   it('lists steps in pipeline order with status, progress, worker and what each waits for', () => {
     const detail = planDetail();
@@ -148,6 +195,7 @@ describe('a plan', () => {
     const running = stage('stage-2', 'x', 'running');
     expect(stepWaits(running, ordered, base, attempt('a', 'stage-2', { stalled_since: String(T0) }), NOW)).toBe('Stalled for 12m');
     expect(stepWaits(running, ordered, { ...base, checks: [check('c', { stage_id: 'stage-2', status: 'running', waiting_for: 'all 2 slots in use' })] }, null, NOW)).toBe('Its check waits for a check slot');
+    expect(stepWaits(running, ordered, { ...base, checks: [check('c', { stage_id: 'stage-2', status: 'running', waiting_for: 'waiting: memory, 2.0 GiB free, 2.5 GiB needed (1.5 GiB commit floor + 1.0 GiB for a light check); it starts by itself once that is free' })] }, null, NOW)).toBe('Its check waits for memory');
     expect(stepWaits(running, ordered, { ...base, checks: [check('c', { stage_id: 'stage-2', status: 'running' })] }, null, NOW)).toBe('Check running: cargo test -p handlers');
     expect(stepWaits(running, ordered, base, null, NOW)).toBeNull();
     const queued = ordered[2]!;
@@ -256,14 +304,32 @@ describe('agents', () => {
     expect([r!.activity, r!.mark, r!.sleeping]).toEqual(['Sleeping', 'offline', true]);
     expect(groups[1]!.rows[0]).toMatchObject({ activity: 'Waits on you', mark: 'blocking', line: 'Keep the v1 retry cap?', paneId: 'pane-agent-x' });
   });
+
+  it('names the Claude account of a card when the daemon sends one', () => {
+    expect(agentRow('pc', agent('agent-w', 'worker', { claude_account: 'Work' }), [], NOW).account).toBe('Work');
+    // One account enabled: the daemon sends none.
+    expect(agentRow('pc', agent('agent-w', 'worker'), [], NOW).account).toBeNull();
+  });
+});
+
+describe('the plan account line', () => {
+  it('names the account and where it comes from, and Stay on this account', () => {
+    expect(accountLine({ id: 'work', label: 'Work', source: 'workspace' })).toBe('Claude account: Work (from workspace)');
+    expect(accountLine({ id: 'main', label: 'Main', source: 'plan', stay: true })).toBe('Claude account: Main (set on this plan) · stays on it');
+    expect(accountLine({ id: 'home', label: '', source: 'parent-plan' })).toBe('Claude account: home (from parent plan)');
+    expect(accountLine({ id: 'home', label: 'Home', source: 'global' })).toBe('Claude account: Home (from global default)');
+    expect(accountLine({ id: 'main', label: 'Main', source: 'default' })).toBe('Claude account: Main (default account)');
+    expect(accountLine(null)).toBeNull();
+    expect(accountLine(undefined)).toBeNull();
+  });
 });
 
 describe('actions', () => {
-  it('lets any paired phone accept, reject and land, and only a terminal-input device pause, cancel, rerun, sleep and wake', () => {
-    expect(allowed(false, true)).toEqual({ accept: true, reject: true, land: true, pause: false, checks: false, panes: false });
-    expect(allowed(true, true)).toEqual({ accept: true, reject: true, land: true, pause: true, checks: true, panes: true });
+  it('lets any paired phone accept, reject, land and keep, and only a terminal-input device pause, cancel, rerun, sleep and wake', () => {
+    expect(allowed(false, true)).toEqual({ accept: true, reject: true, land: true, pause: false, checks: false, panes: false, keep: true });
+    expect(allowed(true, true)).toEqual({ accept: true, reject: true, land: true, pause: true, checks: true, panes: true, keep: true });
     // Nothing is sent while the home is not live; Land only opens the brief.
-    expect(allowed(true, false)).toEqual({ accept: false, reject: false, land: true, pause: false, checks: false, panes: false });
+    expect(allowed(true, false)).toEqual({ accept: false, reject: false, land: true, pause: false, checks: false, panes: false, keep: false });
   });
 
   it('builds the commands the daemon expects', () => {

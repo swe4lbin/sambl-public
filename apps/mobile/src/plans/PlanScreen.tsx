@@ -4,7 +4,9 @@
  * Accept and Reject), Checks, a fold with its live agents, and Land when its
  * land brief is open. Chat with its orchestrator and its terminal are the
  * header's first buttons; Start (a plan with no orchestrator yet) and
- * Pause/Resume show only with terminal input allowed.
+ * Pause/Resume show only with terminal input allowed. Under the status: the
+ * user's last contact and the keep pin's toggle (Keep / Stop keeping, any
+ * paired phone while live).
  */
 import { Stack, useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
@@ -27,22 +29,26 @@ import { canStart, startPlan } from './create';
 import { useActions, useRouteHome, useWatchView } from './hooks';
 import {
   acceptStep,
+  accountLine,
   agentRow,
   allowed,
   briefHref,
   checkHref,
   checkRow,
+  contactHint,
+  KEPT_HINT,
   landBrief,
   needsYouCount,
   paneHref,
   planHeader,
   rejectStep,
   segments,
+  setKept,
   setPaused,
   stepHref,
   stepRows,
 } from './model';
-import { AgentListRow, CheckListRow, RowActions, SegmentBar, StepListRow } from './rows';
+import { AgentListRow, CheckListRow, PinMark, RowActions, SegmentBar, StepListRow } from './rows';
 
 const selectLive = (s: SyncState) => s.status === 'live';
 
@@ -133,11 +139,15 @@ export function PlanView({ sync, homeId, homeName, runId }: { sync: HomeSync | n
   }
 
   const head = planHeader(detail, card, homeName);
+  // The card also carries contact not journaled yet.
+  const contact = contactHint(card ? card.last_user_contact : detail.run.last_user_contact, card ? card.contact_recorded : detail.run.contact_recorded, now);
+  const kept = !!(detail.run.kept ?? card?.kept);
   const proposed = rows.filter((r) => r.proposed);
   const nowRows = rows.filter((r) => r.status === 'running' || r.status === 'blocked');
   const land = landBrief(detail.briefs);
   const checks = detail.checks.map((c) => checkRow(homeId, { check: c, run_title: detail.run.title, stage_title: detail.stages.find((s) => s.id === c.stage_id)?.title ?? null }, now, null));
   const agents = detail.agents.map((a) => agentRow(homeId, a, detail.briefs, now));
+  const account = accountLine(detail.claude_account);
   const openStep = (stageId: string) => router.push(stepHref(homeId, runId, stageId));
 
   return (
@@ -155,8 +165,28 @@ export function PlanView({ sync, homeId, homeName, runId }: { sync: HomeSync | n
               <StatusMark status={head.mark} />
               <Text variant="secondary" testID="plan-status">{paused ? `Paused · ${head.line}` : head.line}</Text>
             </View>
+            {account ? <Text variant="secondary" testID="plan-account">{account}</Text> : null}
+            <View style={styles.row} testID="plan-keep-row">
+              {kept ? <PinMark testID="plan-kept" /> : null}
+              <Text variant="secondary" tone={color.faint} style={styles.flex} testID="plan-contact">{contact.detail}</Text>
+              {can.keep ? (
+                <Pressable
+                  testID="plan-keep"
+                  accessibilityRole="button"
+                  accessibilityLabel={kept ? 'Stop keeping the plan' : 'Keep the plan'}
+                  accessibilityHint={kept ? 'Archive suggestions may list it again' : KEPT_HINT}
+                  accessibilityState={{ selected: kept, busy: actions.busy === 'keep' }}
+                  hitSlop={8}
+                  disabled={actions.busy === 'keep'}
+                  onPress={() => void actions.run('keep', setKept(runId, !kept))}
+                >
+                  <Text tone={color.text2}>{kept ? 'Stop keeping' : 'Keep'}</Text>
+                </Pressable>
+              ) : null}
+            </View>
+            {actions.errors.keep ? <Text variant="secondary" tone={color.bad} testID="plan-keep-error">{actions.errors.keep}</Text> : null}
             <SegmentBar segments={segments(rows)} />
-            {actions.errors.pause ? <Text variant="secondary" tone={color.bad} testID="plan-pause-error">{actions.errors.pause}</Text> : null}
+            {actions.errors.pause ?<Text variant="secondary" tone={color.bad} testID="plan-pause-error">{actions.errors.pause}</Text> : null}
             {can.pause && canStart(detail) ? (
               <View style={styles.start} testID="plan-start-box">
                 <Text variant="secondary">{rows.length ? 'No orchestrator runs this plan: Start launches one to run its steps.' : 'Not started: Start launches its orchestrator to plan the steps.'}</Text>

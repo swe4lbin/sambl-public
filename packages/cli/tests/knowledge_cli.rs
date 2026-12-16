@@ -1306,6 +1306,8 @@ fn knowledge_show_by_id_and_preview_through_the_cli() {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
     let stage = daemon.snapshot().unwrap().stages[0].id.0.clone();
@@ -1335,8 +1337,8 @@ fn knowledge_show_by_id_and_preview_through_the_cli() {
             .unwrap();
         daemon.snapshot().unwrap().knowledge.last().unwrap().clone()
     };
-    // Eight long entries: a worker brief holds a few in full, the rest in
-    // the index.
+    // Eight long entries: a worker brief holds a few in full and counts
+    // the rest.
     let long: Vec<sambl_wire::KnowledgeEntry> = (0..8)
         .map(|n| {
             write(
@@ -1405,8 +1407,8 @@ fn knowledge_show_by_id_and_preview_through_the_cli() {
         "{message}"
     );
 
-    // Preview of a worker brief: every active worker entry, in full or in
-    // the index, then the stats.
+    // Preview of a worker brief: active worker entries in full, one line
+    // counting the rest (no index), then the stats.
     let preview = json(
         &worker,
         &[
@@ -1423,19 +1425,15 @@ fn knowledge_show_by_id_and_preview_through_the_cli() {
         block.starts_with("Workspace knowledge for booking"),
         "{block}"
     );
-    assert!(block.contains("\nIndex of the other "), "{block}");
-    assert!(block.contains("Read entries in full: sambl workspace knowledge show <kn-id>..."));
+    assert!(!block.contains("Index of the other"), "{block}");
+    assert!(
+        block.contains(" more entries: sambl workspace knowledge search <words>... [--section <s>], then show <kn-id>...\n"),
+        "{block}"
+    );
     assert!(
         block.contains("If you had to discover how to set up"),
         "the propose line"
     );
-    for entry in &long {
-        assert!(
-            block.contains(&format!("- [{}] ", entry.id.0)),
-            "{}",
-            entry.id.0
-        );
-    }
     assert!(
         !block.contains(&planning.id.0),
         "planning is for orchestrators"
@@ -1445,11 +1443,15 @@ fn knowledge_show_by_id_and_preview_through_the_cli() {
         preview["full"].as_u64().unwrap(),
         preview["index_only"].as_u64().unwrap(),
     );
-    assert!(full > 0 && index_only > 0, "{preview}");
-    assert_eq!(full + index_only, 8);
+    assert!(full > 0 && index_only == 0, "{preview}");
+    assert!(
+        block.contains(&format!("\n{} more entries: ", 8 - full)),
+        "{block}"
+    );
+    assert_eq!(block.matches("\n- [kn-").count() as u64, full);
     assert_eq!(preview["audience"], "worker");
     assert_eq!(preview["body_cap"], sambl_wire::KNOWLEDGE_WORKER_CAP);
-    assert_eq!(preview["index_cap"], sambl_wire::KNOWLEDGE_INDEX_CAP);
+    assert_eq!(preview["index_cap"], 0, "a worker block has no index");
     assert!(preview["body_chars"].as_u64().unwrap() <= sambl_wire::KNOWLEDGE_WORKER_CAP as u64);
     let text = sambl(
         &user,
@@ -1466,10 +1468,10 @@ fn knowledge_show_by_id_and_preview_through_the_cli() {
     assert!(text.starts_with(block.trim_end()), "{text}");
     assert!(
         text.contains(&format!(
-            "-- {full} in full, {index_only} index-only; bodies {} of 6000 chars, index {} of {} chars\n-- fill order (tier: pinned, referenced, linked, similar or order; why, for entries in full):\n",
+            "-- {full} in full, {} by search only; bodies {} of 6000 chars, search line {} chars\n-- fill order (tier: pinned, referenced, linked, similar or order; why, for entries in full):\n",
+            8 - full,
             preview["body_chars"],
             preview["index_chars"],
-            sambl_wire::KNOWLEDGE_INDEX_CAP
         )),
         "{text}"
     );
@@ -1532,7 +1534,7 @@ fn knowledge_show_by_id_and_preview_through_the_cli() {
     assert_eq!(shown[0]["pinned"], serde_json::Value::Null);
     assert_eq!(shown[0]["title"], "Suite last");
     let message = refused(&user, &["workspace", "knowledge", "add", "--unpin"]);
-    assert!(message.contains("--unpin with edit"), "{message}");
+    assert!(message.contains("unknown flag '--unpin'"), "{message}");
 
     // The orchestrator's context has planning too.
     let preview = json(
@@ -1787,6 +1789,8 @@ fn knowledge_digest_reaches_the_agent_cli_once_and_the_prompt_hook_once() {
                 args: Vec::new(),
                 profile: String::new(),
                 native_session: None,
+                claude_account: None,
+                claude_fork_from: None,
             },
         })
         .unwrap();
@@ -1882,5 +1886,173 @@ fn knowledge_digest_reaches_the_agent_cli_once_and_the_prompt_hook_once() {
     // Taken by the hook: the next command has no notice either.
     let out = run(&agent, &["workspace", "knowledge", "show"], None);
     assert!(!String::from_utf8_lossy(&out.stderr).contains("[Sambl knowledge]"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `knowledge search <words>...`: entries by title, body and path words,
+/// best first, with the plan scope `show` has, `--section` and `--limit`.
+#[test]
+fn knowledge_search_through_the_cli() {
+    let _serial = serial();
+    let base = std::env::temp_dir().join(format!("sambl-knowledge-search-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("acme");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut daemon = Daemon::in_memory().unwrap();
+    for name in ["Admin API", "Web UI"] {
+        daemon
+            .execute(Command::RunCreate {
+                by: None,
+                name: name.into(),
+                root: root.to_string_lossy().into_owned(),
+                base_branches: Vec::new(),
+                parent: None,
+                waits: Vec::new(),
+                workspace_name: None,
+                testing: Default::default(),
+            })
+            .unwrap();
+    }
+    let runs = daemon.snapshot().unwrap().runs;
+    let (a, b) = (runs[0].id.0.clone(), runs[1].id.0.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || http::serve_on(listener, daemon));
+    let user = Env {
+        url: &url,
+        run: None,
+        agent: None,
+        cwd: &root,
+    };
+    let agent_a = Env {
+        url: &url,
+        run: Some(&a),
+        agent: Some("agent-a"),
+        cwd: &root,
+    };
+    let agent_b = Env {
+        url: &url,
+        run: Some(&b),
+        agent: Some("agent-b"),
+        cwd: &root,
+    };
+    let add = |args: &[&str]| -> String {
+        let out = sambl(&user, &[&["workspace", "knowledge", "add"], args].concat());
+        out.trim().strip_prefix("added ").unwrap().to_string()
+    };
+    let cargo = add(&[
+        "--section",
+        "test",
+        "--title",
+        "Cargo test in a checkout",
+        "--body",
+        "Run cargo test -p web with -j 2.\nThe rest of the body.",
+        "--path",
+        "Cargo.toml",
+    ]);
+    let locale = add(&[
+        "--section",
+        "environment",
+        "--title",
+        "Swedish Windows",
+        "--body",
+        "Locale sv-SE breaks dates in tests.",
+    ]);
+    let api = add(&[
+        "--section",
+        "run",
+        "--title",
+        "Start the api",
+        "--body",
+        "pnpm dev",
+        "--path",
+        "apps/acme-api/README.md",
+    ]);
+    let mock = add(&[
+        "--section",
+        "other",
+        "--title",
+        "Mock cargo registry",
+        "--body",
+        "cargo run --bin mock",
+        "--plan",
+        &a,
+    ]);
+    let search = |env: &Env, args: &[&str]| -> String {
+        sambl(env, &[&["workspace", "knowledge", "search"], args].concat())
+    };
+
+    let found = search(&user, &["cargo", "test"]);
+    assert!(
+        found.starts_with("Knowledge in acme matching \"cargo test\": 2 of 2, best first\n"),
+        "{found}"
+    );
+    assert!(
+        found.contains(&format!(
+            "- [{cargo}] test: Cargo test in a checkout\n    Run cargo test -p web with -j 2.\n"
+        )),
+        "{found}"
+    );
+    assert!(found.contains(&format!("- [{locale}] environment: Swedish Windows\n")));
+    assert!(found.find(&cargo).unwrap() < found.find(&locale).unwrap());
+    assert!(
+        !found.contains(&mock),
+        "plan-scoped entry shown to the user: {found}"
+    );
+    assert!(found.ends_with("Read entries in full: sambl workspace knowledge show <kn-id>...\n"));
+
+    // Plan scope as in show: plan a sees its entry, plan b does not.
+    let found = search(&agent_a, &["cargo"]);
+    assert!(
+        found.contains(&format!(
+            "- [{mock}] other: PLAN {a}: Mock cargo registry\n"
+        )),
+        "{found}"
+    );
+    assert!(!search(&agent_b, &["cargo"]).contains(&mock));
+
+    // --section, --limit, a path word, --json.
+    let found = search(&user, &["tests", "--section", "environment"]);
+    assert!(
+        found.contains(&locale) && !found.contains(&cargo),
+        "{found}"
+    );
+    let found = search(&user, &["--limit", "1", "cargo", "test"]);
+    assert!(
+        found.contains("1 of 2") && found.contains(&cargo),
+        "{found}"
+    );
+    assert!(!found.contains(&locale), "{found}");
+    assert!(search(&user, &["readme"]).contains(&format!("- [{api}] run: Start the api\n")));
+    let hits = json(
+        &user,
+        &["workspace", "knowledge", "search", "cargo", "--json"],
+    );
+    assert_eq!(hits["matched"], 1);
+    assert_eq!(hits["hits"][0]["id"], cargo.as_str());
+    assert_eq!(
+        hits["hits"][0]["first_line"],
+        "Run cargo test -p web with -j 2."
+    );
+
+    // Nothing found; nothing to search for.
+    assert_eq!(
+        search(&user, &["kubernetes"]),
+        "No active knowledge entry in acme matches: kubernetes\n"
+    );
+    let message = refused(&user, &["workspace", "knowledge", "search"]);
+    assert!(message.contains("needs words"), "{message}");
+    let message = refused(&user, &["workspace", "knowledge", "search", "the"]);
+    assert!(message.contains("3 or more letters"), "{message}");
+    let message = refused(
+        &user,
+        &["workspace", "knowledge", "search", "x", "--limit", "0"],
+    );
+    assert!(message.contains("bad --limit"), "{message}");
+    let help = sambl(&user, &["workspace", "knowledge", "--help"]);
+    assert!(
+        help.contains("sambl workspace knowledge search <words>..."),
+        "{help}"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }

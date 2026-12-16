@@ -205,6 +205,13 @@ result says which limit stopped it, in `sambl check status`, the log and
 the phone: "no output for 20 min in <command>" or "<command> ran past its
 60 min limit".
 
+On the check host a stopped command's whole process tree is killed there
+and the log says that nothing of it is left (`# remote: ... none is
+left`); the host's slot is then free for the next check. Because the limits
+count this PC's awake time, a PC that sleeps stops nothing; the host then
+ends the command itself when the connection drops, or at the check's time
+limit (or the command limit) in its own time.
+
 ## Budgets
 
 Each level has a time budget, and so does the final verification. A worker

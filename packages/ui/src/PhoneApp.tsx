@@ -1,29 +1,35 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { create } from 'zustand';
-import { paneActivityState, usePlanStatus, usePool, UNPAIRED_REASON } from './store';
+import { findOrchestrator, paneActivityState, usePool, UNPAIRED_REASON } from './store';
+import { WAITING } from './attention-model';
+import { Markdown } from './markdown';
 import { NeedsInbox, focusBriefCard, needCountFor, useBriefFocusReady } from './NeedsDrawer';
-import { BoardColumn, CardNavContext, type CardNavigation } from './Overview';
-import { LandButton, LandDialog, useLandPreview } from './LandControl';
-import { PLAN_STATUS_LABEL, stagesForRun } from './plan-status';
+import { LandDialog } from './LandControl';
+import { AGENT_REPLY } from './plan-status';
 import { daemonBase, postCmd, sendSession } from './daemon';
 import { isPaired, isRemoteUi, useDevice } from './remote';
 import { enablePush, pushSupport, sendTestPush, setPushEnabled } from './push';
 import { isIos, setAppLinks, useAppLinks } from './app-links';
 import { formatMinute } from './notify-model';
 import { notificationSettings } from './runs-model';
+import { rolePaneId } from './roles-model';
 import { useNow } from './use-now';
 import { relativeTime } from './home-model';
 import {
-  COMMAND_LINE_NOTE, PHONE_QUERY, PHONE_TABS, TERMINAL_KEYS, agentCards, chatCommand, chatFeed, chatTargets, startsAsCommand,
-  type AgentCard, type PhoneTab,
+  COMMAND_LINE_NOTE, COMPOSITION_WAIT_MS, LATE_COMMIT_MS, PHONE_QUERY, PHONE_TABS, TERMINAL_KEYS, agentCards, chatCommand, chatFeed, chatTargets, chatWorking, conversationList,
+  freshRequestId, isLateCommit, isLongReply, keyboardInset, latestReply, markChatSeen, pendingLine, previewText, refusedByDaemon, replyStatus, senderLabel, startsAsCommand,
+  unsettledPending,
+  type AgentCard, type ChatSeen, type ChatSide, type ChatTarget, type Conversation, type PendingLine, type PhoneTab,
 } from './phone-model';
-import type { Stage } from './pipeline-model';
 import type { ScreenControls } from './PhoneTermScreen';
 import { blobName, DEFAULT_ATTACHMENT_MAX_MB, pathsText, uploadAttachment } from './attachments';
-import { BusyLabel, SlowHint, StageCommandButton, useInflight, useStageInflight } from './Busy';
-import { runKey, stageKey } from './inflight';
 import './phone.css';
 import { Brand } from './Logo';
+import { StatusMark, type MarkKind } from './StatusMark';
+import { PhonePlan, PhonePlanList } from './PhonePlans';
+import { BackButton, CHAT_LIST, TabIcon, openChat, openTab, usePhone } from './phone-nav';
+
+export { openChat, usePhone } from './phone-nav';
 
 const PhoneTermScreen = lazy(() => import('./PhoneTermScreen').then((m) => ({ default: m.PhoneTermScreen })));
 
@@ -41,20 +47,6 @@ export function useIsPhone(): boolean {
   }, []);
   return phone;
 }
-
-interface PhoneNav {
-  tab: PhoneTab;
-  /** The plan the Plans tab shows (its steps); null = the board. */
-  planId: string | null;
-  /** The pane whose terminal the Agents tab shows; null = the agent cards. */
-  paneId: string | null;
-  /** The plan or session the Chat tab talks to; null = the selected plan. */
-  chatId: string | null;
-}
-
-export const usePhone = create<PhoneNav>(() => ({ tab: 'briefs', planId: null, paneId: null, chatId: null }));
-
-const openTab = (tab: PhoneTab) => usePhone.setState({ tab });
 
 /** Selecting a plan, a session or a pane anywhere (a brief's actions, a deep link) opens it on the phone. */
 function followSelections(): () => void {
@@ -74,23 +66,6 @@ function followSelections(): () => void {
   });
 }
 
-const PHONE_NAV: CardNavigation = {
-  plan: (runId) => {
-    usePool.getState().selectRun(runId, 'orch');
-    usePhone.setState({ tab: 'plans', planId: runId });
-  },
-  session: (sessionId) => {
-    const state = usePool.getState();
-    const agent = state.agents.find((candidate) => candidate.run_id === sessionId);
-    state.selectSession(sessionId);
-    if (agent) usePhone.setState({ tab: 'agents', paneId: agent.pane_id });
-  },
-  needs: (runId) => {
-    usePool.setState({ needsRunFilter: runId });
-    openTab('briefs');
-  },
-};
-
 /**
  * The phone layout: a header with the connection state, one screen per tab,
  * and the bottom tab bar (Briefs, the default, with its badge; Plans;
@@ -99,9 +74,11 @@ const PHONE_NAV: CardNavigation = {
 export function PhoneApp() {
   const tab = usePhone((s) => s.tab);
   const briefs = usePool(needCountFor);
+  const keyboard = useKeyboardViewport();
   useEffect(() => followSelections(), []);
   return (
-    <div className="phone">
+    <div className="phone" data-keyboard={keyboard ? '' : undefined}
+      style={keyboard ? { height: `${keyboard.height}px`, transform: `translateY(${keyboard.top}px)` } : undefined}>
       <PhoneHeader />
       <main className="ph-main" aria-label={PHONE_TABS.find((t) => t.id === tab)?.label}>
         {tab === 'briefs' && <BriefsTab />}
@@ -112,7 +89,7 @@ export function PhoneApp() {
       <nav className="ph-tabs" role="tablist" aria-label="Sections">
         {PHONE_TABS.map(({ id, label }) => (
           <button key={id} type="button" role="tab" aria-selected={tab === id} data-tab={id} className={tab === id ? 'on' : undefined}
-            onClick={() => (tab === id ? usePhone.setState(id === 'plans' ? { planId: null } : id === 'agents' ? { paneId: null } : {}) : openTab(id))}>
+            onClick={() => (tab === id ? usePhone.setState(id === 'plans' ? { planId: null } : id === 'agents' ? { paneId: null } : id === 'chat' ? { chatId: CHAT_LIST } : {}) : openTab(id))}>
             <TabIcon tab={id} />
             <span>{label}</span>
             {id === 'briefs' && briefs > 0 && <span className="ph-badge" aria-label={`${briefs} need you`}>{briefs}</span>}
@@ -124,14 +101,30 @@ export function PhoneApp() {
   );
 }
 
-function TabIcon({ tab }: { tab: PhoneTab }) {
-  const paths: Record<PhoneTab, string> = {
-    briefs: 'M5 4h14v16l-7-4-7 4z',
-    plans: 'M4 6h16M4 12h10M4 18h13',
-    agents: 'M4 5h16v14H4zM8 10l3 2-3 2M13 15h4',
-    chat: 'M4 5h16v11H9l-5 4z',
-  };
-  return <svg className="icon" viewBox="0 0 24 24" aria-hidden="true"><path d={paths[tab]} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>;
+/**
+ * While the on-screen keyboard is up (iOS): the visual viewport's height
+ * and top, so the phone layout fits above the keyboard with the composer
+ * on top of it. Null while it is down.
+ */
+function useKeyboardViewport(): { height: number; top: number } | null {
+  const [state, setState] = useState<{ height: number; top: number } | null>(null);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const update = () => {
+      const up = keyboardInset(window.innerHeight, viewport) > 0;
+      setState((current) => {
+        if (!up) return null;
+        const next = { height: Math.round(viewport.height), top: Math.round(viewport.offsetTop) };
+        return current && current.height === next.height && current.top === next.top ? current : next;
+      });
+    };
+    viewport.addEventListener('resize', update);
+    viewport.addEventListener('scroll', update);
+    update();
+    return () => { viewport.removeEventListener('resize', update); viewport.removeEventListener('scroll', update); };
+  }, []);
+  return state;
 }
 
 /** The online state the browser reports; a phone drops off networks often. */
@@ -264,114 +257,7 @@ function PlansTab() {
   const planId = usePhone((s) => s.planId);
   const exists = usePool((s) => !!planId && s.runs.some((run) => run.id === planId));
   if (planId && exists) return <PhonePlan key={planId} runId={planId} />;
-  return (
-    <section className="ph-screen ph-board" aria-label="Plans">
-      <CardNavContext.Provider value={PHONE_NAV}><BoardColumn /></CardNavContext.Provider>
-    </section>
-  );
-}
-
-const STAGE_STATUS: Record<string, string> = { queued: 'Queued', running: 'Running', blocked: 'Blocked', done: 'Done', failed: 'Failed', skipped: 'Skipped' };
-/** A plan status as a shared .sdot class: colour only as a small mark (running accent, needs you amber, failed red, done grey). */
-const STATUS_DOT: Record<string, string> = { running: 'run', 'needs-approval': 'need', blocked: 'need', failed: 'bad', done: 'done', paused: 'sleep', waiting: 'sleep' };
-
-/** The 40 px back chevron of a sub-screen (plan, terminal). */
-function BackButton({ label, onClick }: { label: string; onClick: () => void }) {
-  return (
-    <button type="button" className="ib ph-back" aria-label={label} onClick={onClick}>
-      <svg className="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
-    </button>
-  );
-}
-
-/** One plan: status and progress, Land behind its preview, and its steps; proposed steps are accepted, edited or rejected here. */
-function PhonePlan({ runId }: { runId: string }) {
-  const run = usePool((s) => s.runs.find((candidate) => candidate.id === runId));
-  const stages = usePool((s) => stagesForRun(s, runId));
-  const selected = usePool((s) => s.runId === runId);
-  const summary = usePlanStatus(runId);
-  const preview = useLandPreview(runId)?.preview;
-  const conn = usePool((s) => s.conn);
-  const proposed = stages.filter((stage) => !stage.accepted);
-  const acceptAll = useInflight(runKey(runId, 'accept-all'));
-  // Step edits and removals act on the selected plan.
-  useEffect(() => { if (!selected) usePool.getState().selectRun(runId, 'orch'); }, [runId, selected]);
-  if (!run) return null;
-  const canAct = conn === 'live' || conn === 'demo';
-  return (
-    <section className="ph-screen ph-plan" aria-labelledby="ph-plan-title">
-      <div className="ph-subhead">
-        <BackButton label="All plans" onClick={() => usePhone.setState({ planId: null })} />
-        <div className="ph-subtitle">
-          <h1 id="ph-plan-title">{run.title}</h1>
-          <span className={'ph-status ' + summary.status}><i className={'sdot ' + STATUS_DOT[summary.status]} aria-hidden="true" />{PLAN_STATUS_LABEL[summary.status]}<span className="num">{summary.done}/{summary.total}</span></span>
-        </div>
-        <LandButton runId={run.id} title={run.title} preview={preview} />
-      </div>
-      {(proposed.length > 1 || acceptAll) && (
-        <button type="button" className="btn p ph-accept-all" disabled={!canAct || !!acceptAll} aria-busy={acceptAll ? true : undefined}
-          onClick={() => void usePool.getState().stageAcceptAll(proposed.map((stage) => stage.id), runId)}>
-          {acceptAll ? <BusyLabel label={acceptAll.label} /> : `Accept all ${proposed.length} proposed steps`}
-        </button>
-      )}
-      <SlowHint entry={acceptAll} />
-      <ol className="ph-stages" aria-label={`Steps of ${run.title}`}>
-        {stages.map((stage) => <PhoneStage key={stage.id} runId={runId} stage={stage} canAct={canAct} />)}
-        {!stages.length && <li className="ph-empty">No steps yet. The orchestrator proposes them.</li>}
-      </ol>
-    </section>
-  );
-}
-
-function PhoneStage({ runId, stage, canAct }: { runId: string; stage: Stage; canAct: boolean }) {
-  const [editing, setEditing] = useState(false);
-  const [confirmReject, setConfirmReject] = useState(false);
-  const [title, setTitle] = useState(stage.title);
-  const [spec, setSpec] = useState(stage.spec);
-  const accepting = useInflight(stageKey(stage.id, 'accept'));
-  const busy = !!useStageInflight(stage.id);
-  const proposed = !stage.accepted;
-  // Accepting: shown as accepted at once; the snapshot settles it, a refusal reverts it.
-  const status = proposed ? (accepting ? 'running' : 'proposed') : stage.status;
-  const saving = useInflight(stageKey(stage.id, 'edit'));
-  const save = (event: FormEvent) => {
-    event.preventDefault();
-    if (!title.trim() || saving) return;
-    void usePool.getState().stageEdit(stage.id, { kind: stage.kind, title, spec, parallelGroup: stage.parallelGroup ?? undefined })
-      .then((refusal) => { if (!refusal) setEditing(false); });
-  };
-  return (
-    <li className="ph-stage" data-stage={stage.id} data-status={status} aria-busy={busy || undefined}>
-      {editing ? (
-        <form className="ph-stage-edit" onSubmit={save}>
-          <input aria-label="Step title" value={title} onChange={(event) => setTitle(event.target.value)} />
-          <textarea aria-label="Step spec" rows={5} value={spec} onChange={(event) => setSpec(event.target.value)} />
-          <div className="ph-row">
-            <button type="submit" className="btn p sm" disabled={!title.trim() || !!saving} aria-busy={saving ? true : undefined}>{saving ? <BusyLabel label={saving.label} /> : 'Save'}</button>
-            <button type="button" className="btn ghost sm" onClick={() => { setEditing(false); setTitle(stage.title); setSpec(stage.spec); }}>Cancel</button>
-          </div>
-        </form>
-      ) : (
-        <details>
-          <summary>
-            {status === 'proposed' ? <span className="need-mark ph-stage-dot" role="img" aria-label="Proposed" /> : <span className="sdot ph-stage-dot" aria-hidden="true" />}
-            <span className="ph-stage-t">{stage.title}</span>
-            <span className="ph-stage-s">{proposed ? (accepting ? 'Approved, starting…' : 'Proposed') : STAGE_STATUS[stage.status] ?? stage.status}{stage.total > 0 && <span className="num">{stage.done}/{stage.total}</span>}</span>
-          </summary>
-          {stage.spec ? <p className="ph-stage-spec">{stage.spec}</p> : <p className="ph-stage-spec dim">No spec.</p>}
-        </details>
-      )}
-      {proposed && !editing && (
-        <div className="ph-row ph-stage-actions">
-          <StageCommandButton stageId={stage.id} action="accept" label="Accept" className="btn p sm" disabled={!canAct} onClick={() => void usePool.getState().stageAccept(stage.id, runId)} />
-          <button type="button" className="btn sm" disabled={!canAct || busy} onClick={() => setEditing(true)}>Edit</button>
-          {confirmReject
-            ? <StageCommandButton stageId={stage.id} action="remove" label="Confirm reject" className="btn sm bad" disabled={!canAct} onClick={() => void usePool.getState().stageRemove(stage.id)} />
-            : <button type="button" className="btn ghost sm" disabled={!canAct || busy} onClick={() => setConfirmReject(true)}>Reject</button>}
-        </div>
-      )}
-    </li>
-  );
+  return <PhonePlanList />;
 }
 
 /* ------------------------------------------------------------------ */
@@ -404,7 +290,7 @@ function AgentCardView({ card }: { card: AgentCard }) {
   const now = useNow(5_000);
   const activity = paneActivityState(meta, outputAt, now);
   return (
-    <li>
+    <li className="ph-card-row">
       <button type="button" className="ph-card" data-agent={card.agentId} onClick={() => usePhone.setState({ paneId: card.paneId })}>
         <span className={'sdot ' + (activity === 'Working' ? 'run' : activity === 'Waiting' ? 'need' : activity === 'Sleeping' ? 'sleep' : '')} aria-hidden="true" />
         <span className="ph-card-main">
@@ -413,6 +299,12 @@ function AgentCardView({ card }: { card: AgentCard }) {
         </span>
         <span className="ph-card-state">{activity}</span>
       </button>
+      {/* Workers talk through their plan's orchestrator; the orchestrator and a session's agent have a conversation. */}
+      {card.role !== 'Worker' ? (
+        <button type="button" className="ib ph-card-chat" aria-label={`Chat with ${card.title}`} title="Chat" data-chat={card.runId} onClick={() => openChat(card.runId)}>
+          <TabIcon tab="chat" />
+        </button>
+      ) : <span className="ph-card-chat" aria-hidden="true" />}
     </li>
   );
 }
@@ -442,12 +334,49 @@ function PhoneTerminal({ card }: { card: AgentCard }) {
           <svg className="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-6-6 6 6 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>
         </button>
       </div>
+      <LatestReplyPanel card={card} />
       <Suspense fallback={<div className="ph-term-view" />}>
         <PhoneTermScreen agentId={card.agentId} paneId={card.paneId} size={size} follow={follow} onFollowChange={setFollow} controls={controls} />
       </Suspense>
       {allow
         ? <TerminalInput agentId={card.agentId} paneId={card.paneId} controls={controls} />
         : <p className="ph-readonly" data-readonly="">Read-only. To type here, turn on "Allow terminal input" for this device in Settings, Remote access, on the computer.</p>}
+    </section>
+  );
+}
+
+const REPLY_MARK: Record<string, MarkKind> = { Working: 'running', 'Waits on you': 'need', Replied: 'waiting', Waiting: 'waiting', Sleeping: 'asleep', Stopped: 'skipped', Idle: 'queued' };
+
+/**
+ * The agent's latest reply, readable: the terminal draws at the PTY's
+ * desktop width, so its text is tiny on a phone. Its last turn-end reply
+ * (else its waiting text) as markdown at the normal size, with its time and
+ * status; folds to one line, the terminal below keeps the raw output.
+ */
+function LatestReplyPanel({ card }: { card: AgentCard }) {
+  const messages = usePool((s) => s.messages);
+  const attention = usePool((s) => s.attention);
+  const meta = usePool((s) => s.paneMeta[card.paneId]);
+  const outputAt = usePool((s) => s.paneOutputAt[card.paneId]);
+  const open = usePhone((s) => s.replyOpen);
+  const now = useNow(15_000);
+  const bodyId = useId();
+  const reply = useMemo(() => latestReply({ agentId: card.agentId, paneId: card.paneId, messages, attention }), [card.agentId, card.paneId, messages, attention]);
+  const activity = paneActivityState(meta, outputAt, now);
+  const status = reply ? replyStatus(reply, activity) : activity;
+  const peek = reply ? reply.text.replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim() : '';
+  return (
+    <section className="ph-reply" aria-label="Latest reply" data-open={open || undefined} data-status={status} data-empty={reply ? undefined : ''}>
+      <button type="button" className="ph-reply-head" aria-expanded={reply ? open : undefined} aria-controls={reply && open ? bodyId : undefined} disabled={!reply}
+        onClick={() => usePhone.setState({ replyOpen: !open })}>
+        <StatusMark kind={REPLY_MARK[status] ?? 'queued'} label={status} />
+        <span className="ph-reply-t">{reply ? 'Latest reply' : 'No reply yet'}</span>
+        <span className="ph-reply-meta num">{status}{reply?.at !== undefined && <> · <time dateTime={new Date(reply.at).toISOString()}>{relativeTime(reply.at, now)}</time></>}</span>
+        {reply && <svg className="icon ph-reply-caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" /></svg>}
+      </button>
+      {reply && (open
+        ? <div id={bodyId} className="ph-reply-body"><Markdown text={reply.text} /></div>
+        : <p className="ph-reply-peek">{peek}</p>)}
     </section>
   );
 }
@@ -521,87 +450,320 @@ function TerminalInput({ agentId, paneId, controls }: { agentId: string; paneId:
 /* Chat                                                                */
 /* ------------------------------------------------------------------ */
 
-/**
- * Talk to a workspace's Coordinator (listed first: the main chat), a plan's
- * orchestrator or a session's agent: its recent replies, and a message box
- * (dictation works).
- */
-function ChatTab() {
+const CHAT_SEEN_KEY = 'sambl:chat-seen';
+
+/** Read marks from the last visit; the first one starts them now, so older replies do not read as new. */
+function loadChatSeen(): ChatSeen {
+  try {
+    const stored = JSON.parse(window.localStorage?.getItem(CHAT_SEEN_KEY) ?? 'null') as Partial<ChatSeen> | null;
+    if (stored && typeof stored.baseline === 'number' && stored.marks && typeof stored.marks === 'object') return { baseline: stored.baseline, marks: stored.marks };
+  } catch {
+    // Storage can be disabled; the marks then last this visit.
+  }
+  const seen = { baseline: Date.now(), marks: {} };
+  try { window.localStorage?.setItem(CHAT_SEEN_KEY, JSON.stringify(seen)); } catch { /* as above */ }
+  return seen;
+}
+
+/** When the user last read each conversation, kept on this device. */
+export const useChatSeen = create<{ seen: ChatSeen; markRead: (id: string, at: number) => void }>((set, get) => ({
+  seen: typeof window === 'undefined' ? { baseline: 0, marks: {} } : loadChatSeen(),
+  markRead: (id, at) => {
+    const seen = markChatSeen(get().seen, id, at);
+    if (seen === get().seen) return;
+    set({ seen });
+    try { window.localStorage?.setItem(CHAT_SEEN_KEY, JSON.stringify(seen)); } catch { /* see loadChatSeen */ }
+  },
+}));
+
+function useChatTargets(): ChatTarget[] {
   const runs = usePool((s) => s.runs);
   const roles = usePool((s) => s.roles);
   const sessions = usePool((s) => s.sessions);
   const agents = usePool((s) => s.agents);
+  return useMemo(() => chatTargets(runs, sessions, agents, roles), [runs, sessions, agents, roles]);
+}
+
+/** Whether the agent behind a conversation (a Coordinator's pane, a plan's orchestrator, a session's agent) is in a turn: chatWorking. */
+function useChatWorking(target: ChatTarget, lastSide: ChatSide | undefined, pending: boolean): boolean {
+  const agent = usePool((s) => (target.kind === 'role'
+    ? s.agents.find((candidate) => candidate.pane_id === rolePaneId({ run_id: target.id }))
+    : target.kind === 'plan'
+      ? findOrchestrator(target.id, s.agents, s.attempts, s.core.ordered())
+        ?? s.agents.find((candidate) => candidate.run_id === target.id && candidate.pane_id === s.orchestratorPaneId)
+      : s.agents.find((candidate) => candidate.id === target.recipient)));
+  const meta = usePool((s) => (agent ? s.paneMeta[agent.pane_id] : undefined));
+  const outputAt = usePool((s) => (agent ? s.paneOutputAt[agent.pane_id] : undefined));
+  const waiting = usePool((s) => !!agent && s.attention.some((item) => item.kind === WAITING && (item.paneId === agent.pane_id || item.agentId === agent.id)));
+  const now = useNow(5_000);
+  return chatWorking({ lastSide, pending, waiting, activity: agent ? paneActivityState(meta, outputAt, now) : undefined });
+}
+
+/**
+ * The Chat tab: the open conversation, or the conversation list (each
+ * workspace's Coordinator first). It opens on the Coordinator, the main
+ * chat; Back and the Chat tab show the list.
+ */
+function ChatTab() {
+  const chatId = usePhone((s) => s.chatId);
+  const targets = useChatTargets();
+  const target = chatId
+    ? targets.find((candidate) => candidate.id === chatId)
+    : chatId === null ? targets.find((candidate) => candidate.kind === 'role') : undefined;
+  if (target) return <ChatConversation key={target.id} target={target} />;
+  return <ChatList targets={targets} />;
+}
+
+/** Every conversation, the most recently active first, with its last line, time and an unread mark. */
+function ChatList({ targets }: { targets: ChatTarget[] }) {
   const messages = usePool((s) => s.messages);
-  const selected = usePool((s) => s.runId);
-  const chosen = usePhone((s) => s.chatId);
-  const conn = usePool((s) => s.conn);
-  const targets = useMemo(() => chatTargets(runs, sessions, agents, roles), [runs, sessions, agents, roles]);
-  // The conversation picked here, else the Coordinator (the main chat), else the selected plan.
-  const target = targets.find((candidate) => candidate.id === chosen)
-    ?? targets.find((candidate) => candidate.kind === 'role')
-    ?? targets.find((candidate) => candidate.id === selected)
-    ?? targets[0];
-  const older = usePool((s) => (target ? s.omittedMessages[target.id] ?? 0 : 0));
-  const feed = useMemo(() => (target ? chatFeed(messages, target) : []), [messages, target]);
-  const [text, setText] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
-  const allowTerminal = useDevice((s) => s.allowTerminalInput);
+  const seen = useChatSeen((s) => s.seen);
   const now = useNow(30_000);
-  const end = useRef<HTMLDivElement>(null);
-  useEffect(() => { end.current?.scrollIntoView?.({ block: 'end' }); }, [feed.length, target?.id]);
+  const list = useMemo(() => conversationList(targets, messages, seen), [targets, messages, seen]);
+  return (
+    <section className="ph-screen ph-chats" aria-label="Chat">
+      {!list.length && <p className="ph-empty">No plans or sessions to talk to yet.</p>}
+      <ul className="ph-convs" aria-label="Conversations">
+        {list.map((conversation) => <ConversationRow key={conversation.target.id} conversation={conversation} now={now} />)}
+      </ul>
+    </section>
+  );
+}
+
+/** What a conversation is, under its title: the Coordinator's workspace, a plan's orchestrator, a session. */
+const chatSubtitle = (target: ChatTarget) => (target.kind === 'role' ? target.workspace : target.kind === 'plan' ? `Orchestrator · ${target.workspace}` : 'Session');
+
+function ConversationRow({ conversation: { target, last, unread }, now }: { conversation: Conversation; now: number }) {
+  const working = useChatWorking(target, last?.side, false);
+  return (
+    <li>
+      <button type="button" className="ph-conv" data-conversation={target.id} data-unread={unread || undefined} onClick={() => openChat(target.id)}>
+        <span className="ph-conv-main">
+          <span className="ph-conv-top">
+            <b>{target.title}</b>
+            {last?.at !== undefined && <time className="num">{relativeTime(last.at, now)}</time>}
+          </span>
+          <span className="ph-conv-sub">{chatSubtitle(target)}</span>
+          <span className="ph-conv-last">{working ? <em>working…</em> : previewText(last) || <span className="dim">No messages yet</span>}</span>
+        </span>
+        {unread && <span className="ph-unread" role="img" aria-label="Unread" />}
+      </button>
+    </li>
+  );
+}
+
+/** Lines shown in a conversation; "Load older messages" asks for the full history. */
+const CONVERSATION_LINES = 200;
+
+/**
+ * One conversation as a messenger: the agent's replies (markdown, long ones
+ * folded) and the user's lines as bubbles, oldest at the top, kept scrolled
+ * to the newest; "working…" while the agent's turn runs; the composer below.
+ */
+function ChatConversation({ target }: { target: ChatTarget }) {
+  const messages = usePool((s) => s.messages);
+  const conn = usePool((s) => s.conn);
+  const older = usePool((s) => s.omittedMessages[target.id] ?? 0);
+  const feed = useMemo(() => chatFeed(messages, target, CONVERSATION_LINES), [messages, target]);
+  const attempts = usePool((s) => s.attempts);
+  const workers = useMemo(() => new Set(attempts.flatMap((attempt) => (attempt.run_id === target.id && attempt.agent_id ? [attempt.agent_id] : []))), [attempts, target.id]);
+  const [pending, setPending] = useState<PendingLine[]>([]);
+  const shown = useMemo(() => unsettledPending(feed, pending), [feed, pending]);
+  // A line that failed to go out started no turn.
+  const sending = shown.some((line) => !line.failed);
+  const lastSide = sending ? 'user' : feed[feed.length - 1]?.side;
+  const working = useChatWorking(target, lastSide, sending);
+  const now = useNow(30_000);
+  const feedRef = useRef<HTMLDivElement>(null);
+  const stick = useRef(true);
+  const markRead = useChatSeen((s) => s.markRead);
+  const lastAt = feed[feed.length - 1]?.at;
+  // Read up to the newest line while it is open.
+  useEffect(() => { markRead(target.id, Math.max(Date.now(), lastAt ?? 0)); }, [markRead, target.id, lastAt]);
   // Older messages come with the full snapshot, refetched on every event: only while this conversation shows them.
-  useEffect(() => () => usePool.getState().closeFullHistory(), [target?.id]);
-  if (!target) return <section className="ph-screen ph-chat" aria-label="Chat"><p className="ph-empty">No plans or sessions to talk to yet.</p></section>;
-  // A slash or shell line goes only from a device with terminal input; the daemon refuses it too.
-  const commandLine = !allowTerminal && startsAsCommand(text);
-  const canSend = (conn === 'live' || conn === 'demo') && !!target.recipient && !!text.trim() && !sending && !commandLine;
-  const send = (event: FormEvent) => {
-    event.preventDefault();
-    const command = chatCommand(target, text);
-    if (!command || !canSend) return;
-    setError(null);
-    if (conn === 'demo') {
-      usePool.setState((s) => ({ messages: [...s.messages, { id: `message-demo-${Date.now()}`, ...command, created_at: String(Date.now()) }] }));
-      setText('');
-      return;
-    }
-    setSending(true);
-    postCmd(daemonBase(), command)
-      .then(() => setText(''), (e: unknown) => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setSending(false));
+  useEffect(() => () => usePool.getState().closeFullHistory(), []);
+  // Lines the daemon's copy settled leave the pending list.
+  useEffect(() => { if (shown.length !== pending.length) setPending((current) => current.filter((line) => shown.includes(line))); }, [shown, pending]);
+  // Keep the newest line in view, unless the user scrolled up to read.
+  useLayoutEffect(() => {
+    const el = feedRef.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [feed.length, shown.length, working]);
+  const onScroll = () => {
+    const el = feedRef.current;
+    if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   };
   const partner = target.kind === 'role' ? `the ${target.title}` : target.kind === 'plan' ? 'the orchestrator' : 'the agent';
+  // One Send is one message: each gets one idempotency key, and Retry resends under it unless the
+  // daemon refused the send (then it applied nothing and keeps that refusal for the key).
+  const send = (text: string, requestId = freshRequestId()): boolean => {
+    const command = chatCommand(target, text);
+    if (!command) return false;
+    const at = Date.now();
+    const line = { ...pendingLine(`pending-${at}-${Math.random().toString(36).slice(2, 7)}`, command.body, feed), requestId };
+    stick.current = true;
+    if (conn === 'demo') {
+      usePool.setState((s) => ({ messages: [...s.messages, { id: `message-demo-${at}`, ...command, created_at: String(at) }] }));
+      demoReply(target, command.body);
+      return true;
+    }
+    setPending((current) => [...current, line]);
+    postCmd(daemonBase(), command, { requestId }).catch((e: unknown) => {
+      const failed = e instanceof Error ? e.message : String(e);
+      const refused = refusedByDaemon(e);
+      setPending((current) => current.map((candidate) => (candidate.id === line.id ? { ...candidate, failed, refused } : candidate)));
+    });
+    return true;
+  };
+  const retry = (line: PendingLine) => {
+    setPending((current) => current.filter((candidate) => candidate.id !== line.id));
+    send(line.body, line.refused ? undefined : line.requestId);
+  };
   return (
-    <section className="ph-screen ph-chat" aria-label="Chat">
-      <label className="ph-chat-target">
-        <span className="sr-only">Conversation</span>
-        <select aria-label="Conversation" value={target.id} onChange={(event) => usePhone.setState({ chatId: event.target.value })}>
-          {targets.map((candidate) => (
-            <option key={candidate.id} value={candidate.id} data-kind={candidate.kind}>{candidate.title} · {candidate.kind === 'session' ? 'Session' : candidate.workspace}</option>
-          ))}
-        </select>
-      </label>
-      <div className="ph-feed" aria-live="polite">
-        {older > 0 && <button type="button" className="btn ghost sm" onClick={() => usePool.getState().loadFullHistory()}>Load older messages</button>}
-        {!feed.length && <p className="ph-empty">No messages with {partner} yet. Ask it anything; it answers here.</p>}
-        {/* A role run's replies come from its pane's agent id (`message send --to user`, turn summaries): they are the role's. */}
-        {feed.map(({ message, side, at }) => (
-          <article key={message.id} className={'ph-msg ' + side} data-message={message.id}>
-            {side === 'agent' && message.subject && <b>{message.subject}</b>}
-            <p>{message.body}</p>
-            <small>{side === 'user' ? 'You' : target.kind === 'role' && message.from !== 'daemon' ? target.title : message.from}{at !== undefined && <> · {relativeTime(at, now)}</>}</small>
-          </article>
-        ))}
-        <div ref={end} />
+    <section className="ph-screen ph-chat" aria-labelledby="ph-chat-title">
+      <div className="ph-subhead ph-chat-head">
+        <BackButton label="All conversations" onClick={() => usePhone.setState({ chatId: CHAT_LIST })} />
+        <div className="ph-subtitle">
+          <h1 id="ph-chat-title">{target.title}</h1>
+          <small>{chatSubtitle(target)}</small>
+        </div>
       </div>
-      <form className="ph-compose" onSubmit={send}>
-        <textarea aria-label={`Message ${partner}`} rows={2} value={text} enterKeyHint="send" placeholder={target.recipient ? `Message ${partner}` : 'No agent is running in this session'}
-          disabled={!target.recipient} onChange={(event) => setText(event.target.value)} />
-        <button type="submit" className="btn p" disabled={!canSend}>Send</button>
-      </form>
-      {commandLine && <p className="ph-readonly" role="status" data-command-line="">{COMMAND_LINE_NOTE}</p>}
-      {error && <p className="settings-error" role="alert">{error}</p>}
+      <div ref={feedRef} className="ph-feed" aria-live="polite" onScroll={onScroll}>
+        {older > 0 && <button type="button" className="btn ghost sm ph-older" onClick={() => usePool.getState().loadFullHistory()}>Load older messages</button>}
+        {!feed.length && !shown.length && <p className="ph-empty">No messages with {partner} yet. Ask it anything; it answers here.</p>}
+        {feed.map((line) => (
+          <ChatBubble key={line.message.id} id={line.message.id} side={line.side} body={line.message.body}
+            subject={line.side === 'agent' && line.message.message_type !== AGENT_REPLY ? line.message.subject : ''}
+            meta={<>{senderLabel(line, target, workers)}{line.at !== undefined && <> · {relativeTime(line.at, now)}</>}</>} />
+        ))}
+        {shown.map((line) => (
+          <ChatBubble key={line.id} id={line.id} side="user" body={line.body} pending
+            meta={line.failed
+              ? <span className="ph-msg-failed">Not sent: {line.failed} · <button type="button" className="ph-retry" onClick={() => retry(line)}>Retry</button></span>
+              : 'Sending…'} />
+        ))}
+        {working && <p className="ph-working" role="status" data-working=""><span className="spinner" aria-hidden="true" />working…</p>}
+      </div>
+      <ChatComposer target={target} partner={partner} onSend={send} />
     </section>
+  );
+}
+
+/** A bubble: the agent's markdown (folded when long) or the user's text. */
+function ChatBubble({ id, side, body, subject, meta, pending }: { id: string; side: ChatSide; body: string; subject?: string; meta: ReactNode; pending?: boolean }) {
+  const long = side === 'agent' && isLongReply(body);
+  const [open, setOpen] = useState(false);
+  return (
+    <article className={'ph-msg ' + side} data-message={pending ? undefined : id} data-pending={pending || undefined} data-folded={long && !open ? '' : undefined}>
+      {subject && <b>{subject}</b>}
+      {side === 'agent'
+        ? <div className="ph-msg-body"><Markdown text={body} /></div>
+        : <p>{body}</p>}
+      {long && <button type="button" className="ph-more" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Show less' : 'Show more'}</button>}
+      <small>{meta}</small>
+    </article>
+  );
+}
+
+/** Demo: the agent "works" a moment, then answers. */
+function demoReply(target: ChatTarget, body: string) {
+  const from = target.kind === 'plan' ? 'orchestrator' : target.recipient ?? 'agent';
+  setTimeout(() => {
+    const at = Date.now();
+    usePool.setState((s) => ({
+      messages: [...s.messages, {
+        id: `message-demo-reply-${at}`, run_id: target.id, from, to: 'user', message_type: AGENT_REPLY, subject: 'Noted.',
+        body: `Noted: "${body.length > 80 ? `${body.slice(0, 79)}…` : body}". This is the demo, so nothing runs; with Sambl connected the agent answers here.`,
+        created_at: String(at),
+      }],
+    }));
+  }, 1_600);
+}
+
+/** The composer: a growing multiline field (Return is a new line), Send; Ctrl/⌘+Enter sends from a keyboard. */
+function ChatComposer({ target, partner, onSend }: { target: ChatTarget; partner: string; onSend: (text: string) => boolean }) {
+  const [text, setTextState] = useState('');
+  // The text as of the last change, ahead of the render: a second submit handled before that
+  // render (a double tap, taps queued on a busy page) finds the box already taken.
+  const latest = useRef('');
+  const setText = (next: string) => {
+    latest.current = next;
+    setTextState(next);
+  };
+  const conn = usePool((s) => s.conn);
+  const allowTerminal = useDevice((s) => s.allowTerminalInput);
+  const field = useRef<HTMLTextAreaElement>(null);
+  const sendable = (value: string) => (conn === 'live' || conn === 'demo') && !!target.recipient && !!value.trim() && (allowTerminal || !startsAsCommand(value));
+  // A slash or shell line goes only from a device with terminal input; the daemon refuses it too.
+  const commandLine = !allowTerminal && startsAsCommand(text);
+  const canSend = sendable(text);
+  useLayoutEffect(() => {
+    const el = field.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    if (el.scrollHeight) el.style.height = `${Math.min(el.scrollHeight + 2, 140)}px`;
+  }, [text]);
+  // Send sends what is on screen (run-450575). Send keeps the field focused, so the keyboard may
+  // still be composing a word (predictive text, autocorrect, dictation): a submit then waits for
+  // compositionend, when the field holds the committed word. The text is read from the field
+  // itself, not the state's copy, and taken and the box emptied in one synchronous step (one Send
+  // is one message). A commit that still lands in the emptied box is dropped, so the sent word's
+  // tail is not glued onto the next message.
+  const composing = useRef(false);
+  const waiting = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sent = useRef<{ text: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const disarm = () => {
+    if (sent.current) clearTimeout(sent.current.timer);
+    sent.current = null;
+  };
+  const take = () => {
+    if (waiting.current) clearTimeout(waiting.current);
+    waiting.current = null;
+    const el = field.current;
+    const value = el ? el.value : latest.current;
+    if (!sendable(value) || !onSend(value)) return;
+    if (el) el.value = '';
+    setText('');
+    disarm();
+    sent.current = { text: value, timer: setTimeout(disarm, LATE_COMMIT_MS) };
+  };
+  // Timers call the latest render's take: its conn, target and onSend.
+  const takeNow = useRef(take);
+  takeNow.current = take;
+  useEffect(() => () => {
+    if (waiting.current) clearTimeout(waiting.current);
+    disarm();
+  }, []);
+  const submit = (event?: FormEvent) => {
+    event?.preventDefault();
+    if (waiting.current) return;
+    if (composing.current) waiting.current = setTimeout(() => takeNow.current(), COMPOSITION_WAIT_MS);
+    else take();
+  };
+  const change = (next: string, el: HTMLTextAreaElement) => {
+    const late = sent.current;
+    if (late && !latest.current && isLateCommit(late.text, next)) {
+      el.value = '';
+      return;
+    }
+    disarm();
+    setText(next);
+  };
+  return (
+    <div className="ph-chat-foot">
+      {commandLine && <p className="ph-readonly" role="status" data-command-line="">{COMMAND_LINE_NOTE}</p>}
+      <form className="ph-compose ph-chat-compose" onSubmit={submit}>
+        <textarea ref={field} aria-label={`Message ${partner}`} rows={1} value={text} placeholder={target.recipient ? `Message ${partner}` : 'No agent is running in this session'}
+          disabled={!target.recipient} onChange={(event) => change(event.target.value, event.target)}
+          onCompositionStart={() => { composing.current = true; }}
+          onCompositionEnd={() => {
+            composing.current = false;
+            if (waiting.current) take();
+          }}
+          onKeyDown={(event) => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) submit(); }} />
+        {/* Keeps the keyboard up: the field does not lose focus to the button. */}
+        <button type="submit" className="btn p" disabled={!canSend} onPointerDown={(event) => event.preventDefault()}>Send</button>
+      </form>
+    </div>
   );
 }

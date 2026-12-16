@@ -31,6 +31,7 @@ impl Daemon {
         settings
             .validate_max_workers()
             .map_err(DaemonError::Rejected)?;
+        let settings = self.checked_plan_claude_account(&run_id, settings)?;
         let previous = self
             .journal
             .runs()?
@@ -40,7 +41,7 @@ impl Daemon {
             .settings;
         let mut seqs = vec![self.journal.append(&Event::RunSettingsChanged {
             run_id: run_id.clone(),
-            settings,
+            settings: settings.clone(),
         })?];
         if previous.granularity != settings.granularity {
             let panes = self.journal.panes()?;

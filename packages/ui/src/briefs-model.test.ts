@@ -12,7 +12,7 @@ const brief = (extra: Partial<Brief> = {}): Brief => ({
 });
 
 describe('inbox order', () => {
-  it('sorts by urgency then age (desk-marked last of their urgency), groups by plan, selected plan first', () => {
+  it('sorts by urgency then newest first (desk-marked last of their urgency, untimed last), groups by plan, selected plan first', () => {
     const entry = (key: string, runId: string | undefined, urgency: InboxEntry['urgency'], at?: number, desk = false): InboxEntry => ({ key, runId, urgency, at, desk });
     const groups = groupInbox([
       entry('a-fyi', 'a', 'fyi', 1),
@@ -24,10 +24,12 @@ describe('inbox order', () => {
       entry('b-untimed', 'b', 'soon'),
     ], null);
     expect(groups.map((group) => [group.runId, group.entries.map((e) => e.key)])).toEqual([
-      [null, ['daemon-block']],
       ['a', ['a-block', 'a-block-desk', 'a-fyi']],
-      ['b', ['b-soon-old', 'b-soon-new', 'b-untimed']],
+      [null, ['daemon-block']],
+      ['b', ['b-soon-new', 'b-soon-old', 'b-untimed']],
     ]);
+    // Briefs of one time keep their given order.
+    expect(groupInbox([entry('x', 'a', 'soon', 7), entry('y', 'a', 'soon', 7), entry('z', 'a', 'soon', 7)], null)[0].entries.map((e) => e.key)).toEqual(['x', 'y', 'z']);
     expect(groupInbox([entry('a1', 'a', 'blocking', 1), entry('b1', 'b', 'fyi', 2)], 'b').map((group) => group.runId)).toEqual(['b', 'a']);
   });
 });

@@ -134,6 +134,8 @@ fn only_orchestrators_of_the_plan_or_its_parent_suggest_and_only_the_user_resolv
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
     let run = daemon.run_by_id(&child).unwrap();
@@ -411,7 +413,7 @@ fn the_orchestrator_is_told_to_suggest_instead_of_changing_settings() {
         &run.id,
         &run.title,
         &run.root,
-        run.settings,
+        run.settings.clone(),
         &daemon.plan_context(&snapshot, run),
     );
     assert!(

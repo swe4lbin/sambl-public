@@ -323,6 +323,9 @@ impl Daemon {
                 commits,
                 done_stages,
             }),
+            last_user_contact: None,
+            contact_recorded: true,
+            kept: false,
         };
         family::validate_plan_family(&self.journal.lean_snapshot()?, &run, None)
             .map_err(DaemonError::Rejected)?;

@@ -1,7 +1,8 @@
 // The sync engine against a fake daemon stream: resume, gaps, duplicates, background, network, 401, outbox, cache.
 import { memoryKv, memoryStore } from '@/test-utils';
 import { brief, FakeDaemon } from './fake-daemon';
-import { HomeSync, type HomeSyncDeps } from './home-sync';
+import { HomeSync, STILL_RUNNING_RETRY_MS, type HomeSyncDeps } from './home-sync';
+import { Outbox } from './outbox';
 import { SyncManager } from './manager';
 import { connectionLine, inboxBriefIds, OUTDATED_TEXT } from './select';
 import { SseParser } from './sse';
@@ -349,13 +350,47 @@ describe('outbox', () => {
     expect(daemon.messages.get('run-1')?.length).toBe(1);
   });
 
+  it('asks again under the same request id while the daemon says the first try is still running: one message', async () => {
+    const { daemon, sync } = await live();
+    daemon.loseNextAnswer = true;
+    daemon.stillRunning = 2;
+    const item = sync.sendMessage({ runId: 'run-1', to: 'orchestrator', text: 'Release the switch' });
+    await settle();
+    await settle(1_000);
+    // The resend was told "still running": not a refusal, it waits and asks again.
+    expect(sync.outbox.find(item.clientId)).toMatchObject({ state: 'queued', requestId: item.requestId });
+    expect(sync.getState().status).toBe('live');
+    await settle(STILL_RUNNING_RETRY_MS);
+    await settle(STILL_RUNNING_RETRY_MS);
+    expect(sync.outbox.find(item.clientId)).toMatchObject({ state: 'sent', requestId: item.requestId });
+    expect(daemon.stillRunning).toBe(0);
+    expect(daemon.applied).toEqual([{ kind: 'message-send', requestId: item.requestId }]);
+    expect(daemon.messages.get('run-1')?.length).toBe(1);
+  });
+
+  it('Retry keeps the request id unless the daemon refused the send (then it applied nothing)', async () => {
+    let n = 0;
+    const outbox = new Outbox(memoryKv(), 'home', Date.now, () => `r${++n}`);
+    const item = outbox.enqueueMessage({ runId: 'run-1', to: 'orchestrator', text: 'Once only' });
+    // Failed without a refusal (it may have been applied): the retry is the same request.
+    outbox.update(item.clientId, { state: 'failed', error: 'lost' });
+    outbox.retry(item.clientId);
+    expect(outbox.find(item.clientId)).toMatchObject({ state: 'queued', requestId: item.requestId });
+    // Refused: the daemon keeps that refusal for the id, so the retry takes a fresh one.
+    outbox.update(item.clientId, { state: 'failed', error: 'refused: message-send', refused: true });
+    outbox.retry(item.clientId);
+    expect(outbox.find(item.clientId)).toMatchObject({ state: 'queued', requestId: 'r2' });
+    expect(outbox.find(item.clientId)?.refused).toBeUndefined();
+    expect(outbox.items).toHaveLength(1);
+  });
+
   it('marks refused sends failed with the reason; retry sends again under a fresh request id', async () => {
     const { daemon, sync } = await live();
     daemon.refuse = 'message-send';
     const item = sync.sendMessage({ runId: 'run-1', to: 'orchestrator', text: '/model opus' });
     const after = sync.sendMessage({ runId: 'run-1', to: 'orchestrator', text: 'next' });
     await settle();
-    expect(sync.outbox.find(item.clientId)).toMatchObject({ state: 'failed', error: 'refused: message-send' });
+    expect(sync.outbox.find(item.clientId)).toMatchObject({ state: 'failed', error: 'refused: message-send', refused: true });
     // A failure does not hold up the rest of the outbox... but this one is refused too.
     expect(sync.outbox.find(after.clientId)?.state).toBe('failed');
     daemon.refuse = null;

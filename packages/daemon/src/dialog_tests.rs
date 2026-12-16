@@ -177,6 +177,8 @@ fn a_knowledge_update_is_never_typed_before_or_after_the_dialog() {
                 args: Vec::new(),
                 profile: String::new(),
                 native_session: None,
+                claude_account: None,
+                claude_fork_from: None,
             },
         })
         .unwrap();
@@ -713,6 +715,8 @@ fn daemon_notices_and_typed_lines_wait_for_the_dialog_in_order() {
                 args: Vec::new(),
                 profile: String::new(),
                 native_session: None,
+                claude_account: None,
+                claude_fork_from: None,
             },
         })
         .unwrap();
@@ -795,6 +799,8 @@ fn an_omp_pane_without_its_input_box_gets_nothing_typed() {
                 args: Vec::new(),
                 profile: String::new(),
                 native_session: None,
+                claude_account: None,
+                claude_fork_from: None,
             },
         })
         .unwrap();
@@ -1072,6 +1078,8 @@ fn orchestrator_claude_panes_start_without_prompt_suggestions() {
                 args: Vec::new(),
                 profile: String::new(),
                 native_session: None,
+                claude_account: None,
+                claude_fork_from: None,
             },
         })
         .unwrap();

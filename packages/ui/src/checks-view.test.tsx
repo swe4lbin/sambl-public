@@ -215,6 +215,20 @@ describe('PlanChecks', () => {
     );
   });
 
+  it('says a light check takes no slot and waits for memory at the commit floor', async () => {
+    const noSlot = 'its one command that runs is light ([sambl light]): it takes no heavy-job slot and only waits for memory';
+    const reason = 'waiting: memory, 2.0 GiB free, 2.5 GiB needed (1.5 GiB commit floor + 1.0 GiB for a light check); it starts by itself once that is free';
+    seed([check('check-9', { waiting_for: reason, no_slot: noSlot })]);
+    vi.mocked(postCmd).mockResolvedValue({ text: `# ${noSlot}\n# queued: ${reason}\n`, start: 0, end: 10, size: 10, running: true });
+    render(<PlanChecks runId="run-1" />);
+    await flush();
+    const card = host.querySelector('.check-running')!;
+    expect(card.querySelector('.check-queued')?.textContent).toBe(
+      'Queued: waiting for memory, 2.0 GiB free, 2.5 GiB needed (1.5 GiB commit floor + 1.0 GiB for a light check); it starts by itself once that is free.',
+    );
+    expect(card.querySelector('.check-no-slot')?.textContent).toBe(`Light: ${noSlot}`);
+  });
+
   it('says a check waits for its check host, why and since when', async () => {
     const downSince = new Date(2026, 9, 14, 23, 5).getTime();
     const wait = {
@@ -299,6 +313,59 @@ describe('PlanChecks', () => {
     act(() => usePool.setState({ checks: [check('check-15', { status: 'fail', duration_ms: 1_000, failing_command: 'npm test', commands: [{ command: 'npm test', dir: 'C:/plan' }] })] }));
     expect(host.querySelector('.check-row .check-failing')).toBeNull();
     act(() => usePool.setState({ checks: [passed, failed, workerCheck] }));
+  });
+
+  it('reads a finished check whole when the recent snapshot left its steps and log tail out', async () => {
+    const trimmed = check('check-30', { status: 'fail', duration_ms: 9_000, failing_command: 'cargo test --workspace' });
+    seed([trimmed]);
+    vi.mocked(postCmd).mockResolvedValue({ check: { ...failed, id: 'check-30' }, progress: null });
+    render(<PlanChecks runId="run-1" />);
+    await flush();
+    expect(calls()).toContainEqual({ kind: 'check-status', check_id: 'check-30' });
+    const detail = host.querySelector('.check-detail')!;
+    expect([...detail.querySelectorAll('.check-steps li')].map((step) => step.textContent)[1]).toBe('cargo test --workspaceFail · 7 s · exited with code 101');
+    expect(detail.querySelector('pre')?.textContent).toContain('error: test failed');
+
+    // A check that came whole is not read again.
+    vi.mocked(postCmd).mockClear();
+    act(() => usePool.setState({ checks: [failed] }));
+    await flush();
+    expect(calls().filter((call) => call.kind === 'check-status')).toEqual([]);
+  });
+
+  it('names the repos an incremental verification kept and runs it again in full', async () => {
+    const kept = check('check-20', {
+      status: 'pass', duration_ms: 30_000,
+      commands: [
+        { command: 'git merge --no-ff abc  # main into sambl/plan/run-1', dir: 'C:/plan', kind: 'merge', repo: 'app' },
+        { command: 'ng test', dir: 'C:/plan/app', repo: 'app' },
+        { command: 'npm run qa:browsers', dir: 'C:/plan/site', repo: 'site', unchanged_since: 'check-2' },
+      ],
+      trees: [
+        { repo: 'app', tree: 'a'.repeat(40), reason: 'changed since check-2 (tree 0000000000 -> aaaaaaaaaa)' },
+        { repo: 'site', tree: 's'.repeat(40), unchanged_since: 'check-2', reason: 'unchanged since check-2 (tree ssssssssss)' },
+      ],
+      results: [
+        { index: 0, status: 'pass', duration_ms: 20 },
+        { index: 1, status: 'pass', duration_ms: 30_000 },
+        { index: 2, status: 'pass', duration_ms: 0, detail: 'unchanged since check-2 (tree ssssssssss)' },
+      ],
+    });
+    seed([kept]);
+    render(<PlanChecks runId="run-1" />);
+    await flush();
+    const detail = host.querySelector('.check-detail')!;
+    expect([...detail.querySelectorAll('.check-tree')].map((note) => [note.textContent, note.getAttribute('data-kept')])).toEqual([
+      ['app: changed since check-2 (tree 0000000000 -> aaaaaaaaaa)', null],
+      ['site: unchanged since check-2 (tree ssssssssss)', 'true'],
+    ]);
+    expect(detail.querySelectorAll('.check-steps li')[2].textContent).toBe('npm run qa:browsersPass · 0 s · unchanged since check-2 (tree ssssssssss)');
+    click(byText('Run in full', detail));
+    await flush();
+    expect(calls()).toContainEqual({ kind: 'check-rerun', check_id: 'check-20', full: true });
+    // A check that ran everything offers no full run.
+    act(() => usePool.setState({ checks: [passed] }));
+    expect(byText('Run in full', host.querySelector('.check-detail')!)).toBeUndefined();
   });
 
   it('moves the selection with J and K across lanes', () => {

@@ -20,7 +20,8 @@
 //! it gets a `worker-stalled` attention item and the plan's orchestrator a
 //! message. Nothing is failed or killed. Progress clears it all at once.
 //! A worker with an open question (`sambl worker ask`) waits on someone
-//! else, so it is never stalled.
+//! else, so it is never stalled; nor is one at a Claude usage limit
+//! (`usage_limit`) before its reset: it cannot answer a nudge.
 
 use crate::{screen, Daemon, DaemonError};
 use sambl_wire::*;
@@ -318,8 +319,18 @@ impl Daemon {
     }
 
     /// Something the worker of `agent` did that the daemon handles itself
-    /// (typed input, a worker command, a message it sent) is progress.
+    /// (a worker command, a message it sent) is progress, and shows it works
+    /// again after a usage limit (`usage_limit`).
     pub(crate) fn note_worker_progress(&mut self, agent: &str) -> Result<Vec<u64>, DaemonError> {
+        let mut seqs =
+            self.usage_limit_worked(&AgentId(agent.into()), "a worker command or message")?;
+        seqs.extend(self.note_typed_progress(agent)?);
+        Ok(seqs)
+    }
+
+    /// Typed input into `agent`'s pane is progress, but not a sign it works
+    /// again after a usage limit: the turn it starts may hit the same one.
+    pub(crate) fn note_typed_progress(&mut self, agent: &str) -> Result<Vec<u64>, DaemonError> {
         let now = self.now();
         let Some((attempt_id, track)) = self
             .stall
@@ -365,17 +376,10 @@ impl Daemon {
             return Ok(Vec::new());
         }
         self.stall.last_check = Some(now);
-        let active: Vec<StageAttempt> = self
-            .journal
-            .attempts()?
-            .into_iter()
-            .filter(|attempt| {
-                matches!(
-                    attempt.status,
-                    AttemptStatus::Created | AttemptStatus::Running
-                )
-            })
-            .collect();
+        // The active ones only, by the status index: decoding every attempt
+        // (thousands on a long-used journal) asked for a 4 MiB block each
+        // round, the size the 2026-12-04 out-of-memory aborts named.
+        let active: Vec<StageAttempt> = self.journal.active_attempts()?;
         let live = |attempt: &StageAttempt| {
             attempt
                 .agent_id
@@ -445,6 +449,8 @@ impl Daemon {
             let why = match moved {
                 Some(moved) => Some(moved),
                 None if waiting_for_answer => Some("an open question".to_string()),
+                // It cannot answer before the reset (`usage_limit`).
+                None if self.usage_limited(&agent)? => Some("a usage limit".to_string()),
                 None if minutes == 0 => Some("detection is off".to_string()),
                 None => None,
             };
@@ -480,9 +486,10 @@ impl Daemon {
             }
         }
         // Over budget, among live attempts that are not stalled now.
+        // Read again: the loop above may have changed them.
         let live: Vec<StageAttempt> = self
             .journal
-            .attempts()?
+            .active_attempts()?
             .into_iter()
             .filter(|attempt| live_ids.contains(&attempt.id))
             .collect();

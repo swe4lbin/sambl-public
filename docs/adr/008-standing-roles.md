@@ -93,6 +93,9 @@ the check host) and accepted by the user.
 
 - `sambl message send --to role:<id>` reaches a role of the sender's
   workspace. `--to coordinator` is short for `role:coordinator`.
+  `role:<id>@<workspace>` (or `<id>@<workspace>`) reaches the role of
+  another workspace from any pane (amendment of plan run-432005; see
+  daemon-ops.md, "Roles of another workspace").
 - Messages nobody else owns go to the Coordinator instead of being dropped
   or bounced: a message for a sleeping pane of an archived plan (today the
   sender gets `message_not_delivered`), a message for an unknown agent, and
@@ -801,7 +804,8 @@ replaced by part 3.
    exchanges with the user (about 4 KB from the old transcript), so a
    daily or size refresh does not cut a conversation. Chat and the
    carried-over conversation built in plan run-311959 (stage "Direct
-   chat", 2026-11-22): the Chat tab opens on the Coordinator (a
+   chat", 2026-11-22): the Chat tab opens on the Coordinator (Back shows
+   the conversation list of plan run-200960; a
    conversation picked there still wins), lists one per workspace with a
    plan or session on the list and feeds it by the role's run ID; the
    block is also added after a restart, and the state file of an agent

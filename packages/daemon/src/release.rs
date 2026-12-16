@@ -1,6 +1,9 @@
 //! The release train (ADR-008, "Release duty").
 //!
-//! **State.** Per workspace repo and base branch: the commits of the local
+//! **State.** Per workspace repo and its release branch (the workspace base
+//! branch of the repo, else the branch checked out in the workspace root;
+//! never a `sambl/` plan or session branch, nor any other base plans
+//! branched from or landed into): the commits of the local
 //! base that `origin/<base>` lacks, as last fetched (no network; a fetch
 //! only when the user or a role asks, `ReleaseStatus { fetch }`), the plans whose
 //! landing is among them, what a push of the base runs (`deploy`: workflows
@@ -13,10 +16,11 @@
 //! check or a push was journaled. The snapshot carries the cache.
 //!
 //! **Briefs.** `ReleasePropose` (the Coordinator, or the user from the UI)
-//! raises one brief per repo with work to push: "Release <repo>: push
-//! <base> <old>..<new>", listing plans, commits, triggered workflows and
-//! deploys, migrations and checks, with Push and Not yet. Only the user's
-//! Push answer runs `ReleasePush`, which is never accepted on its own.
+//! raises at most one brief per repo, for its release branch, when it has
+//! work to push: "Release <repo>: push <base> <old>..<new>", listing plans,
+//! commits, triggered workflows and deploys, migrations and checks, with
+//! Push and Not yet. Only the user's Push answer runs `ReleasePush`, which
+//! is never accepted on its own.
 //!
 //! **Push.** [`push`] re-reads both tips with Git first: when either moved
 //! since the brief it refuses and withdraws the brief with the reason.
@@ -24,14 +28,25 @@
 //! forced, nothing but the base) off the lock, and `ReleasePushed` is
 //! journaled. Every outcome goes to the Coordinator; a failure also to the
 //! user.
+//!
+//! **Last release.** A push that went through (here, or a release by SHA
+//! that ran to the end, `prod`) also journals `ReleaseRecorded` per repo:
+//! the released commit, its tree (read off the lock) and the newest
+//! passing check that read the repo at that tree. No tag, nothing pushed
+//! for it. `sambl release last` shows it; a repo whose base tip has that
+//! tree is unchanged since its release: nothing to release
+//! (`RepoRelease::unchanged_since_release`); checks reuse that check's
+//! passes for it (`verify_reuse::ReleaseEvidence`) and get its commit as
+//! `SAMBL_RELEASED_<REPO>` (`check_base`).
 
+use crate::credential_holds::{self, GitJob};
 use crate::multirepo::join_rel;
 use crate::prepare::Access;
 use crate::role_panes::role_run_id;
+use crate::worktrees::git_timed;
 use crate::{deploy, worktrees, Daemon, DaemonError};
 use sambl_wire::*;
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,7 +60,12 @@ pub(crate) const NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
 /// Most commits read to match landed plans against.
 const RANGE_MAX: usize = 2_000;
 /// Journal kinds after which a repo's journal part is read again.
-const STATE_KINDS: [&str; 3] = ["run-landed", "check-finished", "release-pushed"];
+const STATE_KINDS: [&str; 4] = [
+    "run-landed",
+    "check-finished",
+    "release-pushed",
+    "release-recorded",
+];
 /// Journal kinds that may add a workspace repo.
 const REPO_KINDS: [&str; 3] = ["run-landed", "plan-branch-created", "run-created"];
 
@@ -71,6 +91,10 @@ impl Target {
 /// Local and remote tip of a base, as read from ref files.
 type Tips = (Option<String>, Option<String>);
 
+/// A workspace repo (its base unset) and its release branch, or why it has
+/// none.
+type ReleaseRepo = (Target, Result<String, String>);
+
 /// What Git says about one base (cached per [`Tips`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GitPart {
@@ -80,6 +104,8 @@ pub(crate) struct GitPart {
     ahead: u32,
     behind: u32,
     commits: Vec<PreviewCommit>,
+    /// The local tip's tree.
+    local_tree: Option<String>,
     /// Every commit of the range (up to [`RANGE_MAX`]), to match landings.
     range: HashSet<String>,
     push_triggers: Vec<PushTrigger>,
@@ -97,6 +123,7 @@ pub(crate) struct JournalPart {
     /// After-landing checks of the landed runs.
     checks: Vec<Check>,
     last_push: Option<ReleasePushRecord>,
+    last_release: Option<ReleaseRecord>,
 }
 
 struct Cached {
@@ -111,6 +138,9 @@ struct Cached {
 pub(crate) struct ReleaseCache {
     last_round: Option<u64>,
     targets_seq: Option<u64>,
+    /// The workspace repos as of `targets_seq`, bases unset.
+    repos: Vec<Target>,
+    /// The release targets as last picked.
     targets: Vec<Target>,
     states: HashMap<(String, String, String), Cached>,
 }
@@ -135,12 +165,15 @@ pub(crate) struct ReleaseDone {
     seq: u64,
     git: GitPart,
     state: RepoRelease,
+    /// The fetch could not get credentials (`credential_holds`).
+    fetch_failed: Option<worktrees::NetworkGitError>,
 }
 
 impl ReleaseJob {
     /// The Git work: a fetch when asked, then the base against its remote.
     pub(crate) fn run(self) -> ReleaseDone {
         let mut fetch_warning = None;
+        let mut fetch_failed = None;
         if self.fetch {
             if let Err(error) = git_timed(
                 &self.target.dir,
@@ -151,6 +184,7 @@ impl ReleaseJob {
                     "fetching origin {} failed: {error}",
                     self.target.base
                 ));
+                fetch_failed = error.is_credentials().then_some(error);
             }
         }
         let mut git = match self.git {
@@ -170,6 +204,7 @@ impl ReleaseJob {
             seq: self.seq,
             git,
             state,
+            fetch_failed,
         }
     }
 }
@@ -177,7 +212,7 @@ impl ReleaseJob {
 // -- Git ----------------------------------------------------------------------
 
 pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = worktrees::quiet_command("git")
+    let out = worktrees::git_command()
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -190,53 +225,20 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// `git <args>` that may use the network: no prompts, stopped after
-/// `timeout`.
-pub(crate) fn git_timed(dir: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
-    let mut child = worktrees::quiet_command("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GCM_INTERACTIVE", "never")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("spawn git: {error}"))?;
-    let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_string(&mut text);
-            }
-            text
-        })
-    };
-    let stdout = reader(child.stdout.take().map(|p| Box::new(p) as _));
-    let stderr = reader(child.stderr.take().map(|p| Box::new(p) as _));
-    // Awake time: a PC asleep meanwhile does not stop Git on waking.
-    let deadline = crate::awake::AwakeClock::system().deadline(timeout);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if deadline.passed() => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err(format!("stopped after {} s", timeout.as_secs()));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(error) => break Err(error.to_string()),
-        }
-    };
-    let (out, err) = (
-        stdout.join().unwrap_or_default(),
-        stderr.join().unwrap_or_default(),
-    );
-    match status? {
-        status if status.success() => Ok(out),
-        _ => Err(err.trim().to_string()),
-    }
+/// The tree of commit `sha`.
+pub(crate) fn tree_of(dir: &Path, sha: &str) -> Option<String> {
+    git(
+        dir,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{sha}^{{tree}}"),
+        ],
+    )
+    .ok()
+    .map(|tree| tree.trim().to_string())
+    .filter(|tree| !tree.is_empty())
 }
 
 pub(crate) fn rev(dir: &Path, reference: &str) -> Option<String> {
@@ -347,6 +349,7 @@ impl GitPart {
                 ));
             }
         }
+        part.local_tree = tree_of(dir, &local);
         part.local = Some(local);
         part
     }
@@ -405,6 +408,22 @@ fn compose(target: &Target, git: &GitPart, journal: &JournalPart, now: u64) -> R
             failing_command: check.failing_command.clone(),
         });
     }
+    let unchanged = match (&journal.last_release, &git.local_tree) {
+        (Some(release), Some(tree)) => release.tree == *tree,
+        _ => false,
+    };
+    // Only worth a word while commits wait: "up to date" says the rest.
+    if let (true, Some(release), true) = (unchanged, &journal.last_release, git.ahead > 0) {
+        warnings.insert(
+            0,
+            format!(
+                "unchanged since release {} ({} to {}): nothing to release",
+                release.label(),
+                short(&release.commit),
+                release.branch
+            ),
+        );
+    }
     RepoRelease {
         workspace_id: target.workspace_id.clone(),
         repo: target.repo.clone(),
@@ -422,6 +441,8 @@ fn compose(target: &Target, git: &GitPart, journal: &JournalPart, now: u64) -> R
         checks,
         warnings,
         last_push: journal.last_push.clone(),
+        last_release: journal.last_release.clone(),
+        unchanged_since_release: unchanged,
         error: git.error.clone(),
         computed_at: now.to_string(),
     }
@@ -587,6 +608,19 @@ pub(crate) fn status<A: Access>(
 ) -> Result<Vec<RepoRelease>, DaemonError> {
     let jobs = d.with(|d| d.release_jobs_for(workspace_id, repo, fetch, by))?;
     let done: Vec<ReleaseDone> = jobs.into_iter().map(ReleaseJob::run).collect();
+    // A fetch that could not get credentials raises (or joins) the
+    // workspace's credentials brief; the user's next fetch is the retry.
+    for one in &done {
+        if let Some(error) = &one.fetch_failed {
+            let label = format!(
+                "release fetch of {} {}",
+                repo_name(&one.target.repo),
+                one.target.base
+            );
+            let job = GitJob::of_workspace(workspace_id, label);
+            credential_holds::note(d, &job, &one.target.dir, &Err::<(), _>(error.clone()))?;
+        }
+    }
     Ok(d.with(|d| d.apply_release_states(done)))
 }
 
@@ -660,8 +694,20 @@ pub(crate) fn push<A: Access>(
         "pushing a release"
     );
     let refspec = format!("refs/heads/{base}:refs/heads/{base}");
-    match git_timed(&target.dir, &["push", "origin", &refspec], NETWORK_TIMEOUT) {
-        Ok(_) => d.with(|d| d.release_pushed(&brief, &target, from, to, plans)),
+    let pushed = git_timed(&target.dir, &["push", "origin", &refspec], NETWORK_TIMEOUT);
+    let job = GitJob::of_workspace(
+        workspace_id,
+        format!("release push of {} {base}", repo_name(repo)),
+    );
+    let noted = credential_holds::note(d, &job, &target.dir, &pushed)?;
+    match pushed {
+        Ok(_) => {
+            // What `ReleaseRecorded` keeps, read here, off the lock.
+            let tree = tree_of(&target.dir, to);
+            let mut seqs = d.with(|d| d.release_pushed(&brief, &target, from, to, plans, tree))?;
+            seqs.extend(noted);
+            Ok(seqs)
+        }
         Err(error) => {
             let why = format!("git push origin {base} failed: {error}");
             d.with(|d| d.release_push_failed(&brief, &target, &why, true))?;
@@ -674,13 +720,89 @@ pub(crate) fn push<A: Access>(
 
 // -- Daemon -------------------------------------------------------------------
 
+/// Branches Sambl makes for its own plans and sessions: never released,
+/// even when plans landed into them.
+fn is_sambl_branch(branch: &str) -> bool {
+    branch.starts_with("sambl/")
+}
+
+/// The release branch of `repo` (at `dir`, in the workspace root): its
+/// workspace base branch (`settings`), else the branch checked out there.
+/// `Err` says why it has none.
+fn release_branch(settings: &[RepoBase], repo: &str, dir: &Path) -> Result<String, String> {
+    let branch = match settings.iter().find(|base| base.repo == repo) {
+        Some(base) => base.base_branch.trim().to_string(),
+        None => worktrees::current_branch_from_files(dir).ok_or_else(|| {
+            format!(
+                "{} has no workspace base branch and no branch checked out in {}",
+                repo_name(repo),
+                dir.display()
+            )
+        })?,
+    };
+    if branch.is_empty() {
+        return Err(format!("{} has no release branch", repo_name(repo)));
+    }
+    if is_sambl_branch(&branch) {
+        return Err(format!(
+            "{}: {branch} is a Sambl plan or session branch, never released; set the workspace base branch of {} to its release branch",
+            repo_name(repo),
+            repo_name(repo)
+        ));
+    }
+    Ok(branch)
+}
+
 impl Daemon {
-    /// The workspace repos and bases with plan branches or landings, read
-    /// again when one may have been added.
+    /// The workspace repos with plan branches or landings, each with its
+    /// release branch ([`release_branch`]); only those are released, never
+    /// the other bases plans branched from or landed into. A repo without
+    /// one is left out.
     fn release_targets(&mut self) -> Result<Vec<Target>, DaemonError> {
+        self.release_repos()?;
+        Ok(self.release.targets.clone())
+    }
+
+    /// The workspace repos with plan branches or landings (their bases
+    /// unset), each with its release branch or why it has none. The repos
+    /// are read again when one may have been added; the branches every
+    /// time (settings and HEAD files, no Git).
+    fn release_repos(&mut self) -> Result<Vec<ReleaseRepo>, DaemonError> {
+        let settings = self.journal.workspace_settings()?;
+        let repos = self.release_repo_dirs()?;
+        let picked: Vec<ReleaseRepo> = repos
+            .into_iter()
+            .map(|target| {
+                let bases = settings
+                    .iter()
+                    .find(|settings| settings.workspace_id == target.workspace_id)
+                    .map(|settings| settings.base_branches.as_slice())
+                    .unwrap_or_default();
+                let branch = release_branch(bases, &target.repo, &target.dir);
+                (target, branch)
+            })
+            .collect();
+        let mut targets: Vec<Target> = picked
+            .iter()
+            .filter_map(|(target, branch)| {
+                let base = branch.as_ref().ok()?.clone();
+                Some(Target {
+                    base,
+                    ..target.clone()
+                })
+            })
+            .collect();
+        targets.sort_by_key(Target::key);
+        self.release.targets = targets;
+        Ok(picked)
+    }
+
+    /// The workspace repos with plan branches or landings, cached until a
+    /// journal event may have added one.
+    fn release_repo_dirs(&mut self) -> Result<Vec<Target>, DaemonError> {
         let seq = self.journal.latest_seq_of(&REPO_KINDS)?;
         if self.release.targets_seq == Some(seq) {
-            return Ok(self.release.targets.clone());
+            return Ok(self.release.repos.clone());
         }
         let archived: HashSet<String> = self
             .journal
@@ -695,42 +817,40 @@ impl Daemon {
             .into_iter()
             .map(|run| (run.id.clone(), run))
             .collect();
-        let mut targets: Vec<Target> = Vec::new();
-        let mut add = |run: &Run, repo: &str, base: &str| {
-            if run.root.trim().is_empty() || base.is_empty() {
+        let mut repos: Vec<Target> = Vec::new();
+        let mut add = |run: &Run, repo: &str| {
+            if run.root.trim().is_empty() {
                 return;
             }
             let workspace_id = workspace_key(&run.root, &run.id);
             if archived.contains(&workspace_id)
-                || targets.iter().any(|target| {
-                    target.workspace_id == workspace_id
-                        && target.repo == repo
-                        && target.base == base
-                })
+                || repos
+                    .iter()
+                    .any(|target| target.workspace_id == workspace_id && target.repo == repo)
             {
                 return;
             }
-            targets.push(Target {
+            repos.push(Target {
                 workspace_id,
                 repo: repo.to_string(),
-                base: base.to_string(),
+                base: String::new(),
                 dir: join_rel(Path::new(&run.root), repo),
             });
         };
         for run in runs.values() {
             for branch in &run.branches {
-                add(run, &branch.repo, &branch.base_branch);
+                add(run, &branch.repo);
             }
         }
         for landing in self.journal.run_landings()? {
             if let Some(run) = runs.get(&landing.run_id) {
-                add(run, &landing.repo, &landing.base_branch);
+                add(run, &landing.repo);
             }
         }
-        targets.sort_by_key(Target::key);
+        repos.sort_by_key(Target::key);
         self.release.targets_seq = Some(seq);
-        self.release.targets = targets.clone();
-        Ok(targets)
+        self.release.repos = repos.clone();
+        Ok(repos)
     }
 
     /// The journal part of `target`'s state.
@@ -767,6 +887,9 @@ impl Daemon {
                 && push.repo == target.repo
                 && push.base_branch == target.base
         });
+        part.last_release = self
+            .last_releases(&target.workspace_id, Some(&target.repo))?
+            .pop();
         Ok(part)
     }
 
@@ -846,27 +969,46 @@ impl Daemon {
             ));
         }
         let seq = self.journal.latest_seq_of(&STATE_KINDS)?;
-        let targets: Vec<Target> = self
-            .release_targets()?
+        let repos: Vec<ReleaseRepo> = self
+            .release_repos()?
             .into_iter()
-            .filter(|target| target.workspace_id == workspace_id)
+            .filter(|(target, _)| target.workspace_id == workspace_id)
             .collect();
-        if targets.is_empty() {
+        if repos.is_empty() {
             return Err(DaemonError::Rejected(format!(
                 "workspace {workspace_id} has no plan branches or landings yet, so no release state"
             )));
         }
-        let picked: Vec<Target> = targets
+        let asked: Vec<&ReleaseRepo> = repos
             .iter()
-            .filter(|target| repo.is_none_or(|repo| target.repo == repo.trim_matches('/')))
-            .cloned()
+            .filter(|(target, _)| repo.is_none_or(|repo| target.repo == repo.trim_matches('/')))
             .collect();
-        if picked.is_empty() {
-            let known: Vec<&str> = targets.iter().map(|t| repo_name(&t.repo)).collect();
+        if asked.is_empty() {
+            let known: Vec<&str> = repos.iter().map(|(t, _)| repo_name(&t.repo)).collect();
             return Err(DaemonError::Rejected(format!(
                 "no repo {} in {workspace_id}; known: {}",
                 repo.unwrap_or_default(),
                 known.join(", ")
+            )));
+        }
+        let picked: Vec<Target> = asked
+            .iter()
+            .filter_map(|(target, branch)| {
+                let base = branch.as_ref().ok()?.clone();
+                Some(Target {
+                    base,
+                    ..target.clone()
+                })
+            })
+            .collect();
+        if picked.is_empty() {
+            let why: Vec<&str> = asked
+                .iter()
+                .filter_map(|(_, branch)| branch.as_ref().err().map(String::as_str))
+                .collect();
+            return Err(DaemonError::Rejected(format!(
+                "no release branch: {}",
+                why.join("; ")
             )));
         }
         picked
@@ -970,6 +1112,16 @@ impl Daemon {
         let by_role = proposer != "the user";
         for state in states {
             let name = repo_name(&state.repo);
+            // Briefs of the repo for a branch that is not its release branch
+            // (raised before only release branches were proposed) go.
+            for brief in self.open_daemon_briefs(BRIEF_KIND_RELEASE)? {
+                if matches!(push_command(&brief), Some(Command::ReleasePush { workspace_id: w, repo, base_branch, .. })
+                    if w == workspace_id && *repo == state.repo && *base_branch != state.base_branch)
+                {
+                    let why = format!("not the release branch of {name} ({})", state.base_branch);
+                    seqs.extend(self.withdraw_daemon_brief(&brief, &why)?);
+                }
+            }
             if !state.pushable() {
                 let why = if let Some(error) = &state.error {
                     error.clone()
@@ -979,6 +1131,14 @@ impl Daemon {
                     format!(
                         "origin/{} has {} commits {} lacks",
                         state.base_branch, state.behind, state.base_branch
+                    )
+                } else if let (true, Some(release)) =
+                    (state.unchanged_since_release, &state.last_release)
+                {
+                    format!(
+                        "unchanged since release {} ({}): nothing to release",
+                        release.label(),
+                        short(&release.commit)
                     )
                 } else {
                     format!("{} has nothing origin lacks", state.base_branch)
@@ -1118,20 +1278,35 @@ impl Daemon {
                     short(to)
                 ))
             })?;
-        let target = self
-            .release_targets()?
-            .into_iter()
+        let targets = self.release_targets()?;
+        let target = targets
+            .iter()
             .find(|target| {
                 target.workspace_id == workspace_id && target.repo == repo && target.base == base
             })
+            .cloned()
             .ok_or_else(|| {
-                DaemonError::Rejected(format!("no repo {} in {workspace_id}", repo_name(repo)))
+                match targets
+                    .iter()
+                    .find(|target| target.workspace_id == workspace_id && target.repo == repo)
+                {
+                    Some(release) => DaemonError::Rejected(format!(
+                        "{base} is not the release branch of {} ({}); propose the release again",
+                        repo_name(repo),
+                        release.base
+                    )),
+                    None => DaemonError::Rejected(format!(
+                        "no repo {} with a release branch in {workspace_id}",
+                        repo_name(repo)
+                    )),
+                }
             })?;
         let journal = self.release_journal(&target)?;
         Ok((brief, target, journal))
     }
 
-    /// A pushed release: journaled, and the Coordinator told.
+    /// A pushed release: journaled with its tree (`ReleaseRecorded`), and
+    /// the Coordinator told.
     fn release_pushed(
         &mut self,
         brief: &Brief,
@@ -1139,6 +1314,7 @@ impl Daemon {
         from: &str,
         to: &str,
         plans: Vec<RunId>,
+        tree: Option<String>,
     ) -> Result<Vec<u64>, DaemonError> {
         let base = &target.base;
         let mut seqs = vec![self.journal.append(&Event::ReleasePushed {
@@ -1154,6 +1330,15 @@ impl Daemon {
             brief_id: Some(brief.id.clone()),
         })?];
         tracing::info!(brief = %brief.id, repo = %target.repo, base, to, "release pushed");
+        seqs.extend(self.record_release(
+            &target.workspace_id,
+            &target.repo,
+            base,
+            from,
+            to,
+            tree,
+            &brief.id,
+        )?);
         let plans: Vec<&str> = plans.iter().map(|run| run.0.as_str()).collect();
         seqs.extend(self.tell_coordinator(
             &target.workspace_id,
@@ -1309,6 +1494,110 @@ impl Daemon {
             .ok()?
             .into_iter()
             .rfind(|push| push.plans.contains(&check.run_id))
+    }
+
+    /// Journal a release that went through (`ReleaseRecorded`): `commit`
+    /// of `repo` pushed to `branch` with every step after it passed. No
+    /// tree (Git could not say): nothing recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_release(
+        &mut self,
+        workspace_id: &str,
+        repo: &str,
+        branch: &str,
+        from: &str,
+        commit: &str,
+        tree: Option<String>,
+        brief_id: &str,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let Some(tree) = tree else {
+            tracing::warn!(
+                repo,
+                commit,
+                "released, but its tree is unknown: no last release recorded"
+            );
+            return Ok(Vec::new());
+        };
+        let check_id = self.releasing_check(workspace_id, repo, &tree)?;
+        tracing::info!(repo, commit, tree = %tree, check = ?check_id, "release recorded");
+        Ok(vec![self.journal.append(&Event::ReleaseRecorded {
+            record: ReleaseRecord {
+                workspace_id: workspace_id.to_string(),
+                repo: repo.to_string(),
+                branch: branch.to_string(),
+                from: from.to_string(),
+                commit: commit.to_string(),
+                tree,
+                at: self.now().to_string(),
+                by: "user".into(),
+                brief_id: Some(brief_id.to_string()),
+                check_id,
+            },
+        })?])
+    }
+
+    /// The newest passing check of `workspace_id` that read `repo` at
+    /// `tree` (and counts as evidence: no after-landing check, no memory
+    /// cap hit, its checkout unchanged while it ran), among the newest
+    /// `verify_reuse::LOAD_CHECKS_MAX`.
+    fn releasing_check(
+        &self,
+        workspace_id: &str,
+        repo: &str,
+        tree: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        let workspaces: HashMap<RunId, String> = self
+            .journal
+            .runs()?
+            .into_iter()
+            .map(|run| {
+                let workspace = workspace_key(&run.root, &run.id);
+                (run.id, workspace)
+            })
+            .collect();
+        let mut found = None;
+        let mut seen = 0;
+        self.journal.visit_checks_newest_first(|check| {
+            seen += 1;
+            if seen > crate::verify_reuse::LOAD_CHECKS_MAX {
+                return false;
+            }
+            let reads = check
+                .trees
+                .iter()
+                .any(|checked| checked.repo == repo && checked.tree == tree);
+            if reads
+                && check.status == CheckState::Pass
+                && check.purpose != CheckPurpose::AfterLanding
+                && check.memory_limit_hit.is_none()
+                && check.not_reusable.is_none()
+                && workspaces.get(&check.run_id).map(String::as_str) == Some(workspace_id)
+            {
+                found = Some(check.id);
+                return false;
+            }
+            true
+        })?;
+        Ok(found)
+    }
+
+    /// The last release of each repo of `workspace_id` (or `repo` only),
+    /// by repo.
+    pub(crate) fn last_releases(
+        &self,
+        workspace_id: &str,
+        repo: Option<&str>,
+    ) -> Result<Vec<ReleaseRecord>, DaemonError> {
+        let mut last: Vec<ReleaseRecord> = Vec::new();
+        for record in self.journal.release_records()? {
+            if record.workspace_id != workspace_id || repo.is_some_and(|repo| record.repo != repo) {
+                continue;
+            }
+            last.retain(|known| known.repo != record.repo);
+            last.push(record);
+        }
+        last.sort_by(|a, b| a.repo.cmp(&b.repo));
+        Ok(last)
     }
 
     /// Lines for the Coordinator's daily summary: repos with work to push.

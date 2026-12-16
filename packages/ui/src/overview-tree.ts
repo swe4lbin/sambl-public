@@ -201,13 +201,13 @@ export interface StaleCandidate {
 /**
  * Plans worth archiving: finished ones, and ones without news for
  * [`STALE_AFTER_MS`]. Never one with a running step, something for the
- * user, or work ready to land. Subplans are archived with their plan, so a
+ * user, or work ready to land, and never a kept plan. Subplans are archived with their plan, so a
  * plan counts only when each of its subplans would too.
  */
 export function staleCandidates(nodes: readonly PlanNode[], facts: (runId: string) => StaleFacts | undefined, now: number): StaleCandidate[] {
   const why = (run: RunSummary): string | null => {
     const fact = facts(run.id);
-    if (!fact || run.archived || fact.needs > 0 || fact.land === 'ready' || fact.status === 'running') return null;
+    if (!fact || run.archived || run.kept || fact.needs > 0 || fact.land === 'ready' || fact.status === 'running') return null;
     if (fact.status === 'done') return fact.land === 'landed' ? 'done and landed' : 'done';
     if (fact.lastAt === undefined || now - fact.lastAt < STALE_AFTER_MS) return null;
     const days = Math.floor((now - fact.lastAt) / (24 * 60 * 60 * 1000));

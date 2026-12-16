@@ -199,9 +199,7 @@ impl Daemon {
         since: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<OrchestrationMessage>, DaemonError> {
-        if !self.journal.runs()?.iter().any(|run| run.id == *run_id)
-            && self.role_of_run(run_id).is_none()
-        {
+        if !crate::role_panes::is_conversation(&self.journal, run_id)? {
             return Err(DaemonError::Rejected(format!("unknown run {}", run_id.0)));
         }
         let mut messages = self.journal.messages_of_run(run_id)?;

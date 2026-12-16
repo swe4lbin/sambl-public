@@ -363,6 +363,30 @@ fn state_saves_check_structure_cap_and_secrets() {
     assert!(refused(save(&mut daemon, &ws, "nobody", V1, None)).contains("no role role:nobody"));
 }
 
+/// A state line quoting code next to a secret-like name saves; a real-looking
+/// value in the same place is still refused (Coordinator save, 2026-12-12).
+#[test]
+fn state_saves_accept_code_next_to_secret_names() {
+    let root = Root::new("code");
+    let ws = root.workspace();
+    let mut daemon = Daemon::in_memory().unwrap();
+    plan(&mut daemon, &root, "plan");
+    create(&mut daemon, &ws, "check-host", None).unwrap();
+
+    let code = V1.replace(
+        "- Watch the disk on the host.",
+        "- False hits on `x_secret = some_ident` and `secret_files_on_origin: Vec::new()`: fixed.",
+    );
+    let saved = save(&mut daemon, &ws, "check-host", &code, None).unwrap();
+    assert_eq!((saved.version, saved.saved), (1, true));
+    let literal = V1.replace(
+        "- Watch the disk on the host.",
+        "- The dev one is x_secret = Xk9pL2mQ8vR4tY for now.",
+    );
+    let why = refused(save(&mut daemon, &ws, "check-host", &literal, None));
+    assert!(why.contains("secret") && !why.contains("Xk9p"), "{why}");
+}
+
 #[test]
 fn decisions_are_append_only() {
     let root = Root::new("append");

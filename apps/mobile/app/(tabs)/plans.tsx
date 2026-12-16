@@ -1,6 +1,7 @@
 // Plans: every home's Coordinators on top, then its plans by workspace, each workspace folding away
 // under its head (kept on the phone) (app-design, "Plans"). Swipe a plan row right for its chat, left
-// to pause or resume it (with terminal input). New plan opens the sheet.
+// to pause or resume it (with terminal input). New plan opens the sheet. Above them, each home's
+// Claude usage meter, whose tap opens who spent it.
 import { useRouter } from 'expo-router';
 import { useMemo, useState } from 'react';
 import { Pressable } from 'react-native';
@@ -17,6 +18,7 @@ import { useCollapsedSections } from '@/plans/hooks';
 import { planSections } from '@/plans/model';
 import { PlanList } from '@/plans/PlanList';
 import { useTicker } from '@/sync/react';
+import { UsageMeters } from '@/usage/UsageMeter';
 
 export default function PlansScreen() {
   const router = useRouter();
@@ -53,6 +55,7 @@ export default function PlansScreen() {
         </ChipRow>
       }
     >
+      <UsageMeters homes={states} filter={filter} now={now} />
       {sections.length || coordinators.length ? (
         <PlanList coordinators={coordinators} sections={sections} collapsed={collapsed} onToggle={toggle} />
       ) : (

@@ -510,7 +510,7 @@ fn knowledge_lint_report_through_the_daemon() {
         .iter()
         .any(|group| ids(&group.entries) == ["kn-77699", "kn-77733"]));
     // The brief of plan a's running stage shows a few entries in full;
-    // the rest are listed, never planning or test-commands ones.
+    // the rest are only counted, never planning or test-commands ones.
     let preview = fixture
         .daemon
         .knowledge_preview(
@@ -528,7 +528,8 @@ fn knowledge_lint_report_through_the_daemon() {
             row.id.0
         );
     }
-    assert_eq!(never.len(), preview.index_only);
+    assert_eq!(never.len(), preview.entries.len() - preview.full);
+    assert_eq!(preview.index_only, 0);
     assert!(
         !never.contains(&"kn-79357"),
         "test-commands go to the testing section"

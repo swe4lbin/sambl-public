@@ -243,7 +243,7 @@ export function inboxRows(items: readonly NeedItem[], briefs: readonly Brief[], 
       const shown = effectiveBrief(brief, pending[brief.id], !!desk[brief.id]);
       // One card per brief, keyed by it: a stage's need passes to its next brief when one is answered.
       if ((shown.status !== 'open' && !pending[brief.id]) || rows.some((row) => row.brief?.id === brief.id)) continue;
-      rows.push({ key: `brief:${brief.id}`, runId: item.runId, urgency: shown.urgency, at: item.at ?? briefCreatedAt(brief), brief, need: item, desk: !!shown.needs_desk });
+      rows.push({ key: `brief:${brief.id}`, runId: item.runId, urgency: shown.urgency, at: briefCreatedAt(brief) ?? item.at, brief, need: item, desk: !!shown.needs_desk });
     } else {
       rows.push({ key: item.key, runId: item.runId, urgency: needUrgency(item), at: item.at, need: item });
     }

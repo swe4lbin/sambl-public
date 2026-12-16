@@ -66,7 +66,7 @@ pub(crate) struct OwedNotice {
 }
 
 /// `HH:MM UTC` of an epoch-ms moment.
-fn clock_time(ms: u64) -> String {
+pub(crate) fn clock_time(ms: u64) -> String {
     let minutes = ms / 60_000 % (24 * 60);
     format!("{:02}:{:02} UTC", minutes / 60, minutes % 60)
 }

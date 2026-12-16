@@ -1,0 +1,29 @@
+{
+  "_about": "Input areas of sambl's check commands (docs/fast-checks.md, section 2). Read by scripts/skip-if-untouched.mjs and scripts/rust-affected.mjs. Repo-relative: 'dir/' covers everything below it, '*' and '?' match within a path segment, '**' across segments, anything else is one file.",
+  "rust": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/",
+    "packages/wire/",
+    "packages/journal/",
+    "packages/natives/",
+    "packages/test-fakes/",
+    "packages/daemon/",
+    "packages/harness-omp/",
+    "packages/harness-claude/",
+    "packages/cli/",
+    "packages/ui/src/knowledge-secrets.fixture.json"
+  ],
+  "rust-fmt": ["**/*.rs", "rust-toolchain.toml", "rustfmt.toml", ".rustfmt.toml"],
+  "wire": ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo/", "packages/wire/"],
+  "ui": ["packages/ui/", "packages/wire/", "apps/shell/tauri.conf.json", "apps/mobile/src/plans/order.ts"],
+  "mobile": [
+    "apps/mobile/",
+    "packages/wire/",
+    "packages/ui/package.json",
+    "packages/ui/src/Logo.tsx"
+  ],
+  "checks": ["scripts/check-areas.json", "scripts/skip-if-untouched*.mjs", "scripts/rust-affected*.mjs"],
+  "export": ["scripts/public-export/"]
+}

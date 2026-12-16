@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+pub(crate) use crate::git_credentials::NetworkGitError;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Worktree {
     pub path: String,
@@ -31,10 +33,110 @@ pub(crate) fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// A quiet command for the real git, never Git for Windows' launcher
+/// (every process the launcher starts leaks a kernel token).
+pub(crate) fn git_command() -> Command {
+    quiet_command(sambl_natives::git::program())
+}
+
+/// Environment that keeps git from asking anyone for credentials: no
+/// terminal prompt, no Git Credential Manager window. GCM 2.9 opens
+/// "Select an account" on the user's desktop whenever two GitHub accounts
+/// are stored (docs/investigations/2026-12-github-sign-in-prompts.md); with
+/// these it fails at once with "Cannot prompt". Agent panes get it too.
+pub(crate) const NO_CREDENTIAL_PROMPT_ENV: [(&str, &str); 2] =
+    [("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")];
+
+/// `git <args>` that may use the network: no prompts, stopped after
+/// `timeout`. The one way the daemon fetches, pushes, clones, pulls or
+/// lists a remote (`network_git_tests` fails on any other).
+pub(crate) fn git_timed(
+    dir: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, NetworkGitError> {
+    git_timed_env(dir, args, &[], timeout)
+}
+
+/// [`git_timed`] with extra variables, such as `GIT_SSH_COMMAND`. Besides
+/// [`NO_CREDENTIAL_PROMPT_ENV`], `credential.interactive=false` covers a GCM
+/// that ignores the variable, empty `GIT_ASKPASS`/`SSH_ASKPASS` keep any
+/// askpass GUI away (empty wins over `core.askPass`), and stdin is null.
+/// A failure says what it came to (`git_credentials`): a credential
+/// failure is looked into, so its text names the real cause.
+pub(crate) fn git_timed_env(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Result<String, NetworkGitError> {
+    git_run_timed(dir, args, env, timeout)
+        .map_err(|stderr| crate::git_credentials::failure(dir, args, stderr.as_deref(), timeout))
+}
+
+/// [`git_timed_env`] without looking into a failure: git's stderr, or
+/// `None` when it was stopped after `timeout`.
+pub(crate) fn git_run_timed(
+    dir: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Result<String, Option<String>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let mut child = git_command()
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "credential.interactive=false"])
+        .args(args)
+        .envs(NO_CREDENTIAL_PROMPT_ENV)
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| Some(format!("spawn git: {error}")))?;
+    let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            text
+        })
+    };
+    let stdout = reader(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = reader(child.stderr.take().map(|p| Box::new(p) as _));
+    // Awake time: a PC asleep meanwhile does not stop Git on waking.
+    let deadline = crate::awake::AwakeClock::system().deadline(timeout);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if deadline.passed() => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(None);
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(error) => break Err(Some(error.to_string())),
+        }
+    };
+    let (out, err) = (
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
+    );
+    match status? {
+        status if status.success() => Ok(out),
+        _ => Err(Some(err.trim().to_string())),
+    }
+}
+
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     // A landing preview past its deadline starts no more git (`repo_watch`).
     let _running = crate::repo_watch::git_starting(args)?;
-    let out = quiet_command("git")
+    let out = git_command()
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -114,6 +216,21 @@ pub fn rev_parse(repo: &Path, rev: &str) -> Result<String, String> {
     )
     .map(|out| out.trim().to_string())
     .map_err(|_| format!("{rev} does not name a commit"))
+}
+
+/// The tree id of `rev` (`<rev>^{tree}`).
+pub fn tree_of(repo: &Path, rev: &str) -> Result<String, String> {
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{tree}}"),
+        ],
+    )
+    .map(|out| out.trim().to_string())
+    .map_err(|_| format!("{rev} does not name a tree"))
 }
 
 /// Best common ancestor of `a` and `b`.
@@ -364,7 +481,7 @@ pub fn restore_from_head(top: &Path, paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
-    let mut child = quiet_command("git")
+    let mut child = git_command()
         .arg("-C")
         .arg(top)
         .args([
@@ -1273,7 +1390,7 @@ fn is_build_cache(path: &Path, name: &str) -> bool {
         return false;
     };
     // Asked of the repo the folder is in, whatever the nesting.
-    let ignored = quiet_command("git")
+    let ignored = git_command()
         .arg("-C")
         .arg(parent)
         .args(["check-ignore", "-q", "--", name])
@@ -1461,6 +1578,12 @@ pub fn remove_tree_link_safe(repo: &Path, path: &Path) -> Result<(), String> {
     let result = remove_entry_link_safe(path, true);
     prune(repo);
     result
+}
+
+/// Remove a folder that is no checkout (the warm build's cache) the same
+/// link-safe way.
+pub fn remove_folder_link_safe(path: &Path) -> Result<(), String> {
+    remove_entry_link_safe(path, true)
 }
 
 /// Remove a multi-repo mirror at `root` (a plan root or an isolated
@@ -2619,4 +2742,22 @@ linked.txt
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+/// `text` with the user and password of every URL in it cut.
+pub(crate) fn without_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c == '\'' || c == '"' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..end];
+        out.push_str(authority.rsplit('@').next().unwrap_or(authority));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
 }

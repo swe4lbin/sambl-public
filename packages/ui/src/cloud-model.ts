@@ -1,5 +1,5 @@
 import { parseTime } from './plan-status';
-import type { Brief, CloudAttempt, CloudWorkers, StageAttempt, WorkspaceCloudWorkers } from './wire/snapshot';
+import type { Brief, CloudAttempt, CloudChecksState, CloudSessionCheck, CloudSessionChecks, CloudWorkers, StageAttempt, WorkspaceCloudWorkers } from './wire/snapshot';
 
 /*
  * Cloud workers in the UI (docs/adr/009-cloud-workers.md): whether a
@@ -20,25 +20,36 @@ export function cloudWorkersOn(global: CloudWorkers | undefined, own: WorkspaceC
   return own?.enabled ?? global?.enabled ?? false;
 }
 
+/** The daemon's `cloud_mailbox::REPO_APPROVED`: the action of a repo approval brief once the user allowed `add_repo` on claude.ai. */
+export const REPO_APPROVED = 'approved-on-claude';
+/** The daemon's `BRIEF_ACTION_RUN_LOCALLY`. */
+export const RUN_LOCALLY = 'run-locally';
+
 /** What a cloud attempt is doing, as one word for the card's state line. */
-export type CloudState = 'pushed' | 'starting' | 'running' | 'asking' | 'landing' | 'checking' | 'returned' | 'held' | 'done' | 'failed' | 'cancelled';
+export type CloudState = 'pushed' | 'starting' | 'running' | 'approval' | 'asking' | 'landing' | 'checking' | 'returned' | 'checks-failed' | 'held' | 'done' | 'failed' | 'cancelled';
 
 export const CLOUD_STATE_LABEL: Record<CloudState, string> = {
   pushed: 'Pushed, waiting to start',
   starting: 'Starting the cloud session',
   running: 'Running in the cloud',
+  approval: 'Waiting for your approval on claude.ai',
   asking: 'Asked a question, waiting for the answer',
   landing: 'Done; landing its result on the plan branch',
   checking: 'Landed; the intake check runs here',
   returned: 'Sent back to the session for another round',
+  'checks-failed': 'Its own checks failed; nothing landed, waiting for you',
   held: 'Start held by a usage limit',
   done: 'Done',
   failed: 'Failed',
   cancelled: 'Cancelled',
 };
 
-/** The state of a cloud attempt; `asking` when an open question of it waits. */
-export function cloudState(attempt: Pick<StageAttempt, 'status'> & { cloud?: CloudAttempt | null }, asking = false): CloudState {
+/**
+ * The state of a cloud attempt; `asking` when an open question of it waits,
+ * `approval` while its session waits for the user to allow `add_repo` on
+ * claude.ai (an open repo approval brief).
+ */
+export function cloudState(attempt: Pick<StageAttempt, 'status'> & { cloud?: CloudAttempt | null }, asking = false, approval = false): CloudState {
   const cloud = attempt.cloud;
   if (attempt.status === 'succeeded') return 'done';
   if (attempt.status === 'failed') return 'failed';
@@ -48,6 +59,8 @@ export function cloudState(attempt: Pick<StageAttempt, 'status'> & { cloud?: Clo
   if (attempt.status === 'created') return cloud.start_begun_at ? 'starting' : 'pushed';
   if (cloud.intake?.phase === 'landing') return 'landing';
   if (cloud.intake?.phase === 'checking') return 'checking';
+  if (cloud.intake?.phase === 'checks-failed') return 'checks-failed';
+  if (approval) return 'approval';
   if (asking) return 'asking';
   if (cloud.intake?.phase === 'returned') return 'returned';
   return 'running';
@@ -59,11 +72,72 @@ export function cloudBranches(cloud: CloudAttempt): string[] {
   return all.filter((branch, index) => branch && all.indexOf(branch) === index);
 }
 
-/** A branch's page on GitHub, for an `https://github.com/<owner>/<repo>(.git)` origin; else none. */
-export function githubBranchUrl(origin: string, branch: string): string | undefined {
+/** One repo's branches of a cloud attempt, for the card and its "delete them" list. */
+export interface CloudRepoBranches {
+  /** The repo, relative to the plan root ("" = a single-repo workspace's root). */
+  repo: string;
+  origin: string;
+  /** The repo the session started in and reports through (its status branch lives there). */
+  primary: boolean;
+  /** `sambl/cloud/*` branches in push order. */
+  branches: string[];
+  /** `claude/*` branches a session's harness pushed during the attempt (never landed). */
+  stray: string[];
+}
+
+/**
+ * Every repo's branches of a cloud attempt. A single-repo attempt is one
+ * entry. In a multi-repo one each repo has the brief branch, its
+ * `-result` unless the intake found it unchanged, its own conflict
+ * rebases, and only the primary (the first) the `-status` branch.
+ */
+export function cloudRepoBranches(cloud: CloudAttempt): CloudRepoBranches[] {
+  const repos = cloud.repos ?? [];
+  if (repos.length === 0) {
+    return [{ repo: cloud.repo ?? '', origin: cloud.origin, primary: true, branches: cloudBranches(cloud), stray: cloud.stray_branches ?? [] }];
+  }
+  return repos.map((entry, index) => {
+    const primary = index === 0;
+    const unchanged = !!cloud.intake && !entry.result_commit;
+    const all = [cloud.branch, ...(unchanged ? [] : [cloud.result_branch]), ...(primary ? [cloud.status_branch] : []), ...(entry.rebases ?? []).map((rebase) => rebase.branch)];
+    return {
+      repo: entry.repo,
+      origin: entry.origin,
+      primary,
+      branches: all.filter((branch, at) => branch && all.indexOf(branch) === at),
+      stray: entry.stray_branches ?? [],
+    };
+  });
+}
+
+/** `https://github.com/<owner>/<repo>` of a GitHub origin (https or ssh); else none. */
+function githubRepoUrl(origin: string): string | undefined {
   const match = /^https:\/\/(?:www\.)?github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(origin.trim())
     ?? /^(?:ssh:\/\/)?git@github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?\/?$/i.exec(origin.trim());
-  return match ? `https://github.com/${match[1]}/${match[2]}/tree/${branch.split('/').map(encodeURIComponent).join('/')}` : undefined;
+  return match ? `https://github.com/${match[1]}/${match[2]}` : undefined;
+}
+
+const urlPath = (path: string) => path.split('/').map(encodeURIComponent).join('/');
+
+/** A branch's page on GitHub, for an `https://github.com/<owner>/<repo>(.git)` origin; else none. */
+export function githubBranchUrl(origin: string, branch: string): string | undefined {
+  const repo = githubRepoUrl(origin);
+  return repo ? `${repo}/tree/${urlPath(branch)}` : undefined;
+}
+
+/** Whether `brief` is the daemon's repo approval brief: a multi-repo session waits for `add_repo` approvals on claude.ai. */
+export function isRepoApproval(brief: Brief): boolean {
+  return brief.from === 'daemon' && brief.kind === 'approval' && (brief.actions ?? []).some((action) => action.id === REPO_APPROVED);
+}
+
+/** The open repo approval brief of this attempt, if its session waits for one. */
+export function repoApprovalOf(briefs: readonly Brief[], attemptId: string): Brief | undefined {
+  return briefs.find((brief) => brief.status === 'open' && brief.attempt_id === attemptId && isRepoApproval(brief));
+}
+
+/** The repos a multi-repo session attaches with `add_repo` (all but the primary), by their path in the workspace. */
+export function attachedRepos(cloud: CloudAttempt): string[] {
+  return (cloud.repos ?? []).slice(1).map((entry) => entry.repo);
 }
 
 /** Whether an open question of this attempt waits (a brief it asked, not yet answered). */
@@ -73,7 +147,7 @@ export function attemptAsking(briefs: readonly Brief[], attemptId: string): bool
 
 /** Where a workspace's push approval stands. */
 export type PushApproval =
-  | { state: 'approved'; origin: string; at?: number }
+  | { state: 'approved'; origin: string; origins: string[]; at?: number }
   | { state: 'waiting'; briefId: string }
   | { state: 'declined'; briefId: string; at?: number }
   | { state: 'not-asked' };
@@ -90,7 +164,12 @@ function approvalOf(brief: Brief, workspaceId: string): boolean {
  * "Ask again"), or not asked yet.
  */
 export function pushApproval(workspaceId: string, own: WorkspaceCloudWorkers | undefined, briefs: readonly Brief[]): PushApproval {
-  if (own?.push_approved) return { state: 'approved', origin: own.push_approved.origin, at: parseTime(own.push_approved.approved_at) };
+  if (own?.push_approved) {
+    const { origin, origins = [] } = own.push_approved;
+    // `origins` lists every approved origin; an older record has `origin` alone.
+    const all = origins.includes(origin) ? origins : [origin, ...origins];
+    return { state: 'approved', origin, origins: all, at: parseTime(own.push_approved.approved_at) };
+  }
   const mine = briefs.filter((brief) => approvalOf(brief, workspaceId));
   const open = mine.find((brief) => brief.status === 'open');
   if (open) return { state: 'waiting', briefId: open.id };
@@ -108,4 +187,31 @@ export function pushApproval(workspaceId: string, own: WorkspaceCloudWorkers | u
 export function parseDenyPaths(text: string): string[] {
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   return lines.filter((line, index) => lines.indexOf(line) === index);
+}
+
+/** How the card words the session's own checks: self-reported, never the trusted gate. */
+export const SESSION_CHECKS_LABEL: Record<CloudChecksState, string> = {
+  passed: 'passed',
+  failed: 'failed',
+  'not-run': 'not run',
+};
+
+/** One command of the session's own checks as a line: passed, failed (exit), or not run, and how long. */
+export function sessionCheckLine(check: CloudSessionCheck): string {
+  const code = check.exit_code;
+  const state = code === 0 ? 'passed' : code === undefined || code === null ? 'not run' : `failed, exit ${code}`;
+  const ms = check.duration_ms ?? undefined;
+  const took = ms === undefined ? '' : ms < 1000 ? `, ${ms} ms` : ms < 120_000 ? `, ${Math.round(ms / 1000)} s` : `, ${Math.round(ms / 60_000)} min`;
+  return `${state}${took}`;
+}
+
+/**
+ * The full log of a session's own checks: its page on GitHub (the `checks.log`
+ * blob of its done commit) for a GitHub origin; else none (the report says how
+ * to show it from the workspace repo).
+ */
+export function sessionChecksLogUrl(origin: string, checks: Pick<CloudSessionChecks, 'commit' | 'log'>): string | undefined {
+  if (!checks.commit || !checks.log) return undefined;
+  const repo = githubRepoUrl(origin);
+  return repo ? `${repo}/blob/${checks.commit}/${urlPath(checks.log)}` : undefined;
 }

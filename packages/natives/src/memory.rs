@@ -15,11 +15,109 @@
 //! A reopened job cannot get a new completion port (Windows takes one per
 //! job for good, and the old one dies unread with the old daemon), which is
 //! why the watched job nests inside it.
+//! A pane job can get a heavy tier ([`MemoryWatch::heavy_job`]): the watch
+//! moves every process of the pane that [`classify`] calls heavy (builds,
+//! test runners, node) into a new job of the tier as it joins, so heavy
+//! work gets a lower cap than the agent CLI and its shells
+//! (docs/daemon-ops.md, "Commit floor").
 //! Unix: not capped (a cgroup is not reliably available to a user daemon);
 //! jobs exist so callers need no platform `if`, and never report a hit.
 
 use super::NativeError;
 use std::sync::{Arc, Mutex};
+
+/// Which memory tier a process of a pane tree belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    /// The agent CLI, its shells and small tools, and `sambl`: they may
+    /// use commit down to the daemon floor.
+    Agent,
+    /// Everything else (cargo, rustc, node, npm, docker, python, ...):
+    /// limited to the commit above the heavy floor.
+    Heavy,
+}
+
+/// Images (file stems, lower case) that stay in the agent tier anywhere in
+/// a pane tree: agent CLIs, shells, consoles and small tools they run
+/// directly, and the `sambl` CLI. A `git-*` helper counts as `git`.
+pub const LIGHT_IMAGES: &[&str] = &[
+    "claude",
+    "omp",
+    "codex",
+    "sambl",
+    "bash",
+    "sh",
+    "dash",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "conhost",
+    "openconsole",
+    "git",
+    "ssh",
+    "ssh-agent",
+    "tasklist",
+    "taskkill",
+    "where",
+    "reg",
+    "whoami",
+    "hostname",
+    "findstr",
+    "timeout",
+    "cygpath",
+    "uname",
+    "env",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "sed",
+    "awk",
+    "gawk",
+    "find",
+    "sort",
+    "wc",
+    "tr",
+    "cut",
+    "tee",
+    "xargs",
+    "dirname",
+    "basename",
+    "mkdir",
+    "rm",
+    "cp",
+    "mv",
+    "date",
+    "sleep",
+    "diff",
+    "less",
+];
+
+/// The tier of a process with executable `image` (`node.exe`, `bash`): the
+/// pane's root process (the agent CLI itself) and [`LIGHT_IMAGES`] are
+/// [`Tier::Agent`], everything else [`Tier::Heavy`]. Case-insensitive.
+pub fn classify(image: &str, is_pane_root: bool) -> Tier {
+    if is_pane_root {
+        return Tier::Agent;
+    }
+    let name = image.rsplit(['\\', '/']).next().unwrap_or(image);
+    let stem = match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => stem,
+        _ => name,
+    };
+    let stem = stem.to_ascii_lowercase();
+    let light = LIGHT_IMAGES.contains(&stem.as_str())
+        || stem
+            .strip_prefix("git-")
+            .is_some_and(|helper| !helper.is_empty());
+    if light {
+        Tier::Agent
+    } else {
+        Tier::Heavy
+    }
+}
 
 /// Physical memory and commit of the machine, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +176,105 @@ pub fn memory_status() -> Option<MemoryStatus> {
             ram_free: status.ullAvailPhys,
         })
     }
+}
+
+/// A process and what it commits (private bytes), for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessCommit {
+    pub pid: u32,
+    /// Executable file name, e.g. `msedgewebview2.exe`.
+    pub image: String,
+    pub commit: u64,
+}
+
+/// The processes committing the most, largest first, at most `count`,
+/// leaving out those `skip` names (and any that cannot be opened). Reads
+/// every process once: for a brief now and then, never per poll.
+#[cfg(windows)]
+pub fn biggest_processes(count: usize, skip: impl Fn(u32) -> bool) -> Vec<ProcessCommit> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{FALSE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut found = Vec::new();
+    // SAFETY: the snapshot and process handles are owned and closed on
+    // return; the entry and counters are plain data with their sizes set.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let snap = OwnedHandle::from_raw_handle(snap as _);
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(raw(&snap), &mut entry) != 0;
+        while more {
+            let pid = entry.th32ProcessID;
+            if pid != 0 && !skip(pid) {
+                let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if !process.is_null() {
+                    let process = OwnedHandle::from_raw_handle(process as _);
+                    let mut counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+                    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                    if K32GetProcessMemoryInfo(
+                        raw(&process),
+                        &mut counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
+                        counters.cb,
+                    ) != 0
+                    {
+                        let len = entry
+                            .szExeFile
+                            .iter()
+                            .position(|c| *c == 0)
+                            .unwrap_or(entry.szExeFile.len());
+                        found.push(ProcessCommit {
+                            pid,
+                            image: String::from_utf16_lossy(&entry.szExeFile[..len]),
+                            commit: counters.PrivateUsage as u64,
+                        });
+                    }
+                }
+            }
+            more = Process32NextW(raw(&snap), &mut entry) != 0;
+        }
+    }
+    found.sort_by_key(|process| std::cmp::Reverse(process.commit));
+    found.truncate(count);
+    found
+}
+
+#[cfg(unix)]
+pub fn biggest_processes(_count: usize, _skip: impl Fn(u32) -> bool) -> Vec<ProcessCommit> {
+    Vec::new()
+}
+
+/// The kernel's paged pool in bytes (a driver leaking it takes commit
+/// only a restart of Windows gives back); `None` off Windows.
+#[cfg(windows)]
+pub fn kernel_paged_pool() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
+    };
+    // SAFETY: plain-data out-parameter with its size set.
+    unsafe {
+        let mut info: PERFORMANCE_INFORMATION = std::mem::zeroed();
+        info.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+        if K32GetPerformanceInfo(&mut info, info.cb) == 0 {
+            return None;
+        }
+        Some(info.KernelPaged as u64 * info.PageSize as u64)
+    }
+}
+
+#[cfg(unix)]
+pub fn kernel_paged_pool() -> Option<u64> {
+    None
 }
 
 /// Free pages on macOS (`vm.page_free_count`), which has no sysconf for them.
@@ -176,14 +373,24 @@ struct Shared {
     port: std::os::windows::io::OwnedHandle,
     hits: Mutex<Vec<LimitHit>>,
     /// The handles of this watch's live jobs (as `usize`), by key, for
-    /// `LimitHit::within`. A job leaves before its handle closes.
+    /// `LimitHit::within`; the jobs of a [`HeavyJob`] share its key. A job
+    /// leaves before its handle closes.
     #[cfg(windows)]
-    jobs: Mutex<std::collections::HashMap<u64, usize>>,
+    jobs: Mutex<std::collections::HashMap<u64, Vec<usize>>>,
     /// The outer job handle (as `usize`) of each nested job, by key: every
     /// process joining it gets a handle to the outer job
     /// ([`MemoryWatch::nested_job`]). Leaves with its job, as `jobs`.
     #[cfg(windows)]
     keep: Mutex<std::collections::HashMap<u64, usize>>,
+    /// Heavy jobs by the key of the pane job whose heavy processes move
+    /// into them ([`MemoryWatch::heavy_job`]). Leaves with its heavy job.
+    /// Lock order: `heavy`, then a group's `jobs`, then `jobs`.
+    #[cfg(windows)]
+    heavy: Mutex<std::collections::HashMap<u64, HeavyRoute>>,
+    /// Panes (by pane job key) whose heavy process could not be moved
+    /// into their heavy job, with the error: one each, the first.
+    #[cfg(windows)]
+    heavy_failures: Mutex<Vec<(u64, String)>>,
     /// The last flush the watch thread reached (`MemoryJob::settle`) and
     /// the last one asked for.
     #[cfg(windows)]
@@ -193,6 +400,57 @@ struct Shared {
     /// Test seam: while true, the watch thread waits before reading a hit.
     #[cfg(all(windows, test))]
     held: (Mutex<bool>, std::sync::Condvar),
+    /// Test seam: while true, the watch thread waits before it moves a
+    /// heavy process.
+    #[cfg(all(windows, test))]
+    moves_held: (Mutex<bool>, std::sync::Condvar),
+}
+
+/// Where a pane job's heavy processes go.
+#[cfg(windows)]
+struct HeavyRoute {
+    group: Arc<HeavyGroup>,
+    /// The pane's root process: the first to join the pane job (it joins
+    /// suspended, before anything it starts).
+    root: Option<u32>,
+    /// A move failed already (reported once).
+    failed: bool,
+}
+
+/// The jobs of one pane's heavy processes ([`HeavyJob`]): one per heavy
+/// process that started outside them, each made empty when it is moved in.
+#[cfg(windows)]
+struct HeavyGroup {
+    key: u64,
+    /// The cap of the next job made (0 = none), as of the last
+    /// [`HeavyJob::set_limit`] ([`tier_caps`]). Changes under the `jobs` lock.
+    next: std::sync::atomic::AtomicU64,
+    /// The live jobs; one that ran empty goes when the next one is made or
+    /// the group is sized.
+    jobs: Mutex<Vec<MemoryJob>>,
+}
+
+/// A heavy job's cap never goes below this (nor below what it commits),
+/// so small tools still start when nothing is left above the heavy floor;
+/// also the least a job of a pane's heavy tier gets ([`tier_caps`]).
+pub const MIN_HEAVY_LIMIT: u64 = 64 << 20;
+
+/// Caps for the jobs of a pane's heavy tier capped at `limit` bytes (0 =
+/// none) whose jobs commit `used` now, in that order, and the cap of the
+/// next job made: each may grow by what the tier has left below `limit`,
+/// and gets at least [`MIN_HEAVY_LIMIT`]. Jobs growing at once can go past
+/// `limit` together until the next sizing, as idle heavy jobs can
+/// (`heavy_limits` in the daemon).
+pub fn tier_caps(limit: u64, used: &[u64]) -> (Vec<u64>, u64) {
+    if limit == 0 {
+        return (vec![0; used.len()], 0);
+    }
+    let room = limit.saturating_sub(used.iter().sum());
+    let caps = used
+        .iter()
+        .map(|used| used.saturating_add(room).max(MIN_HEAVY_LIMIT))
+        .collect();
+    (caps, room.max(MIN_HEAVY_LIMIT))
 }
 
 /// Completion key that stops the watch thread.
@@ -222,10 +480,14 @@ impl MemoryWatch {
             hits: Mutex::new(Vec::new()),
             jobs: Mutex::new(std::collections::HashMap::new()),
             keep: Mutex::new(std::collections::HashMap::new()),
+            heavy: Mutex::new(std::collections::HashMap::new()),
+            heavy_failures: Mutex::new(Vec::new()),
             flushed: Default::default(),
             flushes: Default::default(),
             #[cfg(test)]
             held: Default::default(),
+            #[cfg(test)]
+            moves_held: Default::default(),
         });
         std::thread::Builder::new()
             .name("sambl-memory-watch".into())
@@ -250,42 +512,7 @@ impl MemoryWatch {
     /// bytes of commit (0 = no cap).
     #[cfg(windows)]
     pub fn job(&self, key: u64, limit: u64) -> Result<MemoryJob, NativeError> {
-        use std::os::windows::io::{FromRawHandle, OwnedHandle};
-        use windows_sys::Win32::System::JobObjects::{
-            CreateJobObjectW, JobObjectAssociateCompletionPortInformation, SetInformationJobObject,
-            JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
-        };
-        // SAFETY: anonymous job creation, then plain-data info on it.
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return Err(io_err("CreateJobObjectW"));
-            }
-            let job = MemoryJob {
-                job: OwnedHandle::from_raw_handle(job as _),
-                key,
-                watch: Arc::downgrade(&self.shared),
-                outer: None,
-            };
-            if let Ok(mut jobs) = self.shared.jobs.lock() {
-                jobs.insert(key, raw(&job.job) as usize);
-            }
-            let port = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-                CompletionKey: key as usize as *mut _,
-                CompletionPort: raw(&self.shared.port),
-            };
-            if SetInformationJobObject(
-                raw(&job.job),
-                JobObjectAssociateCompletionPortInformation,
-                &port as *const _ as *const _,
-                std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
-            ) == 0
-            {
-                return Err(io_err("SetInformationJobObject(completion port)"));
-            }
-            job.set_limit(limit)?;
-            Ok(job)
-        }
+        new_job(&self.shared, key, limit)
     }
 
     #[cfg(unix)]
@@ -317,11 +544,86 @@ impl MemoryWatch {
         Ok(job)
     }
 
+    /// The heavy tier of `pane` (a job of this watch), capped at `limit`
+    /// bytes of commit (0 = no cap): from now on every process joining
+    /// `pane` that [`classify`] calls [`Tier::Heavy`] is moved, as it
+    /// joins, into a new empty job of its own, and its children start in
+    /// it ([`HeavyJob`]). Windows nests that job inside the job the process
+    /// sits in, so the pane's cap and the budget still count it, also when
+    /// the process made a job of its own first (cargo does). A move that
+    /// fails leaves that process in the agent tier and is reported once
+    /// per pane ([`Self::take_heavy_failures`]). Off Windows only a cap.
+    pub fn heavy_job(
+        &self,
+        key: u64,
+        limit: u64,
+        pane: &MemoryJob,
+    ) -> Result<HeavyJob, NativeError> {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::AtomicU64;
+            let group = Arc::new(HeavyGroup {
+                key,
+                next: AtomicU64::new(tier_caps(limit, &[]).1),
+                jobs: Mutex::new(Vec::new()),
+            });
+            if let Ok(mut heavy) = self.shared.heavy.lock() {
+                heavy.insert(
+                    pane.key,
+                    HeavyRoute {
+                        group: Arc::clone(&group),
+                        root: None,
+                        failed: false,
+                    },
+                );
+            }
+            Ok(HeavyJob {
+                group,
+                pane: pane.key,
+                watch: Arc::downgrade(&self.shared),
+            })
+        }
+        #[cfg(unix)]
+        {
+            let _ = pane;
+            Ok(HeavyJob {
+                key,
+                limit: std::sync::atomic::AtomicU64::new(limit),
+            })
+        }
+    }
+
+    /// Panes (by pane job key) a heavy process of which could not be
+    /// moved into their heavy job since the last call, with the error;
+    /// each pane at most once.
+    pub fn take_heavy_failures(&self) -> Vec<(u64, String)> {
+        #[cfg(windows)]
+        {
+            self.shared
+                .heavy_failures
+                .lock()
+                .map(|mut failures| std::mem::take(&mut *failures))
+                .unwrap_or_default()
+        }
+        #[cfg(unix)]
+        Vec::new()
+    }
+
     /// Test seam: make the watch thread wait (`true`) before it reads the
     /// next hit, as a thread starved on a busy machine would, until `false`.
     #[cfg(all(windows, test))]
     pub(crate) fn hold_hits(&self, hold: bool) {
         let (held, release) = &self.shared.held;
+        *held.lock().unwrap() = hold;
+        release.notify_all();
+    }
+
+    /// Test seam: make the watch thread wait (`true`) before it moves the
+    /// next heavy process, as a thread starved on a busy machine would,
+    /// until `false`.
+    #[cfg(all(windows, test))]
+    pub(crate) fn hold_moves(&self, hold: bool) {
+        let (held, release) = &self.shared.moves_held;
         *held.lock().unwrap() = hold;
         release.notify_all();
     }
@@ -345,6 +647,48 @@ impl Drop for MemoryWatch {
         unsafe {
             PostQueuedCompletionStatus(raw(&self.shared.port), 0, STOP_KEY, std::ptr::null())
         };
+    }
+}
+
+/// A new job of `shared`'s watch reporting as `key`, capped at `limit`
+/// bytes of commit (0 = no cap) ([`MemoryWatch::job`]).
+#[cfg(windows)]
+fn new_job(shared: &Arc<Shared>, key: u64, limit: u64) -> Result<MemoryJob, NativeError> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectAssociateCompletionPortInformation, SetInformationJobObject,
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    };
+    // SAFETY: anonymous job creation, then plain-data info on it.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err(io_err("CreateJobObjectW"));
+        }
+        let job = MemoryJob {
+            job: OwnedHandle::from_raw_handle(job as _),
+            key,
+            watch: Arc::downgrade(shared),
+            outer: None,
+        };
+        if let Ok(mut jobs) = shared.jobs.lock() {
+            jobs.entry(key).or_default().push(raw(&job.job) as usize);
+        }
+        let port = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: key as usize as *mut _,
+            CompletionPort: raw(&shared.port),
+        };
+        if SetInformationJobObject(
+            raw(&job.job),
+            JobObjectAssociateCompletionPortInformation,
+            &port as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+        ) == 0
+        {
+            return Err(io_err("SetInformationJobObject(completion port)"));
+        }
+        job.set_limit(limit)?;
+        Ok(job)
     }
 }
 
@@ -387,7 +731,7 @@ struct Member {
 }
 
 #[cfg(windows)]
-fn watch(shared: &Shared) {
+fn watch(shared: &Arc<Shared>) {
     use windows_sys::Win32::Foundation::{GetLastError, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -437,7 +781,16 @@ fn watch(shared: &Shared) {
         let pid = overlapped as usize as u32;
         let key = key as u64;
         match message {
-            MSG_NEW_PROCESS => join(shared, &mut members, key, pid),
+            MSG_NEW_PROCESS => {
+                join(shared, &mut members, key, pid);
+                #[cfg(test)]
+                {
+                    let (held, release) = &shared.moves_held;
+                    let held = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    drop(release.wait_while(held, |held| *held));
+                }
+                route_heavy(shared, &members, key, pid);
+            }
             MSG_EXIT_PROCESS | MSG_ABNORMAL_EXIT_PROCESS => {
                 if let Some(member) = members.get_mut(&pid) {
                     member.keys.retain(|joined| *joined != key);
@@ -491,7 +844,6 @@ fn watch(shared: &Shared) {
 /// Process `pid` joined job `key`: hold it open while it is in any job.
 #[cfg(windows)]
 fn join(shared: &Shared, members: &mut std::collections::HashMap<u32, Member>, key: u64, pid: u32) {
-    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     // A member's id cannot be reused while it is held open.
     if let Some(member) = members.get_mut(&pid) {
         if !member.keys.contains(&key) {
@@ -507,11 +859,12 @@ fn join(shared: &Shared, members: &mut std::collections::HashMap<u32, Member>, k
     };
     // A late message may name an id already reused by a stranger.
     let inside = shared.jobs.lock().ok().is_some_and(|jobs| {
-        jobs.get(&key).is_some_and(|job| {
-            let mut inside = 0;
-            // SAFETY: the job handle stays open while the registry lock is
+        jobs.get(&key).is_some_and(|handles| {
+            // SAFETY: the job handles stay open while the registry lock is
             // held; the process handle is owned.
-            unsafe { IsProcessInJob(raw(&process), *job as _, &mut inside) != 0 && inside != 0 }
+            handles
+                .iter()
+                .any(|job| unsafe { in_job(&process, *job as _) })
         })
     });
     if inside {
@@ -527,6 +880,91 @@ fn join(shared: &Shared, members: &mut std::collections::HashMap<u32, Member>, k
             },
         );
     }
+}
+
+/// Process `pid` joined job `key`: when `key` is a pane job with a heavy
+/// tier and the process is heavy ([`classify`]), move it into a new job of
+/// that tier ([`HeavyGroup::take_in`]). A process that already exited (no
+/// member), or already sits in one of the tier's jobs (a heavy process's
+/// child), is left alone.
+#[cfg(windows)]
+fn route_heavy(
+    shared: &Arc<Shared>,
+    members: &std::collections::HashMap<u32, Member>,
+    key: u64,
+    pid: u32,
+) {
+    let Ok(mut routes) = shared.heavy.lock() else {
+        return;
+    };
+    let Some(route) = routes.get_mut(&key) else {
+        return;
+    };
+    let root = *route.root.get_or_insert(pid);
+    let Some(member) = members.get(&pid) else {
+        return;
+    };
+    if classify(&member.image, pid == root) == Tier::Agent {
+        return;
+    }
+    if let Err(error) = route.group.take_in(shared, &member.process, pid) {
+        if !route.failed {
+            route.failed = true;
+            if let Ok(mut failures) = shared.heavy_failures.lock() {
+                failures.push((key, format!("{} (pid {pid}): {error}", member.image)));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl HeavyGroup {
+    /// Move heavy process `pid` (held open as `process`, so `pid` is not
+    /// reused) into a new, empty job of the group, unless it sits in one of
+    /// the group's jobs already.
+    ///
+    /// A new job each time, because Windows nests an empty job inside the
+    /// innermost job of the first process assigned to it, for good. cargo
+    /// puts itself in a job of its own early in `main`. When it got there
+    /// before the watch, one shared heavy job nested inside cargo's job,
+    /// and the pane's later heavy processes moved into cargo's job with it;
+    /// when the shared job held a process already, cargo could not be moved
+    /// at all (access denied). Both seen on Windows 11, 2026-12-05.
+    fn take_in(
+        &self,
+        shared: &Arc<Shared>,
+        process: &std::os::windows::io::OwnedHandle,
+        pid: u32,
+    ) -> Result<(), NativeError> {
+        use std::sync::atomic::Ordering;
+        let mut jobs = self.jobs()?;
+        // SAFETY: the jobs own their handles; `process` is owned.
+        if jobs
+            .iter()
+            .any(|job| unsafe { in_job(process, raw(&job.job)) })
+        {
+            return Ok(());
+        }
+        jobs.retain(|job| job.processes().map_or(true, |count| count > 0));
+        let job = new_job(shared, self.key, self.next.load(Ordering::Relaxed))?;
+        job.adopt(pid)?;
+        jobs.push(job);
+        Ok(())
+    }
+}
+
+/// Whether `process` is in `job` or a job nested inside it.
+///
+/// # Safety
+/// `job` must be an open job handle.
+#[cfg(windows)]
+unsafe fn in_job(
+    process: &std::os::windows::io::OwnedHandle,
+    job: windows_sys::Win32::Foundation::HANDLE,
+) -> bool {
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    let mut inside = 0;
+    IsProcessInJob(raw(process), job, &mut inside) != 0 && inside != 0
 }
 
 /// Give process `pid`, which joined job `key`, a query-only handle to the
@@ -607,7 +1045,6 @@ fn jobs_holding(
     hit_key: u64,
     process: &std::os::windows::io::OwnedHandle,
 ) -> Vec<u64> {
-    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     let Ok(jobs) = shared.jobs.lock() else {
         return Vec::new();
     };
@@ -616,9 +1053,10 @@ fn jobs_holding(
     let mut within: Vec<u64> = jobs
         .iter()
         .filter(|(key, _)| **key != hit_key)
-        .filter(|(_, job)| unsafe {
-            let mut inside = 0;
-            IsProcessInJob(raw(process), **job as _, &mut inside) != 0 && inside != 0
+        .filter(|(_, handles)| {
+            handles
+                .iter()
+                .any(|job| unsafe { in_job(process, *job as _) })
         })
         .map(|(key, _)| *key)
         .collect();
@@ -691,10 +1129,14 @@ impl Drop for MemoryJob {
         // Leave the registry before the handle closes (after this runs).
         if let Some(shared) = self.watch.upgrade() {
             if let Ok(mut jobs) = shared.jobs.lock() {
-                if jobs.get(&self.key) == Some(&(raw(&self.job) as usize)) {
-                    jobs.remove(&self.key);
-                    if let Ok(mut keep) = shared.keep.lock() {
-                        keep.remove(&self.key);
+                let own = raw(&self.job) as usize;
+                if let Some(handles) = jobs.get_mut(&self.key) {
+                    handles.retain(|job| *job != own);
+                    if handles.is_empty() {
+                        jobs.remove(&self.key);
+                        if let Ok(mut keep) = shared.keep.lock() {
+                            keep.remove(&self.key);
+                        }
                     }
                 }
             }
@@ -1060,10 +1502,191 @@ impl MemoryJob {
     }
 }
 
+/// One pane's heavy tier ([`MemoryWatch::heavy_job`]): the jobs its heavy
+/// processes were moved into, one per heavy process that started outside
+/// them, all reporting as [`Self::key`] and capped together
+/// ([`Self::set_limit`]). Dropping it stops the moves; the processes run
+/// on in their jobs.
+pub struct HeavyJob {
+    #[cfg(windows)]
+    group: Arc<HeavyGroup>,
+    /// The pane job's key: the route this tier leaves on drop.
+    #[cfg(windows)]
+    pane: u64,
+    #[cfg(windows)]
+    watch: std::sync::Weak<Shared>,
+    #[cfg(unix)]
+    key: u64,
+    #[cfg(unix)]
+    limit: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+impl HeavyJob {
+    pub fn key(&self) -> u64 {
+        self.group.key
+    }
+
+    /// Cap the tier at `limit` bytes of commit (0 = no cap), split between
+    /// its jobs and the next one made by [`tier_caps`]. Jobs that ran empty
+    /// go.
+    pub fn set_limit(&self, limit: u64) -> Result<(), NativeError> {
+        use std::sync::atomic::Ordering;
+        let mut jobs = self.group.jobs()?;
+        jobs.retain(|job| job.processes().map_or(true, |count| count > 0));
+        let used: Vec<u64> = jobs.iter().map(|job| job.commit().unwrap_or(0)).collect();
+        let (caps, next) = tier_caps(limit, &used);
+        self.group.next.store(next, Ordering::Relaxed);
+        let mut result = Ok(());
+        for (job, cap) in jobs.iter().zip(caps) {
+            if job.memory().is_ok_and(|memory| memory.limit == cap) {
+                continue;
+            }
+            if let Err(error) = job.set_limit(cap) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+
+    /// Memory the tier's processes have committed right now, in bytes.
+    pub fn commit(&self) -> Result<u64, NativeError> {
+        self.group.jobs()?.iter().map(MemoryJob::commit).sum()
+    }
+
+    /// The cap a heavy process of the tier runs under (the largest of its
+    /// jobs' caps; with no job, the next job's) and the largest peaks.
+    pub fn memory(&self) -> Result<JobMemory, NativeError> {
+        use std::sync::atomic::Ordering;
+        let jobs = self.group.jobs()?;
+        if jobs.is_empty() {
+            return Ok(JobMemory {
+                limit: self.group.next.load(Ordering::Relaxed),
+                ..JobMemory::default()
+            });
+        }
+        let mut most = JobMemory::default();
+        for job in jobs.iter() {
+            let memory = job.memory()?;
+            most.limit = most.limit.max(memory.limit);
+            most.peak_job = most.peak_job.max(memory.peak_job);
+            most.peak_process = most.peak_process.max(memory.peak_process);
+        }
+        Ok(most)
+    }
+
+    /// The cap and peaks of the job holding process `pid`, else
+    /// [`Self::memory`].
+    fn memory_of(&self, pid: u32) -> Result<JobMemory, NativeError> {
+        let holder = self
+            .group
+            .jobs()?
+            .iter()
+            .find(|job| job.contains(pid))
+            .map(MemoryJob::memory);
+        holder.unwrap_or_else(|| self.memory())
+    }
+
+    /// How many processes run in the tier now.
+    pub fn processes(&self) -> Result<u32, NativeError> {
+        self.group.jobs()?.iter().map(MemoryJob::processes).sum()
+    }
+
+    /// Whether process `pid` is in one of the tier's jobs.
+    pub fn contains(&self, pid: u32) -> bool {
+        self.group
+            .jobs()
+            .is_ok_and(|jobs| jobs.iter().any(|job| job.contains(pid)))
+    }
+
+    /// How many jobs the tier has now: one per heavy process that started
+    /// outside them, until it runs empty.
+    pub fn jobs(&self) -> usize {
+        self.group.jobs().map_or(0, |jobs| jobs.len())
+    }
+}
+
+#[cfg(windows)]
+impl HeavyGroup {
+    fn jobs(&self) -> Result<std::sync::MutexGuard<'_, Vec<MemoryJob>>, NativeError> {
+        self.jobs
+            .lock()
+            .map_err(|_| NativeError::Io(std::io::Error::other("heavy jobs lock poisoned")))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HeavyJob {
+    fn drop(&mut self) {
+        if let Some(shared) = self.watch.upgrade() {
+            if let Ok(mut heavy) = shared.heavy.lock() {
+                let ours = heavy
+                    .get(&self.pane)
+                    .is_some_and(|route| Arc::ptr_eq(&route.group, &self.group));
+                if ours {
+                    heavy.remove(&self.pane);
+                }
+            }
+        }
+    }
+}
+
+/// Off Windows only the cap is kept: nothing is moved or enforced.
+#[cfg(unix)]
+impl HeavyJob {
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    pub fn set_limit(&self, limit: u64) -> Result<(), NativeError> {
+        self.limit
+            .store(limit, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn commit(&self) -> Result<u64, NativeError> {
+        Ok(0)
+    }
+
+    pub fn memory(&self) -> Result<JobMemory, NativeError> {
+        Ok(JobMemory {
+            limit: self.limit.load(std::sync::atomic::Ordering::Relaxed),
+            ..JobMemory::default()
+        })
+    }
+
+    fn memory_of(&self, _pid: u32) -> Result<JobMemory, NativeError> {
+        self.memory()
+    }
+
+    pub fn processes(&self) -> Result<u32, NativeError> {
+        Ok(0)
+    }
+
+    pub fn contains(&self, _pid: u32) -> bool {
+        false
+    }
+
+    pub fn jobs(&self) -> usize {
+        0
+    }
+}
+
 /// Fill in what the watch thread cannot know: the cap, and a peak when the
 /// process was gone before it could be read.
-pub fn complete_hit(mut hit: LimitHit, job: &MemoryJob) -> LimitHit {
-    if let Ok(memory) = job.memory() {
+pub fn complete_hit(hit: LimitHit, job: &MemoryJob) -> LimitHit {
+    fill_hit(hit, job.memory())
+}
+
+/// [`complete_hit`] for a hit of a heavy tier: the cap of the job that
+/// holds the process, else the tier's.
+pub fn complete_heavy_hit(hit: LimitHit, tier: &HeavyJob) -> LimitHit {
+    let memory = tier.memory_of(hit.pid);
+    fill_hit(hit, memory)
+}
+
+fn fill_hit(mut hit: LimitHit, memory: Result<JobMemory, NativeError>) -> LimitHit {
+    if let Ok(memory) = memory {
         hit.limit = memory.limit;
         if hit.peak_commit == 0 {
             hit.peak_commit = memory.peak_process;
@@ -1090,6 +1713,19 @@ fn io_err(op: &str) -> NativeError {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn the_biggest_processes_come_largest_first_without_the_skipped() {
+        let own = std::process::id();
+        let all = biggest_processes(5, |_| false);
+        assert!(!all.is_empty());
+        assert!(all.windows(2).all(|pair| pair[0].commit >= pair[1].commit));
+        assert!(all.iter().all(|process| !process.image.is_empty()));
+        let without = biggest_processes(usize::MAX, |pid| pid == own);
+        assert!(without.iter().all(|process| process.pid != own));
+        assert!(kernel_paged_pool().is_some_and(|pool| pool > 0));
+    }
+
     #[test]
     fn default_limit_is_half_the_commit_limit_at_most_the_ram() {
         let gib = 1u64 << 30;
@@ -1109,6 +1745,166 @@ mod tests {
         assert_eq!(status(14, 40).default_budget(), 30 * gib);
         assert!(memory_status()
             .is_some_and(|s| s.total_ram > 0 && s.commit_limit > 0 && s.ram_free > 0));
+    }
+
+    #[test]
+    fn the_root_and_light_images_are_agents_everything_else_heavy() {
+        // The pane's root is the agent CLI, whatever its name.
+        assert_eq!(classify("node.exe", true), Tier::Agent);
+        for light in [
+            "claude.exe",
+            "bash.exe",
+            "Bash.EXE",
+            "sambl.exe",
+            "conhost.exe",
+            "OpenConsole.exe",
+            "git.exe",
+            "git-remote-https.exe",
+            r"C:\Program Files\Git\usr\bin\sh.exe",
+            "tasklist",
+            "where.exe",
+        ] {
+            assert_eq!(classify(light, false), Tier::Agent, "{light}");
+        }
+        for heavy in [
+            "cargo.exe",
+            "rustc.exe",
+            "node.exe",
+            "NODE.EXE",
+            "npm",
+            "python3.exe",
+            "docker.exe",
+            "ping.exe",
+            "git-",
+            "bash.cmd",
+            "",
+        ] {
+            assert_eq!(classify(heavy, false), Tier::Heavy, "{heavy}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn heavy_processes_of_a_pane_move_into_its_heavy_job_light_ones_stay() {
+        use std::os::windows::process::CommandExt;
+        use std::time::{Duration, Instant};
+        let watch = MemoryWatch::new().unwrap();
+        let pane = watch.job(21, 0).unwrap();
+        let heavy = watch.heavy_job(22, 0, &pane).unwrap();
+        // The root (a light shell here) starts a light shell, which starts
+        // a heavy ping.
+        let mut root = std::process::Command::new("cmd")
+            .args(["/c", "cmd /c ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(crate::job::CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        pane.adopt(root.id()).unwrap();
+        crate::job::resume(root.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while heavy.processes().unwrap() == 0 {
+            assert!(Instant::now() < deadline, "the ping never moved");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(heavy.processes().unwrap(), 1, "only the ping");
+        assert!(
+            pane.processes().unwrap() >= 3,
+            "the heavy job nests inside the pane"
+        );
+        assert!(!heavy.contains(root.id()));
+        assert!(pane.contains(root.id()));
+        assert!(watch.take_heavy_failures().is_empty());
+        pane.terminate().unwrap();
+        let _ = root.wait();
+    }
+
+    #[test]
+    fn a_heavy_tier_cap_lets_each_job_grow_by_what_the_tier_has_left() {
+        let mib = 1u64 << 20;
+        // No cap: no job is capped, nor the next.
+        assert_eq!(tier_caps(0, &[300 * mib]), (vec![0], 0));
+        // Nothing running: the next job gets the whole cap.
+        assert_eq!(tier_caps(1024 * mib, &[]), (vec![], 1024 * mib));
+        // 1 GiB, 300 + 200 MiB committed: 524 MiB left for each, and for a
+        // job made before the next sizing.
+        assert_eq!(
+            tier_caps(1024 * mib, &[300 * mib, 200 * mib]),
+            (vec![824 * mib, 724 * mib], 524 * mib)
+        );
+        // Past the cap: each keeps what it commits, every job at least the
+        // smallest heavy cap.
+        assert_eq!(
+            tier_caps(64 * mib, &[900 * mib, 10 * mib]),
+            (vec![900 * mib, MIN_HEAVY_LIMIT], MIN_HEAVY_LIMIT)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_heavy_process_in_a_job_of_its_own_does_not_take_the_tier_with_it() {
+        use std::time::{Duration, Instant};
+        let ping = || {
+            std::process::Command::new("ping")
+                .args(["-n", "60", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        let watch = MemoryWatch::new().unwrap();
+        let pane = watch.job(41, 0).unwrap();
+        let tier = watch.heavy_job(42, 0, &pane).unwrap();
+        let mut root = ping();
+        pane.adopt(root.id()).unwrap();
+        // cargo puts itself in a job of its own before the watch gets to it.
+        watch.hold_moves(true);
+        let own = watch.job(43, 0).unwrap();
+        let mut cargo = ping();
+        pane.adopt(cargo.id()).unwrap();
+        own.adopt(cargo.id()).unwrap();
+        watch.hold_moves(false);
+        wait_for("cargo never moved", &|| tier.contains(cargo.id()));
+        // A later heavy process of the pane still moves, into a job beside
+        // cargo's, not into it.
+        let mut later = ping();
+        pane.adopt(later.id()).unwrap();
+        wait_for("the later process never moved", &|| {
+            tier.contains(later.id())
+        });
+        assert_eq!(tier.jobs(), 2);
+        assert!(!own.contains(later.id()), "it stays out of cargo's job");
+        assert!(!tier.contains(root.id()));
+        assert_eq!(tier.processes().unwrap(), 2);
+        assert!(watch.take_heavy_failures().is_empty());
+        // Both run under the tier's cap.
+        tier.set_limit(1 << 30).unwrap();
+        for job in tier.group.jobs().unwrap().iter() {
+            let cap = job.memory().unwrap().limit;
+            assert!((MIN_HEAVY_LIMIT..=1 << 30).contains(&cap), "{cap}");
+        }
+        // cargo ends: its job goes at the next sizing, and the next heavy
+        // process gets a new one with the room left.
+        let _ = cargo.kill();
+        let _ = cargo.wait();
+        wait_for("cargo's job never went", &|| {
+            tier.set_limit(1 << 30).unwrap();
+            tier.jobs() == 1
+        });
+        let mut next = ping();
+        pane.adopt(next.id()).unwrap();
+        wait_for("the next process never moved", &|| tier.contains(next.id()));
+        assert_eq!(tier.jobs(), 2);
+        let cap = tier.memory().unwrap().limit;
+        assert!((MIN_HEAVY_LIMIT..=1 << 30).contains(&cap), "{cap}");
+        pane.terminate().unwrap();
+        for child in [&mut root, &mut later, &mut next] {
+            let _ = child.wait();
+        }
     }
 
     #[cfg(windows)]

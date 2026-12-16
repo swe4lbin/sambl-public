@@ -28,6 +28,10 @@ pub(crate) const INBOX_MAX: u32 = 200;
 pub(crate) const PLAN_CHECKS_MAX: u32 = 10;
 /// Finished checks `/app/checks` lists after the running ones.
 pub(crate) const CHECKS_MAX: u32 = 30;
+/// Most Claude accounts, and plans per account, `/app/plans` carries in
+/// its usage.
+pub(crate) const USAGE_ACCOUNTS_MAX: usize = 8;
+pub(crate) const USAGE_PLANS_MAX: usize = 10;
 
 /// One `/app/` read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,9 +99,15 @@ pub(crate) struct Params {
     pub(crate) with: Option<String>,
 }
 
-/// Daemon state a read needs besides the journal: agents' activity.
+/// Daemon state a read needs besides the journal: agents' activity, the
+/// user's contacts not journaled yet, the Claude usage scanner's views and
+/// the time.
 struct Live {
     activity: HashMap<String, (&'static str, u64)>,
+    contacts: HashMap<String, UserContact>,
+    usage: crate::usage::UsageSource,
+    accounts: crate::claude_setup::AccountsSource,
+    now: u64,
 }
 
 /// What a read needs from the daemon, kept where the remote listener
@@ -106,6 +116,9 @@ struct Live {
 pub(crate) struct OffLock {
     pub(crate) journal: Option<PathBuf>,
     pub(crate) activity: Arc<RwLock<HashMap<String, (&'static str, u64)>>>,
+    pub(crate) contacts: crate::contact::ContactMirror,
+    pub(crate) usage: crate::usage::UsageSource,
+    pub(crate) accounts: crate::claude_setup::AccountsSource,
 }
 
 impl OffLock {
@@ -113,8 +126,18 @@ impl OffLock {
         OffLock {
             journal: daemon.journal_file(),
             activity: daemon.activity_mirror(),
+            contacts: daemon.contact_mirror(),
+            usage: daemon.usage_source(),
+            accounts: daemon.accounts_source(),
         }
     }
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 /// Serve `read` as JSON, or the error and its HTTP status. With `off_lock`
@@ -138,6 +161,14 @@ pub(crate) fn read(
                     .read()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone(),
+                contacts: off_lock
+                    .contacts
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+                usage: off_lock.usage.clone(),
+                accounts: off_lock.accounts.clone(),
+                now: wall_ms(),
             },
         ),
         None => crate::http::lock(daemon, |d| {
@@ -145,6 +176,14 @@ pub(crate) fn read(
                 d.journal_file(),
                 Live {
                     activity: d.activities(),
+                    contacts: d
+                        .contact_mirror()
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                    usage: d.usage_source(),
+                    accounts: d.accounts_source(),
+                    now: d.now(),
                 },
             )
         }),
@@ -175,13 +214,13 @@ fn answer(
         AppRead::Inbox => json(&inbox(journal, cursor)?),
         AppRead::Conversations => json(&conversations(journal, live, cursor)?),
         AppRead::Messages(run_id) => {
-            if journal.run(run_id)?.is_some() || is_role_run(journal, run_id)? {
+            if crate::role_panes::is_conversation(journal, run_id)? {
                 json(&messages_page(journal, cursor, run_id, params)?)
             } else {
                 Err((404, format!("unknown run {}", run_id.0)))
             }
         }
-        AppRead::Plans => json(&plans(journal, cursor)?),
+        AppRead::Plans => json(&plans(journal, live, cursor)?),
         AppRead::Plan(run_id) => match plan_detail(journal, live, cursor, run_id)? {
             None => Err((404, format!("unknown run {}", run_id.0))),
             Some(detail) => json(&detail),
@@ -192,15 +231,6 @@ fn answer(
         }),
         AppRead::Checks => json(&checks(journal, cursor)?),
     })
-}
-
-/// Whether `run_id` is a role's conversation: a role run has no Run record
-/// (as in [`Directory::owner`]).
-fn is_role_run(journal: &Journal, run_id: &RunId) -> Result<bool, JournalError> {
-    Ok(journal
-        .roles()?
-        .iter()
-        .any(|role| crate::role_panes::role_run_id(&role.workspace_id, &role.id) == *run_id))
 }
 
 /// Open briefs for the user: briefs for an orchestrator stay with it until
@@ -647,6 +677,9 @@ fn plan_card(
         .flatten()
         .max();
     Ok(AppPlanCard {
+        last_user_contact: run.last_user_contact.clone(),
+        contact_recorded: run.contact_recorded,
+        kept: run.kept,
         news_at: news_at.map(|at| at.to_string()),
         unlanded: unlanded(run),
         stages_proposed: stages.iter().filter(|s| !s.accepted).count() as u32,
@@ -730,8 +763,9 @@ fn unlanded(run: &Run) -> bool {
     })
 }
 
-fn plans(journal: &Journal, cursor: u64) -> Result<AppPlans, JournalError> {
-    let dir = Directory::read(journal)?;
+fn plans(journal: &Journal, live: &Live, cursor: u64) -> Result<AppPlans, JournalError> {
+    let mut dir = Directory::read(journal)?;
+    crate::contact::overlay(&live.contacts, &mut dir.runs);
     let (needs, brief_news) = open_briefs_by_run(journal)?;
     let plans = dir
         .plans()
@@ -746,7 +780,31 @@ fn plans(journal: &Journal, cursor: u64) -> Result<AppPlans, JournalError> {
             )
         })
         .collect::<Result<_, _>>()?;
-    Ok(AppPlans { cursor, plans })
+    Ok(AppPlans {
+        cursor,
+        plans,
+        usage: plans_usage(journal, live, &dir.runs)?,
+        claude_accounts: crate::claude_setup::statuses(&live.accounts, &journal.global_settings()?),
+    })
+}
+
+/// The snapshot's slim usage, bounded for a phone: the first accounts and
+/// each one's largest plan shares.
+fn plans_usage(
+    journal: &Journal,
+    live: &Live,
+    runs: &[Run],
+) -> Result<Option<UsageSnapshot>, JournalError> {
+    let panes = journal.panes()?;
+    Ok(
+        crate::usage::snapshot_of(&live.usage, runs, &panes, live.now).map(|mut usage| {
+            usage.accounts.truncate(USAGE_ACCOUNTS_MAX);
+            for account in &mut usage.accounts {
+                account.plans_five_hour.truncate(USAGE_PLANS_MAX);
+            }
+            usage
+        }),
+    )
 }
 
 fn plan_detail(
@@ -755,9 +813,10 @@ fn plan_detail(
     cursor: u64,
     run_id: &RunId,
 ) -> Result<Option<AppPlanDetail>, JournalError> {
-    let Some(run) = journal.run(run_id)? else {
+    let Some(mut run) = journal.run(run_id)? else {
         return Ok(None);
     };
+    crate::contact::overlay(&live.contacts, std::slice::from_mut(&mut run));
     let stages = journal.stages_of_run(run_id)?;
     let all_attempts = journal.attempts_of_run(run_id)?;
     // Each stage's newest attempt (by number), and every active one.
@@ -789,7 +848,20 @@ fn plan_detail(
             .cmp(&urgency_rank(b.urgency))
             .then(millis(&b.created_at).cmp(&millis(&a.created_at)))
     });
+    let global = journal.global_settings()?;
+    let claude_account = if crate::claude_accounts::accounts_shown(&global) {
+        let choice = crate::claude_accounts::choice_for_run(journal, run_id)?;
+        Some(AppClaudeAccount {
+            label: crate::claude_accounts::account_label(&global, &choice.account.reference()),
+            id: choice.account.id,
+            source: choice.source,
+            stay: run.settings.claude_stay_on_account,
+        })
+    } else {
+        None
+    };
     Ok(Some(AppPlanDetail {
+        claude_account,
         cursor,
         omitted_attempts: (total_attempts - attempts.len()) as u64,
         attempts,
@@ -884,6 +956,20 @@ fn agent_cards(
         .map(|pane| (pane.id.0.as_str(), pane))
         .collect();
     let workers = worker_ids(&journal.active_attempts()?);
+    // The account a Claude pane recorded, named while several are enabled.
+    let global = journal.global_settings()?;
+    let shown_accounts = crate::claude_accounts::accounts_shown(&global);
+    let account_of = |pane: Option<&Pane>| -> Option<String> {
+        let profile = &pane?.restart.as_ref()?.profile;
+        if !shown_accounts || cli_name(&profile.binary).as_deref() != Some("claude") {
+            return None;
+        }
+        let account = profile
+            .claude_account
+            .clone()
+            .unwrap_or_else(ClaudeAccountRef::main);
+        Some(crate::claude_accounts::account_label(&global, &account))
+    };
     let mut cards = Vec::new();
     for agent in journal.agents()? {
         if only.is_some_and(|run_id| agent.run_id != *run_id) {
@@ -912,6 +998,7 @@ fn agent_cards(
             cli: pane
                 .and_then(|p| p.restart.as_ref())
                 .and_then(|r| cli_name(&r.profile.binary)),
+            claude_account: account_of(pane),
             activity: activity.map(|(word, _)| word.to_string()),
             activity_since: activity.map(|(_, since)| *since),
             cols: pane.and_then(|p| p.restart.as_ref()).map(|r| r.cols),
@@ -951,6 +1038,7 @@ fn agent_cards(
                 .restart
                 .as_ref()
                 .and_then(|r| cli_name(&r.profile.binary)),
+            claude_account: account_of(Some(pane)),
             activity: None,
             activity_since: sleep.at.parse().ok(),
             sleeping: true,

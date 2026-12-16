@@ -8,8 +8,9 @@
 //! client checks [`AppCapabilities::features`] before it uses a feature.
 
 use crate::{
-    AgentId, AttentionItem, Brief, Check, OrchestrationMessage, PaneId, Run, RunId, RunKind,
-    RunStatus, Stage, StageAttempt, StageId, StageKind, StageStatus,
+    AgentId, AttentionItem, Brief, Check, ClaudeAccountSource, ClaudeAccountStatus,
+    OrchestrationMessage, PaneId, Run, RunId, RunKind, RunStatus, Stage, StageAttempt, StageId,
+    StageKind, StageStatus, UsageSnapshot, UserContact,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -262,6 +263,15 @@ pub struct AppPlanCard {
     /// active ones until it lands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlanded: bool,
+    /// `Run::last_user_contact`, with contact not journaled yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user_contact: Option<UserContact>,
+    /// `Run::contact_recorded`: a missing contact means never, not unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contact_recorded: bool,
+    /// `Run::kept`: the user's keep pin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 /// The step a plan is on: the first running stage, else the first blocked,
@@ -287,6 +297,16 @@ pub struct AppPlanNow {
 pub struct AppPlans {
     pub cursor: u64,
     pub plans: Vec<AppPlanCard>,
+    /// Claude usage as the snapshot's `usage` (per account its 5-hour and
+    /// weekly readings and its largest 5-hour plan shares), at most 8
+    /// accounts and 10 plans each; absent before the first reading and
+    /// from older daemons. `Command::Usage` has the full breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageSnapshot>,
+    /// The registered Claude accounts and their state, as the snapshot's
+    /// (read-only on the phone); absent from older daemons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_accounts: Vec<ClaudeAccountStatus>,
 }
 
 /// `GET /app/plans/<run>`: one plan with what its screen shows.
@@ -307,6 +327,23 @@ pub struct AppPlanDetail {
     /// Open briefs to the user from this plan.
     pub briefs: Vec<Brief>,
     pub agents: Vec<AppAgentCard>,
+    /// The Claude account the plan's fresh Claude sessions start under,
+    /// sent only while more than one account is enabled (the screen names
+    /// it then); absent from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_account: Option<AppClaudeAccount>,
+}
+
+/// A plan's Claude account as its screen names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppClaudeAccount {
+    pub id: String,
+    pub label: String,
+    /// Where the choice comes from: the plan itself, or what it inherits.
+    pub source: ClaudeAccountSource,
+    /// The plan's "Stay on this account".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stay: bool,
 }
 
 /// What a live agent is to the user.
@@ -334,6 +371,10 @@ pub struct AppAgentCard {
     /// agent search matches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli: Option<String>,
+    /// The label of the Claude account the pane's session runs under, sent
+    /// only while more than one account is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_account: Option<String>,
     /// "working" or "waiting", when the daemon tracks its turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,

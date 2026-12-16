@@ -3,6 +3,7 @@ import { usePool, type AgentKind, type LaunchKind } from './store';
 import { AGENT_CLIS, SKIP_PERMISSIONS_WARNING, isAgentCli, workspaceKey, workspaceLabel } from './runs-model';
 import { defaultSessionMode, MAIN_MODE_WARNING, SESSION_MODES, workspaceRoots, type SessionMode } from './sessions-model';
 import { useDialogFocus } from './use-dialog-focus';
+import { accountsShown, pickableAccounts, resolveAccount } from './claude-accounts-model';
 
 const COUNTS = [1, 2, 3, 4] as const;
 const KINDS: { value: LaunchKind; label: string }[] = [
@@ -68,12 +69,22 @@ export function LaunchModal({ kind: initialKind, onClose }: { kind: LaunchKind; 
   const folder = root.trim();
   const isClaude = isAgent && agent === 'claude';
   const skipId = useId();
+  // Claude account: the workspace's (else the global default) until one is picked.
+  const accounts = usePool((s) => s.claudeAccounts);
+  const workspaceAccount = usePool((s) => s.workspaceClaudeAccount[workspaceKey(folder, folder)]);
+  const globalAccount = usePool((s) => s.globalSettings.claude_default_account);
+  const [chosenAccount, setAccount] = useState<string | null>(null);
+  const defaultAccount = resolveAccount(accounts, [], workspaceAccount, globalAccount);
+  const accountOptions = pickableAccounts(accounts).map((account) => ({ value: account.id, label: account.label || account.id }));
+  const account = chosenAccount && accountOptions.some((option) => option.value === chosenAccount) ? chosenAccount : defaultAccount.id;
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!folder) return;
     usePool.getState().spawnTerminals(kind, count, agent, undefined, {
       root: folder, mode, separate: count > 1 && separate, skipPermissions: isClaude ? skipPermissions : undefined,
+      // Only a pick that differs from the workspace's is the session's own.
+      claudeAccount: isClaude && account !== defaultAccount.id ? account : undefined,
     });
     onClose();
   };
@@ -123,6 +134,13 @@ export function LaunchModal({ kind: initialKind, onClose }: { kind: LaunchKind; 
                 ? <SkipPermissionsWarning id={`${skipId}-warn`} />
                 : <small>Defaults to this plan’s setting, else the one in Settings.</small>}
             </div>
+          )}
+          {isClaude && accountsShown(accounts) && (
+            <label>
+              <span>Claude account</span>
+              <ChoiceMenu value={account} options={accountOptions.length ? accountOptions : [{ value: defaultAccount.id, label: defaultAccount.label }]} onChange={setAccount} />
+              <small>Defaults to this workspace's account ({defaultAccount.label}).</small>
+            </label>
           )}
           <label>
             <span>Workspace</span>

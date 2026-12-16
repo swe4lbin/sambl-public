@@ -405,3 +405,137 @@ fn a_live_journal_copy_times_tick_briefs() {
     }
     println!("ticks (ms): {totals:?}");
 }
+
+/// `sambl plan archive` on a copy of a live journal, every lock hold of
+/// it timed: run by hand like the tests above (same `SAMBL_LIVE_COPY`).
+/// Archives `SAMBL_ARCHIVE_RUNS` (comma-separated), else the three newest
+/// open plans of the workspace with the most open plans, one by one, then
+/// restores them, then all at once. The copy is opened isolated, then its
+/// plans get their workspace roots back (so workspaces are whole again and
+/// the Git of held merges and knowledge reads the real repos, read only);
+/// plans stay paused (nothing dispatches), their checkouts point nowhere,
+/// no agent runs and nothing is swept (serving, the sweep is left owed).
+#[test]
+#[ignore = "needs SAMBL_LIVE_COPY: a byte copy of a live journal"]
+fn a_live_journal_copy_times_archive() {
+    let source = PathBuf::from(std::env::var_os("SAMBL_LIVE_COPY").expect("SAMBL_LIVE_COPY"));
+    let live = std::env::var_os("APPDATA")
+        .map(|appdata| PathBuf::from(appdata).join("sambl").join("journals"));
+    let folder = source.parent().unwrap().to_path_buf();
+    assert!(
+        live.is_none_or(|live| live.canonicalize().ok() != folder.canonicalize().ok()),
+        "refusing to work in the live journals folder"
+    );
+    let name = source.file_name().unwrap().to_string_lossy().into_owned();
+    let db = folder.join(format!("archive-{name}"));
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+        let from = format!("{}{suffix}", source.display());
+        if Path::new(&from).is_file() {
+            std::fs::copy(&from, format!("{}{suffix}", db.display())).unwrap();
+        }
+    }
+    let original: Vec<(String, String)> = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut stmt = conn.prepare("SELECT id, payload FROM runs").unwrap();
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    let worktrees = folder.join("worktrees");
+    let nowhere = folder.join("nowhere").to_string_lossy().replace('\\', "/");
+    isolate(&db, &nowhere, &worktrees);
+    crate::test_mode::enable(sambl_test_fakes::fake_bin_dir());
+    std::env::set_var("SAMBL_WORKTREE_ROOT", &worktrees);
+    let mut daemon = Daemon::open_http(&db, "http://127.0.0.1:1", Some("t".into())).unwrap();
+    daemon.wake_tuning.concurrency = 0;
+    daemon.serving = true;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for (id, payload) in &original {
+            let before: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let now: String = conn
+                .query_row("SELECT payload FROM runs WHERE id = ?1", [id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let mut run: serde_json::Value = serde_json::from_str(&now).unwrap();
+            run["root"] = before["root"].clone();
+            conn.execute(
+                "UPDATE runs SET payload = ?1 WHERE id = ?2",
+                rusqlite::params![run.to_string(), id],
+            )
+            .unwrap();
+        }
+    }
+    let runs = daemon.journal.runs().unwrap();
+    let chosen: Vec<sambl_wire::RunId> = match std::env::var("SAMBL_ARCHIVE_RUNS") {
+        Ok(list) => list
+            .split(',')
+            .map(|id| sambl_wire::RunId(id.trim().into()))
+            .collect(),
+        Err(_) => {
+            let mut open: std::collections::HashMap<String, Vec<&sambl_wire::Run>> =
+                std::collections::HashMap::new();
+            for run in runs.iter().filter(|run| !run.archived && !run.is_session()) {
+                open.entry(sambl_wire::workspace_key(&run.root, &run.id))
+                    .or_default()
+                    .push(run);
+            }
+            let busiest = open.values().max_by_key(|runs| runs.len()).unwrap();
+            busiest
+                .iter()
+                .rev()
+                .take(3)
+                .map(|run| run.id.clone())
+                .collect()
+        }
+    };
+    println!(
+        "{} runs, archiving {:?}",
+        runs.len(),
+        chosen.iter().map(|id| &id.0).collect::<Vec<_>>()
+    );
+    let shared = Arc::new(Mutex::new(daemon));
+    let report =
+        |what: &str, access: &crate::archive::TimedAccess, laps: &[(&'static str, u64)]| {
+            let held: u128 = access.holds.iter().map(|(_, ms, _)| ms).sum();
+            println!(
+                "{what}: {} ms in all, {held} ms held in {} looks, longest {} ms; steps {}",
+                access.started.elapsed().as_millis(),
+                access.holds.len(),
+                access.longest(),
+                crate::briefs::laps_text(laps)
+            );
+            for (at, ms, caller) in &access.holds {
+                println!("  at {at:>6} ms held {ms:>6} ms {caller}");
+            }
+        };
+    // One by one, as `sambl plan archive --run <id>` each, then together
+    // (`--run a,b,c`), and restored the same ways.
+    for archived in [true, false] {
+        for run_id in &chosen {
+            let mut access = crate::archive::TimedAccess::new(&shared);
+            let done = crate::archive::set_archived_many(
+                &mut access,
+                std::slice::from_ref(run_id),
+                archived,
+            )
+            .unwrap();
+            let verb = if archived { "archive" } else { "restore" };
+            report(&format!("{verb} {}", run_id.0), &access, &done.laps);
+        }
+    }
+    for archived in [true, false] {
+        let mut access = crate::archive::TimedAccess::new(&shared);
+        let done = crate::archive::set_archived_many(&mut access, &chosen, archived).unwrap();
+        assert!(done.plans.iter().all(|plan| plan.refused.is_none()));
+        let verb = if archived { "archive" } else { "restore" };
+        report(
+            &format!("{verb} all {} at once", chosen.len()),
+            &access,
+            &done.laps,
+        );
+    }
+}

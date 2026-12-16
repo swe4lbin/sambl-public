@@ -1,4 +1,5 @@
 import type { Brief, BriefUrgency } from './wire/snapshot';
+import { URGENCY_RANK, compareBriefs } from './briefs-model';
 import { parseTime } from './plan-status';
 
 /*
@@ -11,8 +12,6 @@ import { parseTime } from './plan-status';
  * stays answerable on its own.
  */
 
-const URGENCY_RANK: Record<BriefUrgency, number> = { blocking: 0, soon: 1, fyi: 2 };
-
 /** A brief the user sees: open and with the user (not with the orchestrator). */
 export function briefForUser(brief: Pick<Brief, 'status' | 'to'>): boolean {
   return brief.status === 'open' && brief.to === 'user';
@@ -22,7 +21,7 @@ export function briefForUser(brief: Pick<Brief, 'status' | 'to'>): boolean {
 export interface BriefGroup {
   /** The top-level plan the group belongs to; null for briefs of no plan. */
   runId: string | null;
-  /** Most urgent first, then oldest. */
+  /** In brief order (compareBriefs): most urgent first, then newest. */
   briefs: Brief[];
   /** The most urgent brief's urgency. */
   urgency: BriefUrgency;
@@ -51,7 +50,7 @@ export function groupBriefsByPlan(briefs: readonly Brief[], parentOf: (runId: st
   const at = (brief: Brief) => parseTime(brief.created_at) ?? 0;
   const result = [...groups.values()];
   for (const group of result) {
-    group.briefs.sort((a, b) => URGENCY_RANK[a.urgency] - URGENCY_RANK[b.urgency] || at(a) - at(b));
+    group.briefs.sort(compareBriefs);
     group.urgency = group.briefs[0].urgency;
     group.latestAt = Math.max(...group.briefs.map(at));
   }

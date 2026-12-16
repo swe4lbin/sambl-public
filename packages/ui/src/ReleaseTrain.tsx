@@ -12,7 +12,8 @@ import type { CheckState } from './wire/snapshot';
  * The release train (ADR-008 section 10): per workspace repo, the landed
  * plans and commits its remote lacks, what a push would trigger (deploys,
  * production ones and migrations highlighted), each plan's after-landing
- * check, the last push, and Propose release, which raises the release
+ * check, the last push, the last release that went through (a repo still
+ * at its tree is unchanged: nothing to release), and Propose release, which raises the release
  * brief; the open brief shows here with its Push / Not yet. Sambl pushes
  * only on the user's Push in that brief.
  */
@@ -58,12 +59,14 @@ function RepoRelease({ view, workspaceId }: { view: ReleaseView; workspaceId: st
   };
   const migrations = release.pending_migrations ?? [];
   const last = release.last_push;
+  const released = release.last_release;
+  const unchanged = !!release.unchanged_since_release;
   return (
     <section className="rt-repo" data-repo={release.repo} data-pending={view.pending || undefined} aria-label={`Release of ${view.label}`}>
       <header className="rt-h">
         <b>{view.label}</b>
         <code className="rt-range" title="origin/base..local base">{release.base_branch} {shortSha(release.origin_sha) || 'new'}..{shortSha(release.local_sha)}</code>
-        <span className="rt-ahead">{view.pending ? `${release.ahead} commit${release.ahead === 1 ? '' : 's'} to push` : 'up to date'}{(release.behind ?? 0) > 0 ? ` · ${release.behind} behind` : ''}</span>
+        <span className="rt-ahead">{unchanged ? 'unchanged since its last release' : view.pending ? `${release.ahead} commit${release.ahead === 1 ? '' : 's'} to push` : 'up to date'}{(release.behind ?? 0) > 0 ? ` · ${release.behind} behind` : ''}</span>
         <span className="rl-grow" />
         <button type="button" className="btn p sm rt-propose" disabled={!!view.blocked || pending} title={view.blocked ?? 'Raise the release brief: you decide Push or Not yet there'} onClick={propose}>
           {pending ? 'Proposing…' : 'Propose release'}
@@ -134,6 +137,13 @@ function RepoRelease({ view, workspaceId }: { view: ReleaseView; workspaceId: st
             </ul>
           )}
         </div>
+      )}
+      {released && (
+        <p className="rt-released" data-released={released.commit} data-unchanged={unchanged || undefined} title={`tree ${released.tree}`}>
+          <Icon name="land" />Last release {shortSha(released.commit)} to {released.branch} {Number.isFinite(toMs(released.at)) ? relativeTime(toMs(released.at), now) : ''}{released.brief_id ? ` (${released.brief_id})` : ''}, tree {shortSha(released.tree)}
+          {unchanged ? ': unchanged since, nothing to release' : ''}
+          {released.check_id ? `. Checks reuse ${released.check_id} while it is unchanged` : ''}
+        </p>
       )}
       {last && (
         <p className="rt-last" data-pushed={last.to}>

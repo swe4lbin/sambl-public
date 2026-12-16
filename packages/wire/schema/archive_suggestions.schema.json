@@ -1,0 +1,175 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ArchiveSuggestion": {
+      "description": "One plan worth archiving, and why.",
+      "properties": {
+        "after_days": {
+          "description": "The day count it was measured against.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "contact_recorded": {
+          "default": false,
+          "type": "boolean"
+        },
+        "landed_at": {
+          "description": "Its newest landing (epoch ms).",
+          "type": "string"
+        },
+        "last_user_contact": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UserContact"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`Run::last_user_contact` (with contact not journaled yet); `None`: no recorded contact (never, or unknown when not `contact_recorded`)."
+        },
+        "released": {
+          "$ref": "#/definitions/SuggestionRelease"
+        },
+        "root": {
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/definitions/RunId"
+        },
+        "title": {
+          "type": "string"
+        },
+        "workspace_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "after_days",
+        "landed_at",
+        "released",
+        "root",
+        "run_id",
+        "title",
+        "workspace_id"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "type": "string"
+    },
+    "SuggestionRelease": {
+      "description": "Whether a suggested plan's landing was released.",
+      "oneOf": [
+        {
+          "description": "The workspace has a release train and the landing is on its remote; `at`: the release push that listed the plan, when one did.",
+          "properties": {
+            "at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "enum": [
+                "released"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The workspace has no release train: released does not apply.",
+          "properties": {
+            "state": {
+              "enum": [
+                "not_applicable"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UserContact": {
+      "description": "The user's last contact with a run (`Run::last_user_contact`).",
+      "properties": {
+        "at": {
+          "description": "Epoch milliseconds.",
+          "type": "string"
+        },
+        "backfilled": {
+          "default": false,
+          "description": "Found once in what the journal held before contact was recorded (the newest user brief answer or chat message), not recorded live.",
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/definitions/UserContactKind"
+        }
+      },
+      "required": [
+        "at",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "UserContactKind": {
+      "description": "How the user contacted a run.",
+      "oneOf": [
+        {
+          "description": "Typed into one of its panes (orchestrator, worker or session terminal), from the desktop or a phone.",
+          "enum": [
+            "pane_input"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "A chat message from the user to the run.",
+          "enum": [
+            "chat"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "The user answered one of its briefs (its workers' too).",
+          "enum": [
+            "brief_answer"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "`PlanArchiveSuggestions`' answer: the plans worth archiving, oldest contact first. Only a list: nothing is archived.",
+  "properties": {
+    "days": {
+      "description": "The `days` asked for; `None`: each workspace's own setting (`ArchiveSuggestion::after_days`).",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "suggestions": {
+      "items": {
+        "$ref": "#/definitions/ArchiveSuggestion"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "suggestions"
+  ],
+  "title": "ArchiveSuggestions",
+  "type": "object"
+}

@@ -1,8 +1,9 @@
 // Builds the terminal page (ADR-010 section 6) into src/terminal/page-html.generated.js: one HTML
 // document with xterm.js and its CSS from node_modules, at the version packages/ui pins (so both
 // clients render the same), and src/terminal/page-runtime.ts transpiled on its own. The WebView
-// (an iframe on the web build) loads it as a string: no network, no files. Runs on postinstall and
-// before web:export; the output is not committed (page-html.generated.d.ts is).
+// (an iframe on the web build) loads it as a string: no network, no files. Runs before start, web
+// and web:export, as gen:terminal and in mac-ios-build.mjs (no install hook); the output is not
+// committed (page-html.generated.d.ts is).
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';

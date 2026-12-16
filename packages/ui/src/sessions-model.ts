@@ -230,9 +230,11 @@ export interface SessionCreateOptions {
   panes?: number;
   /** Claude Code only; left out, the session follows the global setting. */
   skipPermissions?: boolean;
+  /** Claude Code only: the Claude account its panes start on; left out, the workspace's. */
+  claudeAccount?: string | null;
 }
 
-export function sessionCreateCommand({ root, agentCli, mode = defaultSessionMode(agentCli), title, panes = 1, skipPermissions }: SessionCreateOptions) {
+export function sessionCreateCommand({ root, agentCli, mode = defaultSessionMode(agentCli), title, panes = 1, skipPermissions, claudeAccount }: SessionCreateOptions) {
   return {
     kind: 'session-create' as const,
     root: root.trim(),
@@ -241,6 +243,7 @@ export function sessionCreateCommand({ root, agentCli, mode = defaultSessionMode
     ...(title?.trim() ? { title: title.trim() } : {}),
     ...(panes > 1 ? { panes } : {}),
     ...(agentCli === 'claude' && skipPermissions !== undefined ? { claude_skip_permissions: skipPermissions } : {}),
+    ...(agentCli === 'claude' && claudeAccount ? { claude_account: claudeAccount } : {}),
   };
 }
 

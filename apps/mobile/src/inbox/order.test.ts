@@ -5,7 +5,7 @@ import { age, badge, compareBriefs, GROUP_AT, inboxItems, needsYou, sortBriefs, 
 const at = (n: number) => String(1_700_000_000_000 + n * 60_000);
 
 describe('inbox order', () => {
-  it('puts blocking first, oldest first, then soon, then attention items, then desk briefs', () => {
+  it('puts blocking first, then soon, each newest first, desk briefs last of their urgency', () => {
     const briefs = [
       brief('soon-new', 'soon new', { urgency: 'soon', created_at: at(9) }),
       brief('block-new', 'blocking new', { urgency: 'blocking', created_at: at(8) }),
@@ -14,13 +14,13 @@ describe('inbox order', () => {
       brief('soon-old', 'soon old', { urgency: 'soon', created_at: at(3) }),
       brief('desk', 'at the desk', { urgency: 'blocking', created_at: at(0), needs_desk: true }),
     ];
-    expect(sortBriefs(briefs).map((b) => b.id)).toEqual(['block-old', 'block-new', 'desk', 'attention', 'soon-old', 'soon-new']);
+    expect(sortBriefs(briefs).map((b) => b.id)).toEqual(['block-new', 'block-old', 'attention', 'desk', 'soon-new', 'soon-old']);
   });
 
   it('reads epoch-millisecond strings and ISO times, and keeps the given order for ties', () => {
     const a = brief('a', 'a', { created_at: '2023-11-14T22:13:20.000Z' });
     const b = brief('b', 'b', { created_at: '1700000000001' });
-    expect(compareBriefs(a, b)).toBeLessThan(0);
+    expect(compareBriefs(a, b)).toBeGreaterThan(0);
     const same = [brief('x'), brief('y'), brief('z')];
     expect(sortBriefs(same).map((s) => s.id)).toEqual(['x', 'y', 'z']);
   });
@@ -44,10 +44,10 @@ describe('grouping by plan', () => {
       brief('p2-b', 'f', { run_id: 'run-2', urgency: 'soon', created_at: at(6) }),
     ];
     expect(inboxItems(briefs)).toEqual([
+      { type: 'group', runId: 'run-1', ids: ['p1-block', 'p1-soon2', 'p1-soon'], urgency: 'blocking' },
       { type: 'brief', id: 'loose' },
-      { type: 'group', runId: 'run-1', ids: ['p1-block', 'p1-soon', 'p1-soon2'], urgency: 'blocking' },
-      { type: 'brief', id: 'p2-a' },
       { type: 'brief', id: 'p2-b' },
+      { type: 'brief', id: 'p2-a' },
     ]);
   });
 

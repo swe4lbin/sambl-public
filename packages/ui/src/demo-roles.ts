@@ -171,6 +171,7 @@ export function demoReleases(ago: (seconds: number) => string): RepoRelease[] {
       pending_migrations: [{ tool: 'prisma', path: 'prisma/migrations/20261104_export_jobs/migration.sql', applied_by: 'Deploy production (prisma migrate deploy)' }],
       warnings: ['A push deploys production (Deploy production).', 'The after-landing check of Billing CSV export still runs.'],
       last_push: { workspace_id: DEMO_ROLE_WORKSPACE, repo: '', base_branch: 'main', from: '5b4c3d2e1f0a', to: '2d9d6a5c1b0e', plans: ['run-210'], by: 'user', at: ago(3 * 86_400) },
+      last_release: { workspace_id: DEMO_ROLE_WORKSPACE, repo: '', branch: 'main', from: '5b4c3d2e1f0a', commit: '2d9d6a5c1b0e', tree: '7f1e2d3c4b5a', at: ago(3 * 86_400), by: 'user', brief_id: 'brief-release-9', check_id: 'chk-demo-verify-210' },
     },
   ];
 }

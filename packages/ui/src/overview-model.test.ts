@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  SESSIONS_SECTION, agentBreakdown, agentCounts, applyFrozenOrder, cardAgents, columnsFor, freshNeed, planRank, sectionSpan, sessionRank, terminalSections, urgencyOrder,
+  SESSIONS_SECTION, agentBreakdown, agentCounts, applyFrozenOrder, freshNeed, planRank, sessionRank, terminalSections, urgencyOrder,
 } from './overview-model';
 
 describe('board urgency order', () => {
@@ -49,11 +49,6 @@ describe('board urgency order', () => {
     // On the next open b moves up.
     expect(now.sections[0].ids).toEqual(['b', 'd', 'a']);
   });
-
-  it('shares rows: 4/3/2/1 columns at 1440/1024/800/600, a section spanning one column per card', () => {
-    expect([1440, 1024, 800, 600].map(columnsFor)).toEqual([4, 3, 2, 1]);
-    expect([sectionSpan(2, 4), sectionSpan(5, 4), sectionSpan(0, 4), sectionSpan(3, 1)]).toEqual([2, 4, 1, 1]);
-  });
 });
 
 describe('live agents', () => {
@@ -85,12 +80,6 @@ describe('live agents', () => {
   it('counts orchestrators, workers and session agents; shells, sleeping and exited panes do not count', () => {
     expect(counts).toMatchObject({ total: 4, orchestrators: 1, workers: 2, sessions: 1, working: 3, waiting: 1, asleep: 1 });
     expect(agentBreakdown(counts)).toBe('1 orchestrator · 2 workers · 1 session agent — 3 working, 1 waiting · 1 asleep');
-  });
-
-  it('gives each card the same number: a parent adds its subplans, and the cards add up to the header', () => {
-    expect(cardAgents(counts, ['plan-a', 'plan-child'])).toBe(3);
-    expect(cardAgents(counts, ['session-1'])).toBe(1);
-    expect(cardAgents(counts, ['plan-a', 'plan-child']) + cardAgents(counts, ['session-1']) + cardAgents(counts, ['plan-b'])).toBe(counts.total);
   });
 });
 

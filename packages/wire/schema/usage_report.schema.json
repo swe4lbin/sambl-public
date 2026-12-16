@@ -1,0 +1,384 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "UsageAccount": {
+      "description": "One Claude account's usage. Accounts are told apart by their Claude config folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`): a second account is a second entry, never mixed into the first.",
+      "properties": {
+        "account": {
+          "description": "The account's Claude config folder (its name; no credential is read).",
+          "type": "string"
+        },
+        "account_id": {
+          "description": "The registered Claude account on that folder (`ClaudeAccount::id`) and its label, which `sambl usage` names it by; absent for a folder no registered account uses and from older daemons.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limits": {
+          "$ref": "#/definitions/UsageLimits"
+        },
+        "spend": {
+          "$ref": "#/definitions/UsageSpend"
+        }
+      },
+      "required": [
+        "account",
+        "limits",
+        "spend"
+      ],
+      "type": "object"
+    },
+    "UsageCloud": {
+      "description": "Cloud sessions run in their own VMs: nothing about their usage reaches this PC (they count only inside the account's %).",
+      "properties": {
+        "measured": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "measured"
+      ],
+      "type": "object"
+    },
+    "UsageHit": {
+      "description": "A usage limit a pane hit (`Pane.usage_limit`), the newest one.",
+      "properties": {
+        "at": {
+          "description": "When the daemon recorded it, RFC 3339 UTC.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Claude Code's window (`rateLimitType`); empty when unknown.",
+          "type": "string"
+        },
+        "pane": {
+          "type": "string"
+        },
+        "resets_at": {
+          "description": "RFC 3339 UTC; `None` when unknown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "at",
+        "kind",
+        "pane"
+      ],
+      "type": "object"
+    },
+    "UsageLimits": {
+      "description": "The account's limits. A window no pane has reported yet is `None`: unknown, never 0%.",
+      "properties": {
+        "five_hour": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UsageReading"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "hit": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UsageHit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "seven_day": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/UsageReading"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "UsagePane": {
+      "description": "One pane's part of a plan's spend: every Claude session it ran (fresh wakes and refreshes included). `pane_id` `None`: sessions in the plan's checkouts Sambl did not start.",
+      "properties": {
+        "api_usd_estimate": {
+          "default": null,
+          "description": "What these tokens would cost at API list prices, USD: an estimate, not a bill. `None` when no model of them has a price.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "attempt_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pane_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "description": "`worker`, `orchestrator`, `role`, `session`, `agent`; `unknown` for sessions Sambl did not start.",
+          "type": "string"
+        },
+        "share": {
+          "description": "Share of all tokens in the window, 0-1.",
+          "format": "double",
+          "type": "number"
+        },
+        "stage_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokens": {
+          "$ref": "#/definitions/UsageTokens"
+        }
+      },
+      "required": [
+        "role",
+        "share",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "UsagePlan": {
+      "properties": {
+        "api_usd_estimate": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "panes": {
+          "items": {
+            "$ref": "#/definitions/UsagePane"
+          },
+          "type": "array"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "share": {
+          "description": "Share of all tokens in the window, 0-1.",
+          "format": "double",
+          "type": "number"
+        },
+        "title": {
+          "type": "string"
+        },
+        "tokens": {
+          "$ref": "#/definitions/UsageTokens"
+        }
+      },
+      "required": [
+        "panes",
+        "run_id",
+        "share",
+        "title",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "UsageReading": {
+      "description": "One limit window's latest reading (the statusLine of a Claude pane).",
+      "properties": {
+        "from_pane": {
+          "description": "The pane whose statusLine wrote it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_at": {
+          "description": "When the reading was taken (its file's write time), RFC 3339 UTC.",
+          "type": "string"
+        },
+        "reset": {
+          "description": "`resets_at` has passed: the window reset and `used_percentage` is old; the next reading comes with the next request of any pane.",
+          "type": "boolean"
+        },
+        "resets_at": {
+          "description": "When the window resets, RFC 3339 UTC.",
+          "type": "string"
+        },
+        "used_percentage": {
+          "description": "0-100, as Claude Code reports it.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "observed_at",
+        "resets_at",
+        "used_percentage"
+      ],
+      "type": "object"
+    },
+    "UsageShare": {
+      "description": "Spend not tied to a plan.",
+      "properties": {
+        "api_usd_estimate": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "share": {
+          "format": "double",
+          "type": "number"
+        },
+        "tokens": {
+          "$ref": "#/definitions/UsageTokens"
+        }
+      },
+      "required": [
+        "share",
+        "tokens"
+      ],
+      "type": "object"
+    },
+    "UsageSpend": {
+      "description": "Token spend in one window, from the local Claude Code transcripts.",
+      "properties": {
+        "backfilling": {
+          "description": "The first scan (the last 7 days, at low priority) has not finished: numbers are still growing.",
+          "type": "boolean"
+        },
+        "cloud": {
+          "$ref": "#/definitions/UsageCloud"
+        },
+        "estimate": {
+          "description": "What `api_usd_estimate` is.",
+          "type": "string"
+        },
+        "outside_sambl": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UsageShare"
+            }
+          ],
+          "description": "Claude Code sessions outside Sambl's plans (the user's own terminals)."
+        },
+        "plans": {
+          "items": {
+            "$ref": "#/definitions/UsagePlan"
+          },
+          "type": "array"
+        },
+        "scanned_at": {
+          "default": null,
+          "description": "When the transcripts were last scanned, RFC 3339 UTC; `None` before the first scan.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since": {
+          "default": null,
+          "description": "Start of the window, RFC 3339 UTC: the limit window's start when a reading has it, else 5 hours / 7 days back. `None` for `plan`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total_tokens": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unit": {
+          "description": "`token_share`: plans and panes are ranked by their share of all tokens in the window; `api_usd_estimate` is a second, estimated field.",
+          "type": "string"
+        },
+        "window": {
+          "description": "`five_hour`, `seven_day` or `plan` (everything kept: plan lifetime).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cloud",
+        "estimate",
+        "outside_sambl",
+        "plans",
+        "total_tokens",
+        "unit",
+        "window"
+      ],
+      "type": "object"
+    },
+    "UsageTokens": {
+      "description": "Tokens spent: input, output, cache reads and cache writes.",
+      "properties": {
+        "cache_read": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cache_write": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "input": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "output": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cache_read",
+        "cache_write",
+        "input",
+        "output"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "`Command::Usage`'s answer (`sambl usage --json`): one entry per Claude account, the daemon's own first.",
+  "properties": {
+    "accounts": {
+      "items": {
+        "$ref": "#/definitions/UsageAccount"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "accounts"
+  ],
+  "title": "UsageReport",
+  "type": "object"
+}

@@ -16,12 +16,14 @@
 use crate::{
     AgentId, AttentionItem, Command, PaneId, RunId, StageId, StageStatus, WaitingTone,
     ATTENTION_BASE_BRANCH, ATTENTION_CLAUDE_DIALOG, ATTENTION_CLAUDE_TRUST,
-    ATTENTION_CLOUD_PREFLIGHT_REFUSED, ATTENTION_CLOUD_START_FAILED, ATTENTION_CLOUD_USAGE_LIMIT,
-    ATTENTION_DAEMON_RESTARTED, ATTENTION_DISCOVERY_CUT_SHORT, ATTENTION_KNOWLEDGE_PROPOSALS,
-    ATTENTION_KNOWLEDGE_SIZE, ATTENTION_LANDING_CONFLICT, ATTENTION_LOW_DISK,
-    ATTENTION_MEMORY_LIMIT, ATTENTION_MESSAGES_WAITING, ATTENTION_NO_REPOS, ATTENTION_OVER_BUDGET,
-    ATTENTION_PLAN_WAIT, ATTENTION_QUESTION, ATTENTION_SESSION_DIRTY_CHECKOUT,
-    ATTENTION_STALE_WORKTREES, ATTENTION_WAITING, ATTENTION_WORKER_STALLED,
+    ATTENTION_CLOUD_APPROVAL_WAITING, ATTENTION_CLOUD_CHECKS_FAILED,
+    ATTENTION_CLOUD_PREFLIGHT_REFUSED, ATTENTION_CLOUD_START_FAILED,
+    ATTENTION_CLOUD_START_UNCONFIRMED, ATTENTION_CLOUD_USAGE_LIMIT, ATTENTION_DAEMON_RESTARTED,
+    ATTENTION_DISCOVERY_CUT_SHORT, ATTENTION_KNOWLEDGE_PROPOSALS, ATTENTION_KNOWLEDGE_SIZE,
+    ATTENTION_LANDING_CONFLICT, ATTENTION_LOW_DISK, ATTENTION_MEMORY_LIMIT,
+    ATTENTION_MESSAGES_WAITING, ATTENTION_NO_REPOS, ATTENTION_OVER_BUDGET, ATTENTION_PLAN_WAIT,
+    ATTENTION_QUESTION, ATTENTION_SESSION_DIRTY_CHECKOUT, ATTENTION_STALE_WORKTREES,
+    ATTENTION_WAITING, ATTENTION_WORKER_STALLED,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -569,6 +571,13 @@ impl Brief {
 
 /// The "Run locally" action of a cloud step's item (`StageRunLocally`).
 pub const BRIEF_ACTION_RUN_LOCALLY: &str = "run-locally";
+/// Action id of a `cloud-checks-failed` item's brief: the failures are
+/// pre-existing, take the held result in as it is (`PlanUpdateStage` done,
+/// which lands it without an intake check).
+pub const BRIEF_ACTION_CLOUD_ACCEPT: &str = "cloud-accept";
+/// Action id of a `cloud-start-unconfirmed` item's brief: the user found
+/// no session on claude.ai, start it again (`CloudRetryUnconfirmed`).
+pub const BRIEF_ACTION_CLOUD_RETRY_UNCONFIRMED: &str = "cloud-retry-unconfirmed";
 
 fn action(
     id: impl Into<String>,
@@ -739,10 +748,15 @@ fn attention_brief(item: &AttentionItem, stale: &[&str]) -> Option<Brief> {
             ];
         }
         // A cloud step that cannot go on in the cloud: run it here, or (a
-        // usage limit) start its session again once usage is back.
+        // usage limit) start its session again once usage is back, or (no
+        // session named, none on claude.ai) start it again. Its own checks
+        // failed: the item shows the failing command's last lines.
         ATTENTION_CLOUD_PREFLIGHT_REFUSED
         | ATTENTION_CLOUD_START_FAILED
-        | ATTENTION_CLOUD_USAGE_LIMIT => {
+        | ATTENTION_CLOUD_START_UNCONFIRMED
+        | ATTENTION_CLOUD_USAGE_LIMIT
+        | ATTENTION_CLOUD_APPROVAL_WAITING
+        | ATTENTION_CLOUD_CHECKS_FAILED => {
             brief.urgency = BriefUrgency::Soon;
             if !item.screen_lines.is_empty() {
                 brief.blocks.push(BriefBlock::Markdown {
@@ -763,9 +777,30 @@ fn attention_brief(item: &AttentionItem, stale: &[&str]) -> Option<Brief> {
                     ..action(
                         BRIEF_ACTION_RUN_LOCALLY,
                         "Run locally",
-                        Some(Command::StageRunLocally { run_id, stage_id }),
+                        Some(Command::StageRunLocally {
+                            run_id,
+                            stage_id,
+                            reason: None,
+                        }),
                     )
                 });
+            }
+            if kind == ATTENTION_CLOUD_CHECKS_FAILED {
+                if let (Some(run_id), Some(stage_id)) = (item.run_id.clone(), item.stage_id.clone())
+                {
+                    brief.actions.push(action(
+                        BRIEF_ACTION_CLOUD_ACCEPT,
+                        "Accept the result (failures pre-existing)",
+                        Some(Command::PlanUpdateStage {
+                            run_id,
+                            stage_id,
+                            status: StageStatus::Done,
+                            progress: 1.0,
+                            done_items: 0,
+                            total_items: 0,
+                        }),
+                    ));
+                }
             }
             if kind == ATTENTION_CLOUD_USAGE_LIMIT {
                 if let Some(attempt_id) = item.attempt_id.clone() {
@@ -773,6 +808,25 @@ fn attention_brief(item: &AttentionItem, stale: &[&str]) -> Option<Brief> {
                         "cloud-start-again",
                         "Start in the cloud again",
                         Some(Command::CloudStartRetry { attempt_id }),
+                    ));
+                }
+            }
+            if kind == ATTENTION_CLOUD_START_UNCONFIRMED {
+                if let Some(path) = &item.log_path {
+                    brief.blocks.push(BriefBlock::Markdown {
+                        text: format!("What claude --cloud printed: {path}"),
+                    });
+                }
+                if let (Some(run_id), Some(stage_id)) = (item.run_id.clone(), item.stage_id.clone())
+                {
+                    brief.actions.push(action(
+                        BRIEF_ACTION_CLOUD_RETRY_UNCONFIRMED,
+                        "No session on claude.ai: start again",
+                        Some(Command::CloudRetryUnconfirmed {
+                            run_id,
+                            stage_id,
+                            confirm_no_session: true,
+                        }),
                     ));
                 }
             }
@@ -984,11 +1038,17 @@ pub const BRIEF_KIND_ROLE_ESCALATION: &str = "role-escalation";
 /// when the user edited its charter before a new built-in text (Apply /
 /// Keep mine).
 pub const BRIEF_KIND_ROLE_CHARTER: &str = "role-charter";
+/// Daemon briefs: heavy work waited long for memory (one for all plans):
+/// "Sleep idle panes now" or "Keep waiting".
+pub const BRIEF_KIND_MEMORY_WAIT: &str = "memory-wait";
+/// Daemon briefs: the Windows kernel token leak passed
+/// `GlobalSettings::token_leak_warn_tokens` (fyi-like, soon): reboot soon.
+pub const BRIEF_KIND_TOKEN_LEAK: &str = "token-leak";
 /// `from` of briefs the daemon raises itself.
 pub const BRIEF_FROM_DAEMON: &str = "daemon";
 
 /// Kinds a person must decide, never the orchestrator.
-pub const BRIEF_USER_KINDS: [&str; 17] = [
+pub const BRIEF_USER_KINDS: [&str; 18] = [
     BRIEF_KIND_APPROVAL,
     BRIEF_KIND_MERGE,
     BRIEF_KIND_DEPLOY,
@@ -1004,6 +1064,7 @@ pub const BRIEF_USER_KINDS: [&str; 17] = [
     BRIEF_KIND_ROLE_CLAIM,
     BRIEF_KIND_ROLE_ESCALATION,
     BRIEF_KIND_ROLE_CHARTER,
+    BRIEF_KIND_MEMORY_WAIT,
     ATTENTION_CLAUDE_DIALOG,
     ATTENTION_CLAUDE_TRUST,
 ];

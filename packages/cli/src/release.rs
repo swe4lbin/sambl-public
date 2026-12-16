@@ -5,7 +5,9 @@
 //! a release brief for the user (Push / Not yet); only the user's Push
 //! pushes. `propose --repo <rel> --sha <sha>` (repeatable pairs; `--sha`
 //! alone in a single-repo workspace) proposes a release by SHA to the
-//! release branches of the workspace's production config. The workspace defaults like `role` (`--workspace`, `--root`,
+//! release branches of the workspace's production config. `last` shows
+//! each repo's last release that went through: commit, tree, when, from
+//! which brief, and the check that released it. The workspace defaults like `role` (`--workspace`, `--root`,
 //! `$SAMBL_WORKSPACE_ID`, the plan of `$SAMBL_RUN_ID`, the current folder).
 
 use super::{fail, has_flag, rpc_result, take_flag};
@@ -15,7 +17,7 @@ pub(crate) fn cmd_release(args: &[String]) -> ! {
     let sub = rest
         .first()
         .map(String::as_str)
-        .unwrap_or_else(|| fail("release needs status or propose"));
+        .unwrap_or_else(|| fail("release needs status, propose or last"));
     let workspace = super::roles::role_workspace(&common, &rest);
     let repo = take_flag(&rest, "--repo", false);
     let by = std::env::var("SAMBL_AGENT_ID")
@@ -74,6 +76,21 @@ pub(crate) fn cmd_release(args: &[String]) -> ! {
                     if briefs.len() == 1 { "" } else { "s" },
                     briefs.join(", ")
                 );
+            }
+        }
+        "last" => {
+            let last = rpc_result(
+                &common,
+                serde_json::json!({
+                    "kind": "release-last",
+                    "workspace_id": workspace,
+                    "repo": repo,
+                }),
+            );
+            if common.json {
+                println!("{last}");
+            } else {
+                print!("{}", format_last(&workspace, repo.as_deref(), &last));
             }
         }
         _ => fail(&format!("unknown release subcommand '{sub}'")),
@@ -187,6 +204,20 @@ pub(crate) fn format_status(workspace_id: &str, states: &serde_json::Value) -> S
         for warning in list("warnings") {
             out.push_str(&format!("  ! {}\n", text(&warning)));
         }
+        if let Some(release) = state.get("last_release").filter(|r| !r.is_null()) {
+            out.push_str(&format!(
+                "  last release: {} to {} on {} (tree {}){}\n",
+                short(&release["commit"]),
+                text(&release["branch"]),
+                super::date_of_millis(text(&release["at"])),
+                short(&release["tree"]),
+                if state["unchanged_since_release"].as_bool() == Some(true) {
+                    "; unchanged since then, nothing to release"
+                } else {
+                    ""
+                }
+            ));
+        }
         if let Some(push) = state.get("last_push").filter(|push| !push.is_null()) {
             out.push_str(&format!(
                 "  last pushed by Sambl: {}..{} on {}\n",
@@ -202,9 +233,120 @@ pub(crate) fn format_status(workspace_id: &str, states: &serde_json::Value) -> S
     out
 }
 
+/// `last` for people: per repo, the last release that went through.
+pub(crate) fn format_last(
+    workspace_id: &str,
+    repo: Option<&str>,
+    records: &serde_json::Value,
+) -> String {
+    let records = records.as_array().cloned().unwrap_or_default();
+    let mut out = format!("Last release per repo of {workspace_id}:\n");
+    if records.is_empty() {
+        out.push_str(&format!(
+            "  {} no release recorded yet (one is recorded when a Push and every step after it pass)\n",
+            match repo {
+                Some(repo) => format!("{repo}:"),
+                None => "(no repos)".into(),
+            }
+        ));
+        return out;
+    }
+    for record in &records {
+        let name = match text(&record["repo"]) {
+            "" => "the repo",
+            repo => repo,
+        };
+        let full = |key: &str| {
+            let value = text(&record[key]);
+            if value.is_empty() {
+                "unknown".to_string()
+            } else {
+                value.to_string()
+            }
+        };
+        out.push_str(&format!(
+            "\n{name}: {} to {} on {}\n",
+            short(&record["commit"]),
+            text(&record["branch"]),
+            super::date_of_millis(text(&record["at"]))
+        ));
+        out.push_str(&format!("  commit {}\n", full("commit")));
+        out.push_str(&format!("  tree   {}\n", full("tree")));
+        out.push_str(&format!(
+            "  push   {}..{} of {}, release brief {}\n",
+            match text(&record["from"]) {
+                "" => "new".to_string(),
+                _ => short(&record["from"]),
+            },
+            short(&record["commit"]),
+            text(&record["branch"]),
+            record["brief_id"].as_str().unwrap_or("unknown")
+        ));
+        out.push_str(&match record["check_id"].as_str() {
+            Some(check) => format!(
+                "  check  {check} passed at this tree: checks reuse its passes while {name} is unchanged\n"
+            ),
+            None => "  check  none passed at this tree: no check reuses this release\n".into(),
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_shows_commit_tree_when_and_the_brief_per_repo() {
+        let records = serde_json::json!([
+            {
+                "workspace_id": "booking",
+                "repo": "api",
+                "branch": "main",
+                "from": "1111111aaaa",
+                "commit": "2222222bbbbcccc",
+                "tree": "3333333dddd",
+                "at": "1764800000000",
+                "by": "user",
+                "brief_id": "brief-9",
+                "check_id": "check-12"
+            },
+            {
+                "workspace_id": "booking",
+                "repo": "web",
+                "branch": "main",
+                "from": "",
+                "commit": "4444444eeee",
+                "tree": "5555555ffff",
+                "at": "1764800000000",
+                "by": "user",
+                "brief_id": "brief-10"
+            }
+        ]);
+        let text = format_last("booking", None, &records);
+        assert!(
+            text.starts_with("Last release per repo of booking:\n"),
+            "{text}"
+        );
+        assert!(text.contains("\napi: 2222222 to main on "), "{text}");
+        assert!(text.contains("  commit 2222222bbbbcccc\n"), "{text}");
+        assert!(text.contains("  tree   3333333dddd\n"), "{text}");
+        assert!(
+            text.contains("  push   1111111..2222222 of main, release brief brief-9\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  check  check-12 passed at this tree"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  push   new..4444444 of main, release brief brief-10\n"),
+            "{text}"
+        );
+        assert!(text.contains("  check  none passed at this tree"), "{text}");
+        let none = format_last("booking", Some("api"), &serde_json::json!([]));
+        assert!(none.contains("api: no release recorded yet"), "{none}");
+    }
 
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(str::to_string).collect()

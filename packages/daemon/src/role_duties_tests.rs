@@ -177,6 +177,8 @@ impl Fixture {
                 test_level_reason: None,
                 by: by.map(AgentId),
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .map_err(|error| error.to_string())?;
         Ok(self
@@ -538,6 +540,7 @@ fn each_subscription_wakes_its_role_once() {
                 from: "a".repeat(40),
                 to: "b".repeat(40),
                 at: "1".into(),
+                overrides: Vec::new(),
             })
             .unwrap();
         f.daemon.notify_plan_landed(&plan, since).unwrap();
@@ -795,6 +798,8 @@ fn a_roles_changes_to_a_plan_are_attributed_and_told() {
         test_level_reason: None,
         by: None,
         runs_on: None,
+        cloud_primary: None,
+        local_reason: None,
     };
     let last = |f: &Fixture| {
         f.daemon
@@ -836,6 +841,8 @@ fn a_roles_changes_to_a_plan_are_attributed_and_told() {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         },
     )
     .unwrap();

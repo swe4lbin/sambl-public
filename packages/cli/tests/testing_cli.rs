@@ -641,7 +641,11 @@ fn max_workers_and_workspace_sliders_round_trip() {
 
     // Max workers: unset is no limit; set, shown, cleared.
     let text = sambl(&url, &root, &["plan", "settings", "--run", "run-1"]);
-    assert!(text.ends_with("max_workers: none (default)\n"), "{text}");
+    assert!(text.contains("\nmax_workers: none (default)\n"), "{text}");
+    assert!(
+        text.ends_with("\n  Claude account now: Main (default account)\n"),
+        "{text}"
+    );
     let info = json(
         &url,
         &root,
@@ -660,7 +664,7 @@ fn max_workers_and_workspace_sliders_round_trip() {
     let snap = snapshot(&url);
     assert_eq!(snap["runs"][0]["settings"]["max_workers"], 3);
     let text = sambl(&url, &root, &["plan", "settings", "--run", "run-1"]);
-    assert!(text.ends_with("max_workers: 3 (plan)\n"), "{text}");
+    assert!(text.contains("\nmax_workers: 3 (plan)\n"), "{text}");
     for bad in ["0", "9", "many"] {
         let error = refused(
             &url,
@@ -683,6 +687,63 @@ fn max_workers_and_workspace_sliders_round_trip() {
         ],
     );
     assert!(info["settings"].get("max_workers").is_none(), "{info}");
+
+    // Claude account: an unknown one is refused by the daemon; the default
+    // one and "Stay on this account" are kept, inherit clears the pick.
+    let error = refused(
+        &url,
+        &root,
+        &[
+            "plan",
+            "settings",
+            "--run",
+            "run-1",
+            "--claude-account",
+            "nobody",
+        ],
+    );
+    assert!(error.contains("unknown Claude account nobody"), "{error}");
+    let info = json(
+        &url,
+        &root,
+        &[
+            "plan",
+            "settings",
+            "--run",
+            "run-1",
+            "--claude-account",
+            "main",
+            "--stay-on-account",
+            "on",
+            "--json",
+        ],
+    );
+    assert_eq!(info["settings"]["claude_account"], "main", "{info}");
+    assert_eq!(info["settings"]["claude_stay_on_account"], true, "{info}");
+    assert_eq!(
+        info["claude_account_now"],
+        serde_json::json!({"label": "Main", "source": "set on this plan"})
+    );
+    let info = json(
+        &url,
+        &root,
+        &[
+            "plan",
+            "settings",
+            "--run",
+            "run-1",
+            "--claude-account",
+            "inherit",
+            "--stay-on-account",
+            "off",
+            "--json",
+        ],
+    );
+    assert!(info["settings"].get("claude_account").is_none(), "{info}");
+    assert!(
+        info["settings"].get("claude_stay_on_account").is_none(),
+        "{info}"
+    );
 
     // The other settings from the same tables: plan, global, workspace.
     let info = json(

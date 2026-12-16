@@ -92,7 +92,7 @@ While it is on:
   `SAMBL_CLAUDE_BIN`, puts the fakes first on PATH, gives the child a
   `SAMBL_DATA_DIR` and `SAMBL_WORKTREE_ROOT` of the test's own
   (`sambl_test_fakes::scratch_dir()`, under the cargo target dir), a
-  `SAMBL_AUTOSTART_KEY` under `HKEY_CURRENT_USER\Software\SamblTest` (so
+  scratch `SAMBL_AUTOSTART_KEY` (so the private build's
   `sambl daemon autostart` never writes the real sign-in list), and
   removes a worker pane's variables (`SAMBL_DAEMON_URL`,
   `SAMBL_DAEMON_TOKEN`, `SAMBL_RUN_ID`, ...; `sambl_test_fakes::PANE_ENV`). Variables the test sets on the
@@ -135,34 +135,9 @@ While it is on:
   On Windows `spawn` starts the process suspended and joins it to the job
   before it runs; `adopt` joins a process that already runs.
 - Never set `SAMBL_TEST_FAKE_DIR` to a folder holding real agents.
-- Check hosts (docs/adr/007-remote-check-host.md) are reached through the
-  fake ssh only: `sambl_test_fakes::fake_ssh()` (`src/fake_ssh.rs`, built
-  beside the fake agents; `isolate` sets `SAMBL_SSH` to it, and in-process
-  daemons take it in `daemon.checks.ssh`). In test mode the daemon refuses
-  an ssh without `FAKE_SSH_MARKER`. The fake insists on the daemon's safe
-  options, records calls in `<host>/ssh-calls.log`, and runs the remote
-  command locally with Git for Windows' `sh` (no Git system config, so no
-  CRLF) in the host's folder: `<fake bin dir>/../fake-remote/<host>`, or the
-  folder a `<host>.dir` file there names (tests point it at a `TempGuard`).
-  Give the host a base folder below it as `sh` sees it
-  (`sambl_test_fakes::sh_path`), so the real runner script runs and pushes
-  reach a local `git-receive-pack`. Fake `systemd-run` and `systemctl`
-  (`src/fake_remote/`) record units in `<host>/units` and
-  `<host>/systemctl.log` and kill a unit's process group. Marker files in
-  the host's folder: `unreachable`, `host-key` (the offered key; default
-  `FAKE_HOST_KEY`), `refuse-login`, `no-systemd-user`. Each remote command
-  starts several `sh` processes, slow on a loaded machine: give waits for
-  remote checks minutes, not seconds (`check_host_tests.rs`).
-- Check host power is tested against `sambl_test_fakes::FakeScaleway`
-  (`src/fake_scaleway.rs`): an HTTP server on a free port with one server
-  that starts after a few state reads and stops on `poweroff`; tied to a fake
-  host (`with_host`), it keeps that host's `unreachable` marker while the
-  server does not run. It records requests and whether they carried the
-  right token, never the token. In-process daemons take its URL in
-  `daemon.checks.scaleway_api` (a `sambld` in `SAMBL_SCALEWAY_API_URL`) and a
-  short `daemon.checks.boot_poll`; tests drive the idle power-off with
-  `power_jobs_at(<a later Instant>)` instead of waiting. In test mode the
-  daemon calls no real Scaleway API.
+- The fakes of the remote check host (fake ssh, fake remote commands, fake
+  power provider) belong to a private-build feature, not in the public
+  version (docs/check-host-and-cloud-ops.md in the private build).
 
 `sambl-test-fakes` is a dev-dependency only. Its build script compiles the
 fake with the same `rustc`, so nothing extra needs to be installed.

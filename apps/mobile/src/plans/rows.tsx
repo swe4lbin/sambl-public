@@ -5,6 +5,7 @@
  */
 import { memo, type ReactNode } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
+import Svg, { Path } from 'react-native-svg';
 
 import { StatusMark } from '@/components/StatusMark';
 import { Text } from '@/components/Text';
@@ -69,6 +70,20 @@ const Meta = ({ children, tone, testID }: { children: string; tone?: string; tes
   <Text variant="meta" tone={tone} testID={testID}>{children}</Text>
 );
 
+/** A pushpin on a 24-unit grid, as on the desktop (PlanContact.tsx). */
+const PIN_PATH = 'M9.5 4.5h5l-.8 5.5 2.8 3H7.5l2.8-3-.8-5.5ZM12 13v6.5';
+
+/** The small faint pin on a kept plan's row (and next to the plan screen's Keep toggle). */
+export function PinMark({ testID, tone = color.faint, size: side = 13 }: { testID?: string; tone?: string; size?: number }) {
+  return (
+    <View testID={testID} accessible accessibilityLabel="Kept" style={styles.pin}>
+      <Svg width={side} height={side} viewBox="0 0 24 24">
+        <Path d={PIN_PATH} stroke={tone} strokeWidth={1.8} fill="none" strokeLinecap="round" strokeLinejoin="round" />
+      </Svg>
+    </View>
+  );
+}
+
 export const PlanListRow = memo(function PlanListRow({ row, onPress }: { row: PlanRow; onPress: (row: PlanRow) => void }) {
   return (
     <Row
@@ -78,14 +93,16 @@ export const PlanListRow = memo(function PlanListRow({ row, onPress }: { row: Pl
       title={row.title}
       right={
         <View style={styles.right}>
+          {row.kept ? <PinMark testID={`plan-kept-${row.runId}`} /> : null}
           {row.needsYou ? <Meta tone={color.want} testID={`plan-needs-${row.runId}`}>{`● ${row.needsYou}`}</Meta> : null}
           <Meta>{row.progress}</Meta>
         </View>
       }
       line={row.now}
+      lineRight={<Meta tone={color.faint} testID={`plan-contact-${row.runId}`}>{row.contact.text}</Meta>}
       nested={row.nested}
       onPress={() => onPress(row)}
-      label={`${row.nested ? 'Subplan: ' : ''}${row.title}. ${row.statusWord}. ${row.progress} steps.${row.needsYou ? ` ${row.needsYou} need you.` : ''} ${row.now}`}
+      label={`${row.nested ? 'Subplan: ' : ''}${row.title}. ${row.statusWord}. ${row.progress} steps.${row.needsYou ? ` ${row.needsYou} need you.` : ''}${row.kept ? ' Kept.' : ''} ${row.now}. ${row.contact.detail}.`}
     />
   );
 });
@@ -210,14 +227,23 @@ export function AgentListRow({ row, onTerminal, actions }: { row: AgentRow; onTe
       mark={row.mark}
       markLabel={row.activity}
       title={row.role === 'coordinator' || row.title.toLowerCase().startsWith(row.roleLabel.toLowerCase()) ? row.title : `${row.roleLabel} · ${row.title}`}
-      right={<Meta tone={row.mark === 'blocking' ? color.want : undefined} testID={`agent-activity-${row.agentId}`}>{row.activity}</Meta>}
+      right={
+        <View style={styles.right}>
+          {row.account ? (
+            <View style={styles.account} testID={`agent-account-${row.agentId}`}>
+              <Meta tone={color.text2}>{row.account}</Meta>
+            </View>
+          ) : null}
+          <Meta tone={row.mark === 'blocking' ? color.want : undefined} testID={`agent-activity-${row.agentId}`}>{row.activity}</Meta>
+        </View>
+      }
       line={row.line}
       lineRight={
         <Pressable testID={`agent-terminal-${row.agentId}`} accessibilityRole="link" accessibilityLabel="Open its terminal" hitSlop={8} onPress={onTerminal}>
           <Text variant="secondary" tone={color.text2}>Terminal ›</Text>
         </Pressable>
       }
-      label={`${row.roleLabel} ${row.title}. ${row.activity}.${row.line ? ` ${row.line}.` : ''}`}
+      label={`${row.roleLabel} ${row.title}. ${row.activity}.${row.account ? ` Claude account ${row.account}.` : ''}${row.line ? ` ${row.line}.` : ''}`}
     >
       {actions}
     </Row>
@@ -266,7 +292,9 @@ const styles = StyleSheet.create({
   line: { flexDirection: 'row', alignItems: 'center', gap: space.s },
   title: { flex: 1 },
   right: { flexDirection: 'row', alignItems: 'center', gap: space.s },
+  pin: { flexShrink: 0 },
   actions: { paddingLeft: 20 + space.m, gap: space.xs },
+  account: { paddingHorizontal: 6, borderRadius: radius.pill, backgroundColor: color.ghost },
   count: { minWidth: 22, height: 22, paddingHorizontal: 6, borderRadius: radius.pill, backgroundColor: color.ghost, alignItems: 'center', justifyContent: 'center' },
   head: { paddingHorizontal: space.l, paddingTop: space.xl, paddingBottom: space.s, gap: 2 },
   headLine: { flexDirection: 'row', alignItems: 'center', gap: space.s },

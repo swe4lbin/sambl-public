@@ -30,6 +30,8 @@ fn turn_end(f: &mut Fixture, run: &RunId, agent: &AgentId, message: &str) {
             event: "stop".into(),
             message: message.into(),
             context_tokens: None,
+            limit: None,
+            error: None,
         })
         .unwrap();
 }
@@ -100,6 +102,8 @@ fn a_turn_end_waits_until_typed_input_but_not_terminal_chatter() {
             event: "idle".into(),
             message: "Should I split the stage in two?".into(),
             context_tokens: None,
+            limit: None,
+            error: None,
         })
         .unwrap();
     assert_eq!(waiting_items(&f).len(), 1);
@@ -165,7 +169,10 @@ fn workers_wait_only_with_a_question_until_their_attempt_ends() {
         .append(&Event::AttemptCreated {
             attempt: StageAttempt {
                 briefed_knowledge: Vec::new(),
+                start_commits: Vec::new(),
                 cloud: None,
+                handover: None,
+                brief_sections: None,
                 id: "attempt-w".into(),
                 run_id: run.clone(),
                 stage_id: StageId("stage-w".into()),
@@ -279,6 +286,8 @@ fn an_open_brief_of_the_turn_stands_for_its_waiting_item() {
             event: "idle".into(),
             message: "TL;DR: I asked which database the cache should use.".into(),
             context_tokens: None,
+            limit: None,
+            error: None,
         })
         .unwrap();
     assert!(waiting_items(&f).is_empty());

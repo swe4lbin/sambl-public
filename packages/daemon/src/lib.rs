@@ -2,6 +2,21 @@
 //! and the API. The UI submits intents (`Command`) and renders resulting
 //! events — it never mutates state directly.
 
+// The public build (no check host, no cloud workers: build.rs) leaves the
+// code that only served them unused; the private build keeps every lint.
+#![cfg_attr(
+    not(all(sambl_check_host, sambl_cloud)),
+    allow(
+        dead_code,
+        unused_imports,
+        unused_mut,
+        unused_variables,
+        unused_assignments
+    )
+)]
+
+mod account_move;
+mod account_switch;
 mod activity;
 mod agent_replies;
 mod app_api;
@@ -16,24 +31,61 @@ mod briefs;
 mod chat_answers;
 mod chat_files;
 mod check_base;
+#[cfg(sambl_check_host)]
 mod check_host;
+// The public build has no check host: every check runs on this PC (build.rs).
+#[cfg(not(sambl_check_host))]
+#[path = "check_host_off.rs"]
+mod check_host;
+mod check_inputs;
 mod checkout_guard;
 mod checks;
+mod claude_accounts;
+mod claude_setup;
 mod clock;
+// The public build has no cloud workers: every stage runs on this PC
+// (build.rs). `cloud_off` stands in for the modules the rest names.
+#[cfg(not(sambl_cloud))]
+mod cloud_off;
+#[cfg(not(sambl_cloud))]
+use cloud_off::*;
+#[cfg(sambl_cloud)]
 mod cloud;
+#[cfg(sambl_cloud)]
+mod cloud_checks;
+#[cfg(sambl_cloud)]
+mod cloud_default;
+#[cfg(sambl_cloud)]
 mod cloud_intake;
+#[cfg(sambl_cloud)]
 mod cloud_mailbox;
+#[cfg(sambl_cloud)]
 mod cloud_push;
+#[cfg(sambl_cloud)]
+mod cloud_push_retry;
+#[cfg(sambl_cloud)]
 mod cloud_start;
+#[cfg(sambl_cloud)]
+mod cloud_switch;
+#[cfg(sambl_cloud)]
+mod cloud_verify;
 mod cmdline;
+mod contact;
+#[cfg(sambl_cloud)]
+mod credential_holds;
 mod decisions;
 mod deliver;
 pub mod deploy;
 mod dialog;
 mod disk;
+mod earlier_work;
 mod family;
 mod fork;
+#[cfg(sambl_cloud)]
+mod git_credentials;
+mod handover;
 pub mod http;
+mod keep;
 mod keep_awake;
 mod knowledge;
 mod knowledge_digest;
@@ -42,12 +94,16 @@ mod knowledge_orphaned;
 mod knowledge_rank;
 mod knowledge_release;
 mod knowledge_review;
+mod knowledge_search;
 mod knowledge_sync;
 mod landing;
 pub mod lifecycle;
+mod low_memory;
 mod memory;
+mod memory_wait;
 mod messages;
 mod multirepo;
+mod pagefile;
 mod path_open;
 mod plan_base;
 mod plan_notes;
@@ -61,6 +117,7 @@ mod release;
 mod remote;
 mod replay;
 mod repo_watch;
+pub mod reserve;
 mod restart_notice;
 mod restart_wake;
 mod risky;
@@ -76,15 +133,22 @@ mod sleep;
 mod sliders;
 mod snapshot_flight;
 mod stall;
+mod step_watch;
 pub mod supervise;
 mod tailscale;
 mod test_levels;
 pub mod test_mode;
 mod testing_brief;
+mod token_leak;
 mod trust;
 mod upkeep;
+mod usage;
+mod usage_limit;
+mod verify_reuse;
 mod waiting;
 mod waits;
+mod warm_build;
+mod work_tree;
 pub mod worktrees;
 use sambl_journal::{Journal, JournalError};
 use sambl_natives::pty::RealPty;
@@ -133,6 +197,8 @@ struct LandingCheck {
     nothing_to_land: bool,
     /// The latest passing final verification and the commit it checked here.
     verified: Option<(String, String)>,
+    /// The refusals this landing goes past, for its record (`RunLanded`).
+    overrides: Vec<String>,
 }
 
 impl LandingCheck {
@@ -164,6 +230,11 @@ pub struct LandingInputs {
     verification: Option<Check>,
     /// Its Verify plan checks running now: landing waits for them.
     running_check: Option<String>,
+    /// Plan-wide refusals from its stages (Verify plan not passed, failed
+    /// stages) that the landing's overrides leave standing.
+    stage_blocking: Vec<String>,
+    /// The refusals the landing's overrides go past, with who and why.
+    overridden: Vec<String>,
     /// Finished multi-repo attempts of stages that are not done: a merge
     /// into only some of their repos must not land (`multirepo`).
     unfinished: Vec<multirepo::UnfinishedAttempt>,
@@ -302,9 +373,13 @@ impl LandingInputs {
     fn full_check(&self, plan: PlanRepoBranch) -> Result<LandingCheck, DaemonError> {
         let mut check = self.check(plan)?;
         let partial = multirepo::partially_merged_stages(&self.run, &self.unfinished);
-        for (at, reason) in partial.into_iter().enumerate() {
+        let plan_wide = partial
+            .into_iter()
+            .chain(self.stage_blocking.iter().cloned());
+        for (at, reason) in plan_wide.enumerate() {
             check.blocking.insert(at, reason);
         }
+        check.overrides = self.overridden.clone();
         Ok(check)
     }
 
@@ -432,6 +507,7 @@ impl LandingInputs {
             blocking,
             nothing_to_land,
             verified,
+            overrides: Vec::new(),
         })
     }
 
@@ -656,7 +732,9 @@ pub struct Daemon {
     journal: Journal,
     /// None for in-memory journals: their launches retain the historical argv.
     omp_sessions: Option<PathBuf>,
-    /// Claude Code config root, consulted for transcripts before `--resume`.
+    /// The default Claude account's config folder, consulted for its
+    /// panes' transcripts before `--resume`. Panes on another account use
+    /// theirs (`claude_folder_of`).
     claude_config: Option<PathBuf>,
     /// HTTP endpoint injected into agents for worker CLI callbacks.
     daemon_url: String,
@@ -688,6 +766,12 @@ pub struct Daemon {
     worktree_root: PathBuf,
     /// Free space on a volume; injectable for tests.
     free_space: disk::FreeSpaceProbe,
+    /// How long a cloud start's launcher may run (`cloud_start::START_TIMEOUT`;
+    /// shorter in tests).
+    pub(crate) cloud_start_timeout: std::time::Duration,
+    /// The sccache checks get (`warm_build`): `None` = look for it,
+    /// `Some(None)` = none, as a test or harness set it.
+    warm_wrapper: Option<Option<PathBuf>>,
     /// Installed dependency size per lockfile key, measured link-safely.
     dependency_sizes: HashMap<String, u64>,
     /// When the periodic free-space check last ran.
@@ -710,6 +794,17 @@ pub struct Daemon {
     memory: memory::PaneMemory,
     /// Running attempts' progress signals, for stalled workers (see `stall`).
     stall: stall::StallState,
+    usage_limits: usage_limit::UsageLimitState,
+    /// Panes whose Claude conversation waits to move to another account
+    /// (`account_move`).
+    account_moves: account_move::AccountMoveState,
+    /// Switching Claude accounts at a limit: the tick, its items
+    /// (`account_switch`).
+    account_switch: account_switch::AccountSwitchState,
+    /// Claude usage: the off-lock scanner and the near-limit item (`usage`).
+    usage: usage::UsageState,
+    /// The Claude account folders' readiness (`claude_setup`).
+    claude_accounts: claude_setup::AccountWatch,
     /// Running cloud attempts' mailbox: polls, stalls, follow-ups (see
     /// `cloud_mailbox`).
     cloud_mail: cloud_mailbox::MailboxState,
@@ -722,6 +817,8 @@ pub struct Daemon {
     waiting: waiting::WaitingState,
     /// What each live agent is doing, for the window (`activity`).
     activity: activity::ActivityState,
+    /// The user's last contact per run, noted live (`contact`).
+    contact: contact::ContactState,
     /// Waiting CLIs and undelivered answers (`briefs`).
     briefs: briefs::BriefState,
     /// Knowledge changes live agents have not seen yet (`knowledge_digest`).
@@ -762,6 +859,8 @@ pub struct Daemon {
     /// When `poll_exits` last finished, to share one poll between open
     /// streams and requests.
     last_poll: Option<std::time::Instant>,
+    /// Low-memory mode (`low_memory`): full snapshots wait, upkeep pauses.
+    pub(crate) low_memory: bool,
     /// When unlanded knowledge origins were last checked for a landing or
     /// a deleted plan branch (`sync_knowledge_origins_periodically`).
     knowledge_synced: Option<std::time::Instant>,
@@ -782,6 +881,14 @@ pub struct Daemon {
     /// The diff of the attempt whose worker done is being served, taken
     /// outside the lock (`risky::DiffJob`); consumed by that worker done.
     risky_diff: Option<risky::DiffResult>,
+    /// The HEADs of the checkout of the attempt whose worker done is being
+    /// served (its id, the commits), read outside the lock
+    /// (`check_base::StartHeadsJob`): the next attempt's start commits when
+    /// the worker is reused.
+    start_heads: Option<(String, Vec<AttemptStartCommit>)>,
+    /// Per attempt waiting to start, the plan branch file list its fresh
+    /// brief carries, read outside the lock (`earlier_work`).
+    changed_files: HashMap<String, String>,
     /// Checks in flight (see `checks`).
     checks: checks::CheckRunner,
     /// The journal's folder (check logs live below it); `None` in memory.
@@ -1261,8 +1368,9 @@ fn default_daemon_url() -> &'static str {
     }
 }
 
-/// Claude Code's config folder, for transcript lookups. Under test, a
-/// folder of its own: tests never read the user's `~/.claude/projects`.
+/// The default Claude account's config folder, for transcript lookups.
+/// Under test, a folder of its own: tests never read the user's
+/// `~/.claude/projects`.
 fn claude_config_dir() -> Option<PathBuf> {
     if test_mode::active() {
         Some(std::env::temp_dir().join("sambl-test-claude-config"))
@@ -1279,6 +1387,12 @@ const MAX_ATTEMPTS: u32 = 3;
 const RESTARTED_REASON: &str = "restarted on request";
 /// Start of every exit reason a daemon restart gives an attempt it ended.
 const RESTART_REASON_PREFIX: &str = "daemon restart";
+/// The exit code Windows gives console processes it ends at shutdown or
+/// sign-out (DBG_TERMINATE_PROCESS, 0x40010004).
+const SHUTDOWN_EXIT_CODE: u32 = 0x4001_0004;
+/// Start of the exit reason of an attempt whose worker Windows ended at
+/// shutdown: interrupted like a restart, so it uses up no retry.
+const SHUTDOWN_REASON_PREFIX: &str = "retryable: Windows shutdown";
 /// Branches offered, and recommended over a checked-out branch that deploys,
 /// as a plan's base.
 const INTEGRATION_BRANCHES: [&str; 4] = ["develop", "dev", "development", "staging"];
@@ -1373,7 +1487,7 @@ fn session_cli_path() -> Result<String, String> {
     cli_path(
         &daemon_exe,
         &daemon_cwd,
-        &std::env::var_os("PATH").unwrap_or_default(),
+        &sambl_natives::git::child_path(&std::env::var_os("PATH").unwrap_or_default()),
         std::env::var_os("SAMBL_CLI_BIN").as_deref(),
         // A test daemon's panes must run the CLI built with it: on PATH
         // there may be an old one, or the live daemon's.
@@ -1551,7 +1665,11 @@ fn orchestrator_context_prompt(
     } else {
         format!("{notes}\n")
     };
-    let notes_prompt = plan_notes::orchestrator_notes_prompt(run_id);
+    let notes_prompt = format!(
+        "{} {}",
+        plan_notes::orchestrator_notes_prompt(run_id),
+        handover::orchestrator_handover_prompt(run_id)
+    );
     let sliders_prompt = sliders::orchestrator_sliders_prompt(run_id);
     let testing = testing_context(&ctx.testing.unwrap_or_else(|| {
         effective_testing(&GlobalSettings::default(), None, &PlanSettings::default())
@@ -1916,6 +2034,7 @@ impl Daemon {
         ));
         let journal = Journal::open(path)?;
         let instance_id = journal.instance_id()?;
+        let instance_id_for_accounts = instance_id.clone();
         let mut d = Self {
             memory: memory::PaneMemory::for_instance(&instance_id),
             instance_id,
@@ -1937,15 +2056,23 @@ impl Daemon {
             request_trace: None,
             worktree_root: disk::initial_worktree_root(),
             free_space: disk::default_probe(),
+            cloud_start_timeout: cloud_start::START_TIMEOUT,
+            warm_wrapper: None,
             dependency_sizes: HashMap::new(),
             last_disk_check: None,
             reaper: None,
             stall: stall::StallState::default(),
+            usage_limits: usage_limit::UsageLimitState::default(),
+            account_moves: account_move::AccountMoveState::default(),
+            account_switch: account_switch::AccountSwitchState::default(),
+            usage: usage::UsageState::default(),
+            claude_accounts: claude_setup::AccountWatch::new(&instance_id_for_accounts),
             cloud_mail: Default::default(),
             trust: HashMap::new(),
             dialogs: Default::default(),
             waiting: Default::default(),
             activity: Default::default(),
+            contact: Default::default(),
             briefs: Default::default(),
             knowledge_digests: Default::default(),
             release: Default::default(),
@@ -1960,6 +2087,7 @@ impl Daemon {
             removing: HashSet::new(),
             sizes: disk::SizeCache::default(),
             last_poll: None,
+            low_memory: false,
             knowledge_synced: None,
             repo_scan_budget: worktrees::ScanBudget::default(),
             setups: setup::SetupState::default(),
@@ -1968,6 +2096,8 @@ impl Daemon {
             remote: remote::RemoteState::default(),
             push: Default::default(),
             risky_diff: None,
+            start_heads: None,
+            changed_files: HashMap::new(),
             checks: checks::CheckRunner::default(),
             data_dir: path.parent().map(Path::to_path_buf),
             scratch_temp_override: None,
@@ -2002,6 +2132,7 @@ impl Daemon {
     pub fn over_journal(journal: Journal) -> Result<Self, DaemonError> {
         let next_id = journal.latest_seq()?.saturating_add(1);
         let instance_id = journal.instance_id()?;
+        let instance_id_for_accounts = instance_id.clone();
         Ok(Self {
             memory: memory::PaneMemory::for_instance(&instance_id),
             instance_id,
@@ -2022,15 +2153,23 @@ impl Daemon {
             request_trace: None,
             worktree_root: disk::initial_worktree_root(),
             free_space: disk::default_probe(),
+            cloud_start_timeout: cloud_start::START_TIMEOUT,
+            warm_wrapper: None,
             dependency_sizes: HashMap::new(),
             last_disk_check: None,
             reaper: None,
             stall: stall::StallState::default(),
+            usage_limits: usage_limit::UsageLimitState::default(),
+            account_moves: account_move::AccountMoveState::default(),
+            account_switch: account_switch::AccountSwitchState::default(),
+            usage: usage::UsageState::default(),
+            claude_accounts: claude_setup::AccountWatch::new(&instance_id_for_accounts),
             cloud_mail: Default::default(),
             trust: HashMap::new(),
             dialogs: Default::default(),
             waiting: Default::default(),
             activity: Default::default(),
+            contact: Default::default(),
             briefs: Default::default(),
             knowledge_digests: Default::default(),
             release: Default::default(),
@@ -2045,6 +2184,7 @@ impl Daemon {
             removing: HashSet::new(),
             sizes: disk::SizeCache::default(),
             last_poll: None,
+            low_memory: false,
             knowledge_synced: None,
             repo_scan_budget: worktrees::ScanBudget::default(),
             setups: setup::SetupState::default(),
@@ -2053,6 +2193,8 @@ impl Daemon {
             remote: remote::RemoteState::default(),
             push: Default::default(),
             risky_diff: None,
+            start_heads: None,
+            changed_files: HashMap::new(),
             checks: checks::CheckRunner::default(),
             data_dir: None,
             scratch_temp_override: None,
@@ -2103,6 +2245,9 @@ impl Daemon {
             .iter()
             .map(|agent| (agent.id.clone(), agent.clone()))
             .collect();
+        // Panes with an agent when the previous daemon stopped: an awake
+        // pane without one was dead and stays so (an Exited sleep).
+        let running: HashSet<PaneId> = agents.iter().map(|agent| agent.pane_id.clone()).collect();
 
         for attempt in attempts.iter().filter(|attempt| {
             matches!(
@@ -2264,15 +2409,46 @@ impl Daemon {
             }
         }
 
+        // Orchestrator panes a newer one replaced before replacements were
+        // recorded (2026-12-01: crashed ones beside the one `plan start`
+        // launched) are closed, so none wakes beside it.
+        let replaced = match self.replace_stale_orchestrators(&panes, &running, &worker_panes) {
+            Ok(replaced) => replaced,
+            Err(error) => {
+                problems.push(format!("replaced orchestrator panes: {error}"));
+                HashSet::new()
+            }
+        };
+
         let mut previous = Vec::new();
         for pane in panes {
-            if worker_panes.contains(&pane.id) {
+            if worker_panes.contains(&pane.id) || replaced.contains(&pane.id) {
                 continue;
             }
             let Some(restart) = pane.restart.clone() else {
                 continue;
             };
             if AgentCli::from_binary(&restart.profile.binary).is_some() {
+                if pane.sleeping.is_none() && !running.contains(&pane.id) {
+                    // An archived plan's is closed by upkeep (`close_dead_panes`).
+                    if family::find_run(&runs, &pane.run_id)
+                        .is_some_and(|run| family::effectively_archived(&runs, run))
+                    {
+                        continue;
+                    }
+                    // Dead before the restart: asleep as exited, not woken
+                    // as if it had been awake. Messages still wake it.
+                    let screen = self
+                        .screen_file(&pane.id)
+                        .and_then(|file| std::fs::read_to_string(file).ok())
+                        .unwrap_or_default();
+                    self.mark_exited(&pane, screen)?;
+                    if self.has_pending_for(&pane.id)? {
+                        let pane = self.pane(&pane.id)?;
+                        self.wake_for_messages(&pane)?;
+                    }
+                    continue;
+                }
                 // Agent panes come back asleep; those with queued messages
                 // wake on their own, and with `after_restart: previous` those
                 // that were awake. Never a blank conversation.
@@ -2443,6 +2619,9 @@ impl Daemon {
                     slider_suggestions: Vec::new(),
                     forked_from: None,
                     ownership: Default::default(),
+                    last_user_contact: None,
+                    contact_recorded: true,
+                    kept: false,
                 };
                 Ok(vec![self.journal.append(&Event::RunCreated { run })?])
             }
@@ -2526,7 +2705,8 @@ impl Daemon {
                     if let Some(pane) = self.live_agent_pane(&agent_id)? {
                         self.touch_pane(&pane);
                     }
-                    seqs.extend(self.note_worker_progress(&agent_id.0)?);
+                    seqs.extend(self.note_user_pane_input(&agent_id)?);
+                    seqs.extend(self.note_typed_progress(&agent_id.0)?);
                 }
                 if typed_reply(&text) {
                     seqs.extend(self.answer_questions_from(&agent_id.0, None, None)?);
@@ -2568,52 +2748,7 @@ impl Daemon {
                     .journal
                     .append(&Event::AgentExited { agent_id, code })?])
             }
-            Command::PaneClose { pane_id } => {
-                // Bound agents die first so no orphan keeps the pane's ring
-                // warm; the pane row itself goes last. Panes outlive agents
-                // elsewhere, so close stays explicit (never implied by exit).
-                let doomed: Vec<AgentId> = self
-                    .journal
-                    .agents()
-                    .map(|agents| {
-                        agents
-                            .into_iter()
-                            .filter(|a| a.pane_id == pane_id)
-                            .map(|a| a.id)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut seqs = Vec::new();
-                for agent_id in doomed {
-                    if let Some(pty) = self.ptys.remove(&agent_id.0) {
-                        self.rings.remove(&agent_id.0);
-                        let code = self.stop_tree(&agent_id, &pty);
-                        seqs.push(
-                            self.journal
-                                .append(&Event::AgentExited { agent_id, code })?,
-                        );
-                    } else {
-                        // Known to the journal but never supervised here
-                        // (restart): record the exit so projections converge.
-                        seqs.push(self.journal.append(&Event::AgentExited {
-                            agent_id,
-                            code: 999,
-                        })?);
-                    }
-                }
-                self.forget_pane(&pane_id);
-                self.drop_pending_for(&pane_id);
-                seqs.extend(self.clear_attention(&messages_waiting_attention_id(&pane_id))?);
-                if let Some(file) = self.screen_file(&pane_id) {
-                    let _ = std::fs::remove_file(file);
-                }
-                seqs.push(self.journal.append(&Event::PaneClosed {
-                    pane_id: pane_id.clone(),
-                })?);
-                // Its agents' briefs have nobody left to hear the answer.
-                seqs.extend(self.close_pane_briefs(&pane_id)?);
-                Ok(seqs)
-            }
+            Command::PaneClose { pane_id } => self.close_pane(&pane_id, None),
             Command::PaneSleep { pane_id } => {
                 if self.pane_agent(&pane_id)?.is_none()
                     && self
@@ -2622,6 +2757,10 @@ impl Daemon {
                         .iter()
                         .any(|pane| pane.id == pane_id && pane.sleeping.is_none())
                 {
+                    // Its agent is gone already: it sleeps as exited.
+                    if let Some(seqs) = self.sleep_dead_pane(&pane_id)? {
+                        return Ok(seqs);
+                    }
                     return Err(DaemonError::Rejected(format!(
                         "pane {} has no live agent to put to sleep",
                         pane_id.0
@@ -2630,6 +2769,10 @@ impl Daemon {
                 self.sleep_pane(&pane_id, SleepReason::Requested)
             }
             Command::PaneWake { pane_id, fresh } => self.wake_pane(&pane_id, fresh),
+            Command::PaneMoveAccount {
+                pane_id,
+                account_id,
+            } => self.request_account_move(&pane_id, &account_id),
             Command::PanesWakePrevious => self.wake_previous_panes(),
             cmd @ Command::PlanAddStage { .. } => self.add_stage(cmd).map(|(_, seqs)| seqs),
             Command::PlanUpdateStage {
@@ -2683,6 +2826,38 @@ impl Daemon {
                         return Err(DaemonError::Rejected(format!(
                             "plan {reason}; clear the wait to start now (sambl plan edit --run {} --wait-for \"\")",
                             run_id.0
+                        )));
+                    }
+                }
+                // A cloud session's work is done when its result is taken
+                // in: one held for its failed checks is accepted (landed as
+                // a passing one); any other running session is refused, so
+                // its result commits are never left behind unmerged.
+                if status == StageStatus::Done && stage.status != StageStatus::Done {
+                    if let Some(attempt) = self
+                        .active_attempt(&run_id, &stage_id)?
+                        .filter(crate::cloud_mailbox::running_in_cloud)
+                    {
+                        if Self::holds_failed_checks(&attempt) {
+                            return self.accept_cloud_result(&attempt);
+                        }
+                        let phase = attempt
+                            .cloud
+                            .as_ref()
+                            .and_then(|cloud| cloud.intake.as_ref())
+                            .map(|intake| intake.phase);
+                        let now = match phase {
+                            Some(CloudIntakePhase::Landing | CloudIntakePhase::Checking) => {
+                                "its result is being taken in; the step finishes on its own once it lands and passes its intake check"
+                            }
+                            Some(CloudIntakePhase::Returned) => {
+                                "its result went back to the session for another round; the step finishes when its next done is taken in"
+                            }
+                            _ => "its session is still working; the step finishes when its done is taken in",
+                        };
+                        return Err(DaemonError::Rejected(format!(
+                            "{} runs as a cloud session: {now}. Marking it done would leave its result commits unmerged. Mark the step failed to stop it instead (its unmerged result commits are then dropped)",
+                            attempt.id
                         )));
                     }
                 }
@@ -2817,6 +2992,12 @@ impl Daemon {
                     seqs.extend(self.reconcile_runnable_stage(&run_id)?);
                     seqs.extend(self.reconcile_dependents(&run_id)?);
                 }
+                // Queued again (a retry of a failed stage): it starts like
+                // any queued stage, within the plan's max workers and start
+                // policy.
+                if status == StageStatus::Queued && stage.status != StageStatus::Queued {
+                    seqs.extend(self.reconcile_runnable_stage(&run_id)?);
+                }
                 if let Err(e) = self.journal.compact_progress() {
                     tracing::warn!("compact_progress: {e}");
                 }
@@ -2834,9 +3015,7 @@ impl Daemon {
                 urgent,
                 forward_of,
             } => {
-                if !self.journal.runs()?.iter().any(|run| run.id == run_id)
-                    && self.role_of_run(&run_id).is_none()
-                {
+                if !role_panes::is_conversation(&self.journal, &run_id)? {
                     return Err(DaemonError::Rejected(format!("unknown run {}", run_id.0)));
                 }
                 if from.trim().is_empty() || to.trim().is_empty() || body.trim().is_empty() {
@@ -2845,11 +3024,14 @@ impl Daemon {
                     ));
                 }
                 // A role's agent speaks as its role: its agent ID changes
-                // with every wake, the role's does not.
-                let from = match self.role_of_agent(from.trim()) {
-                    Some(role) => role.id,
+                // with every wake, the role's does not. In another
+                // workspace's plan it names its workspace too.
+                let sender = self.sender_role(&run_id, from.trim());
+                let mut from = match &sender {
+                    Some(role) => self.role_sender(role, &run_id),
                     None => from,
                 };
+                let mut run_id = run_id;
                 let mut route = MessageRoute {
                     urgent,
                     ..Default::default()
@@ -2862,7 +3044,29 @@ impl Daemon {
                     route.original = Some(original.id);
                 }
                 let to = match self.message_target(&run_id, &from, to.trim())? {
+                    // It would never be delivered: say so, not "sent".
+                    role_panes::Target::Role(to) if to == from => {
+                        return Err(DaemonError::Rejected(format!(
+                            "{to} cannot message itself: {} is a run of its own workspace. To reach the {to} of another workspace, send to {to}@<workspace>",
+                            run_id.0
+                        )));
+                    }
                     role_panes::Target::Plain(to) | role_panes::Target::Role(to) => to,
+                    // Filed in that role's own run: delivered and woken in
+                    // its workspace, and the sender named as a reply from
+                    // there reaches it.
+                    role_panes::Target::RoleOf { workspace, role } => {
+                        run_id = role_panes::role_run_id(&workspace, &role);
+                        if let Some(sender) = &sender {
+                            from = self.role_sender(sender, &run_id);
+                        }
+                        if from == role {
+                            return Err(DaemonError::Rejected(format!(
+                                "{role} cannot message itself: send to the {role} of another workspace"
+                            )));
+                        }
+                        role
+                    }
                     role_panes::Target::Routed(reason) => {
                         route.routed_from = Some(to.trim().to_string());
                         route.reason = Some(reason);
@@ -2896,6 +3100,9 @@ impl Daemon {
                 let mut seqs = vec![self.journal.append(&Event::MessageCreated {
                     message: message.clone(),
                 })?];
+                if message.from == "user" {
+                    seqs.extend(self.note_user_chat(&message.run_id)?);
+                }
                 // Any message to a worker (or its stage) answers its open
                 // question; a question from a worker then opens one.
                 let addressee = match self.addressed_stage(&message.run_id, &message.to)? {
@@ -2977,14 +3184,25 @@ impl Daemon {
                 event,
                 message,
                 context_tokens,
-            } => self.agent_waiting(
-                &run_id,
-                &agent_id,
-                attempt_id.as_deref(),
-                &event,
-                &message,
-                context_tokens,
-            ),
+                limit,
+                error,
+            } => {
+                // The daemon's own attempt record is used.
+                let _ = attempt_id;
+                let mut seqs = self.agent_waiting(
+                    &run_id,
+                    &agent_id,
+                    &event,
+                    &message,
+                    context_tokens,
+                    limit,
+                )?;
+                // An auth failure: its account needs setup (`claude_accounts`).
+                if let Some(error) = error.as_deref().filter(|_| event == "failure") {
+                    seqs.extend(self.note_claude_auth_failure(&agent_id, error)?);
+                }
+                Ok(seqs)
+            }
             Command::WorkerHeartbeat {
                 run_id,
                 attempt_id,
@@ -3066,7 +3284,14 @@ impl Daemon {
                 agent_id,
                 outcome,
                 summary,
+                handover,
             } => {
+                let handover = handover
+                    .as_deref()
+                    .map(checked_handover)
+                    .transpose()
+                    .map_err(DaemonError::Rejected)?
+                    .flatten();
                 let existing = self.journal.attempt(&attempt_id)?.ok_or_else(|| {
                     DaemonError::Rejected(format!("unknown attempt {attempt_id}"))
                 })?;
@@ -3098,7 +3323,7 @@ impl Daemon {
                     }
                     // Durable before Git moves: a crash after the merge is
                     // finished from Git at restart (`settle_pending_dones`).
-                    self.record_pending_done(&attempt, outcome, &summary)?;
+                    self.record_pending_done(&attempt, outcome, &summary, handover.as_deref())?;
                     if let Err(error) = self.merge_done_attempt(&run_id, &attempt) {
                         self.clear_pending_done(&attempt.id);
                         return Err(error);
@@ -3126,13 +3351,16 @@ impl Daemon {
                     )));
                 }
                 // The message, the attempt and its stage are one record.
-                let (message, events) = self.completion_events(
+                let (message, mut events) = self.completion_events(
                     &attempt,
                     &stage,
                     outcome,
-                    &summary,
+                    (&summary, handover.as_deref()),
                     (!summary.trim().is_empty()).then_some(summary.clone()),
                 );
+                if let Some(handover) = &handover {
+                    events.push(handover::handover_event(&attempt, Some(handover)));
+                }
                 let mut seqs = self.journal.append_all(&events)?;
                 self.clear_pending_done(&attempt.id);
                 seqs.extend(self.deliver_message(&message));
@@ -3168,8 +3396,13 @@ impl Daemon {
                 };
                 if let (Some(next), Some(worker)) = (reuse_next, attempt.agent_id.as_ref()) {
                     let checkout = Self::plan_checkout(&attempt).cloned();
+                    // The stored handover when the worker left one.
+                    let previous = handover.as_deref().map_or_else(
+                        || summary.chars().take(1200).collect::<String>(),
+                        str::to_string,
+                    );
                     if let Some(reused) =
-                        self.reuse_worker(&run_id, &next, worker, &summary, checkout)?
+                        self.reuse_worker(&run_id, &next, worker, &previous, checkout, &attempt.id)?
                     {
                         seqs.extend(reused);
                         return Ok(seqs);
@@ -3205,6 +3438,8 @@ impl Daemon {
                 clear_test_level,
                 test_level_reason,
                 runs_on,
+                cloud_primary,
+                local_reason,
                 by,
             } => {
                 let stage = self.stage_for_run(&run_id, &stage_id)?;
@@ -3230,6 +3465,13 @@ impl Daemon {
                             "--runs-on",
                             runs_on.is_some_and(|runs_on| Some(runs_on) != stage.runs_on),
                         ),
+                        (
+                            "--cloud-primary",
+                            cloud_primary.as_deref().is_some_and(|primary| {
+                                (!primary.is_empty()).then_some(primary)
+                                    != stage.cloud_primary.as_deref()
+                            }),
+                        ),
                     ];
                     let refused: Vec<&str> = locked
                         .iter()
@@ -3249,12 +3491,36 @@ impl Daemon {
                 let repos = repos
                     .map(|repos| self.checked_stage_repos(&run_id, &repos))
                     .transpose()?;
+                let cloud_primary = match cloud_primary {
+                    Some(primary) => Some(self.checked_cloud_primary(
+                        &run_id,
+                        &primary,
+                        repos.as_ref().unwrap_or(&stage.repos),
+                    )?),
+                    // New repos that leave the primary out drop it.
+                    None => stage
+                        .cloud_primary
+                        .as_ref()
+                        .filter(|primary| {
+                            repos
+                                .as_ref()
+                                .is_some_and(|repos| !repos.is_empty() && !repos.contains(primary))
+                        })
+                        .map(|_| String::new()),
+                };
                 let run = self
                     .journal
                     .runs()?
                     .into_iter()
                     .find(|r| r.id == run_id)
                     .ok_or_else(|| DaemonError::Rejected(format!("unknown run {}", run_id.0)))?;
+                let local_reason = self.edited_local_reason(
+                    &run,
+                    &stage_id,
+                    (stage.runs_on, stage.local_reason.as_deref()),
+                    runs_on,
+                    local_reason,
+                )?;
                 let test_level = self.stage_test_level_choice(
                     &run,
                     Some(&stage),
@@ -3283,6 +3549,8 @@ impl Daemon {
                     repos,
                     test_level,
                     runs_on,
+                    cloud_primary,
+                    local_reason,
                 })?];
                 if running && spec_changed {
                     let edited = self.stage_for_run(&run_id, &stage_id)?;
@@ -3291,12 +3559,36 @@ impl Daemon {
                 seqs.extend(self.reconcile_runnable_stage(&run_id)?);
                 Ok(seqs)
             }
-            Command::PlanRemoveStage { run_id, stage_id } => {
+            Command::PlanRemoveStage {
+                run_id,
+                stage_id,
+                reason,
+                by,
+            } => {
                 self.guard_mutable(&run_id, &stage_id, "remove")?;
+                // Sambl's Verify plan stage that has not passed: a skip of
+                // the final verification, recorded with the user's reason.
+                let stage = self.stage_for_run(&run_id, &stage_id)?;
+                let verify_skip = self.verify_removal_skip(&run_id, &stage, reason, by)?;
                 let mut seqs = vec![self.journal.append(&Event::StageRemoved {
                     run_id: run_id.clone(),
                     stage_id,
+                    verify_skip: verify_skip.clone(),
                 })?];
+                if let Some(why) = verify_skip {
+                    seqs.extend(self.check_message(
+                        &run_id,
+                        "orchestrator".into(),
+                        "verify_skipped",
+                        format!("{} removed", stage.title),
+                        format!(
+                            "The user removed {} ({}) before it passed, skipping this plan's final verification: {why}. It is not added again, and the skip is recorded on the landing.",
+                            stage.title, stage.id.0
+                        ),
+                        None,
+                        None,
+                    )?);
+                }
                 seqs.extend(self.reconcile_runnable_stage(&run_id)?);
                 // Removing a plan's last unfinished stage can finish it.
                 seqs.extend(self.reconcile_dependents(&run_id)?);
@@ -3511,6 +3803,9 @@ impl Daemon {
                         proposed_by: proposer.as_ref().map(|role| role.id.clone()),
                         ..Default::default()
                     },
+                    last_user_contact: None,
+                    contact_recorded: true,
+                    kept: false,
                 };
                 family::validate_plan_family(&self.journal.lean_snapshot()?, &run, None)
                     .map_err(DaemonError::Rejected)?;
@@ -3606,6 +3901,16 @@ impl Daemon {
             // Serving, `http` runs it stepwise (`archive`).
             Command::RunSetArchived { run_id, archived } => {
                 archive::set_archived(self, &run_id, archived)
+            }
+            Command::RunsSetArchived { run_ids, archived } => {
+                archive::set_archived_many(self, &run_ids, archived).map(|done| done.seqs)
+            }
+            Command::RunSetKept { run_id, kept } => self.set_run_kept(&run_id, kept),
+            Command::PlanArchiveSuggestions { .. } => Err(DaemonError::Rejected(
+                "plan archive-suggestions is read-only".into(),
+            )),
+            Command::WorkspaceSetArchiveSuggest { workspace_id, days } => {
+                self.set_archive_suggest_days(workspace_id, days)
             }
             Command::WorkspaceSetArchived {
                 workspace_id,
@@ -3769,6 +4074,13 @@ impl Daemon {
                 workspace_id,
                 auto_accept,
             } => self.set_claude_trust(workspace_id, auto_accept),
+            Command::WorkspaceSetClaudeUsageStatusLine { workspace_id, on } => {
+                self.set_claude_usage_status_line(workspace_id, on)
+            }
+            Command::WorkspaceSetClaudeAccount {
+                workspace_id,
+                account,
+            } => self.set_workspace_claude_account(workspace_id, account),
             Command::WorkspaceSetTesting {
                 workspace_id,
                 testing,
@@ -3787,6 +4099,21 @@ impl Daemon {
                 timeout_secs,
             } => self.set_setup_command(workspace_id, &repo, &command, timeout_secs),
             Command::SetCheckHost { host } => self.set_check_host(host),
+            Command::ClaudeAccountAdd {
+                id,
+                label,
+                copy_settings,
+            } => claude_setup::add(self, id, label, copy_settings),
+            Command::ClaudeAccountEdit {
+                account_id,
+                label,
+                enabled,
+                cloud_ready,
+            } => self.edit_claude_account(&account_id, label, enabled, cloud_ready),
+            Command::ClaudeAccountRemove { account_id } => self.remove_claude_account(&account_id),
+            Command::ClaudeAccountSetup { account_id, run_id } => {
+                self.open_claude_setup(&account_id, run_id)
+            }
             Command::WorkspaceSetCheckHost { workspace_id, host } => {
                 self.set_workspace_check_host(workspace_id, host)
             }
@@ -3798,16 +4125,45 @@ impl Daemon {
                 workspace_id,
                 repo,
                 origin,
-            } => self.approve_cloud_push(&workspace_id, &repo, &origin),
+                origins,
+                allow_paths,
+            } => self.approve_cloud_push(&workspace_id, &repo, &origin, &origins, &allow_paths),
             Command::CloudPushAskAgain { workspace_id } => self.ask_cloud_push_again(&workspace_id),
             Command::WorkspaceSetCloudDenyPaths {
                 workspace_id,
                 deny_paths,
             } => self.set_workspace_cloud_deny_paths(&workspace_id, deny_paths),
-            Command::StageRunLocally { run_id, stage_id } => {
-                self.stage_run_locally(&run_id, &stage_id)
+            Command::WorkspaceSetCloudAllowPaths {
+                workspace_id,
+                allow_paths,
+            } => self.set_workspace_cloud_allow_paths(&workspace_id, allow_paths),
+            Command::StageRunLocally {
+                run_id,
+                stage_id,
+                reason,
+            } => self.stage_run_locally(&run_id, &stage_id, reason),
+            Command::PlanVerifyLocally { run_id, reason } => {
+                self.plan_verify_locally(&run_id, &reason)
             }
+            Command::WorkspaceSetCloudDefaults {
+                workspace_id,
+                default_runs_on,
+                default_cloud_primary,
+                verify_in_cloud,
+                secret_checks_run,
+            } => self.set_workspace_cloud_defaults(
+                &workspace_id,
+                default_runs_on,
+                default_cloud_primary,
+                verify_in_cloud,
+                secret_checks_run,
+            ),
             Command::CloudStartRetry { attempt_id } => self.retry_cloud_start(&attempt_id),
+            Command::CloudRetryUnconfirmed {
+                run_id,
+                stage_id,
+                confirm_no_session,
+            } => self.retry_unconfirmed_cloud_start(&run_id, &stage_id, confirm_no_session),
             // Probes the host, makes a key: served with a reply.
             // A brief's "Power on": approved, powered on off the lock.
             Command::CheckHostPower {
@@ -4013,6 +4369,9 @@ impl Daemon {
             Command::KnowledgeShow { .. } => {
                 Err(DaemonError::Rejected("knowledge-show is read-only".into()))
             }
+            Command::KnowledgeSearch { .. } => Err(DaemonError::Rejected(
+                "knowledge-search is read-only".into(),
+            )),
             Command::MessageShow { .. } => {
                 Err(DaemonError::Rejected("message-show is read-only".into()))
             }
@@ -4025,6 +4384,7 @@ impl Daemon {
             Command::ScratchList { .. } => {
                 Err(DaemonError::Rejected("scratch-list is read-only".into()))
             }
+            Command::Usage { .. } => Err(DaemonError::Rejected("usage is read-only".into())),
             // Nothing to journal: it opens a window on this machine.
             Command::PathOpen { path, base, reveal } => self
                 .path_open(&path, base.as_deref(), reveal)
@@ -4052,6 +4412,12 @@ impl Daemon {
             )),
             Command::RunSetSettings { run_id, settings } => self.set_run_settings(run_id, settings),
             Command::RunSetNotes { run_id, notes, by } => self.set_run_notes(&run_id, &notes, by),
+            Command::PlanSetHandover {
+                run_id,
+                stage_id,
+                handover,
+                by,
+            } => self.set_stage_handover(&run_id, &stage_id, &handover, by),
             Command::RunSuggestSlider {
                 run_id,
                 slider,
@@ -4131,9 +4497,15 @@ impl Daemon {
             }
             Command::SettingsSet { mut settings } => {
                 test_levels::validate_testing("global", &settings.testing)?;
-                // Only `SetCheckHost` changes the check host.
+                // Only `SetCheckHost` changes the check host, and no client
+                // sends the Claude account registry.
                 let before = self.journal.global_settings()?;
                 settings.check_host = before.check_host;
+                settings.claude_accounts = before.claude_accounts;
+                settings.claude_default_account = self.checked_claude_account_pick(
+                    settings.claude_default_account,
+                    before.claude_default_account.as_deref(),
+                )?;
                 let cloud_changed = settings.cloud_workers != before.cloud_workers;
                 let mut seqs = vec![self
                     .journal
@@ -4149,7 +4521,20 @@ impl Daemon {
                 run_id,
                 repos,
                 expect,
-            } => landing::run_land(self, &run_id, repos.as_deref(), &expect),
+                skip_verify,
+                allow_failed,
+                by,
+            } => landing::run_land(
+                self,
+                &run_id,
+                repos.as_deref(),
+                &expect,
+                &landing::LandOverrides {
+                    skip_verify,
+                    allow_failed,
+                    by,
+                },
+            ),
             Command::ReleaseStatus {
                 workspace_id,
                 repo,
@@ -4226,6 +4611,9 @@ impl Daemon {
             Command::WorkspaceProdShow { .. } | Command::ProdLog { .. } => Err(
                 DaemonError::Rejected("prod show and prod log are read-only".into()),
             ),
+            Command::ReleaseLast { .. } => {
+                Err(DaemonError::Rejected("release last is read-only".into()))
+            }
             Command::CheckStart {
                 run_id,
                 attempt_id,
@@ -4236,6 +4624,7 @@ impl Daemon {
                 timeout_secs,
                 place,
                 limits,
+                no_reuse,
             } => self
                 .start_attempt_check(
                     &run_id,
@@ -4247,13 +4636,14 @@ impl Daemon {
                     timeout_secs,
                     place,
                     limits,
+                    no_reuse,
                 )
                 .map(|(_, _, seqs)| seqs),
             Command::CheckStatus { .. } | Command::CheckLog { .. } => Err(DaemonError::Rejected(
                 "check-status and check-log are read-only".into(),
             )),
             Command::CheckCancel { check_id, by } => self.cancel_check(&check_id, by),
-            Command::CheckRerun { check_id } => self.rerun_check(&check_id),
+            Command::CheckRerun { check_id, full } => self.rerun_check(&check_id, full),
             Command::CheckProposeFix { check_id, target } => self
                 .propose_check_fix(&check_id, target)
                 .map(|(_, _, seqs)| seqs),
@@ -4293,7 +4683,16 @@ impl Daemon {
                 mode,
                 panes,
                 claude_skip_permissions,
-            } => self.create_session(root, title, agent_cli, mode, panes, claude_skip_permissions),
+                claude_account,
+            } => self.create_session(
+                root,
+                title,
+                agent_cli,
+                mode,
+                panes,
+                claude_skip_permissions,
+                claude_account,
+            ),
             Command::SessionLand { run_id } => sessions::land_session(self, &run_id),
             Command::SessionDiscard { run_id } => sessions::discard_session(self, &run_id),
             Command::SessionPromote { run_id, title } => {
@@ -4570,6 +4969,8 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 };
                 let id = stage.id.clone();
                 seqs.push(self.journal.append(&Event::StageAdded {
@@ -4631,9 +5032,10 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
     }
 
     /// Remove the plan worktrees of freshly landed repos, link-safely. The
-    /// plan branches stay; a removal that fails is left to the sweep.
+    /// plan branches stay; a removal that fails is left to the sweep. A kept
+    /// plan (`Run::kept`) keeps them.
     fn remove_landed_plan_worktrees(landed: &[&LandingCheck]) {
-        for check in landed {
+        for check in landed.iter().filter(|check| !check.run.kept) {
             if let Err(error) =
                 worktrees::remove_plan_worktree(&check.repo, Path::new(&check.plan.worktree))
             {
@@ -4669,6 +5071,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         &self,
         run_id: &RunId,
         repos: Option<&[String]>,
+        overrides: &landing::LandOverrides,
     ) -> Result<LandingInputs, DaemonError> {
         let reject = DaemonError::Rejected;
         let run = self
@@ -4755,10 +5158,16 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 })
             })
             .collect();
+        let running_check = self.running_final_check(&run.id)?.map(|check| check.id);
+        let (verify, failed) = self.landing_stage_gates(&run, &stages, running_check.is_some())?;
+        let (stage_blocking, mut overridden) = overrides.apply(verify, failed);
+        overridden.extend(self.removed_verify_skip(&run)?);
         Ok(LandingInputs {
             unfinished,
             verification: self.last_verification(&run.id)?,
-            running_check: self.running_final_check(&run.id)?.map(|check| check.id),
+            running_check,
+            stage_blocking,
+            overridden,
             run,
             plans,
             in_flight,
@@ -4789,7 +5198,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         run_id: &RunId,
         repos: Option<&[String]>,
     ) -> Result<LandingInputs, DaemonError> {
-        self.landing_inputs(run_id, repos)
+        self.landing_inputs(run_id, repos, &landing::LandOverrides::default())
     }
 
     /// `RunBranchTips`: the tip of each of `run_id`'s plan branches, read
@@ -5039,6 +5448,14 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         status: StageStatus,
     ) -> Result<Vec<u64>, DaemonError> {
         let mut seqs = Vec::new();
+        // A cloud session's result not taken in is dropped: said, counted.
+        let dropped = self
+            .dropped_cloud_result(attempt)
+            .map(|dropped| {
+                tracing::warn!(attempt = %attempt.id, %dropped, "cloud result dropped");
+                format!("; {dropped}")
+            })
+            .unwrap_or_default();
         let stopped = attempt.agent_id.is_some();
         self.stop_attempt_process(attempt, &mut seqs)?;
         let stopped = if stopped { "; worker stopped" } else { "" };
@@ -5048,7 +5465,10 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                     attempt_id: attempt.id.clone(),
                     status: AttemptStatus::Failed,
                     finished_at: Self::now_millis().to_string(),
-                    exit_reason: Some(format!("stage '{}' marked failed{stopped}", stage.title)),
+                    exit_reason: Some(format!(
+                        "stage '{}' marked failed{stopped}{dropped}",
+                        stage.title
+                    )),
                 })?);
             }
             _ => {
@@ -5060,7 +5480,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 seqs.push(self.journal.append(&Event::AttemptCancelled {
                     attempt_id: attempt.id.clone(),
                     finished_at: Self::now_millis().to_string(),
-                    reason: format!("stage '{}' marked {done}{stopped}", stage.title),
+                    reason: format!("stage '{}' marked {done}{stopped}{dropped}", stage.title),
                     worktree: self.kept_checkout(attempt),
                 })?);
             }
@@ -5150,8 +5570,8 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
     }
 
     /// Attempts that count toward `MAX_ATTEMPTS`: attempts cancelled by a
-    /// pause, or ended by a daemon restart, were interrupted, not failed, so
-    /// they use up no retries.
+    /// pause, or ended by a daemon restart or a Windows shutdown, were
+    /// interrupted, not failed, so they use up no retries.
     fn counted_attempts(attempts: &[StageAttempt], attempt: &StageAttempt) -> u32 {
         let cancelled = attempts
             .iter()
@@ -5160,10 +5580,10 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                     && other.stage_id == attempt.stage_id
                     && other.number < attempt.number
                     && (other.status == AttemptStatus::Cancelled
-                        || other
-                            .exit_reason
-                            .as_deref()
-                            .is_some_and(|reason| reason.starts_with(RESTART_REASON_PREFIX)))
+                        || other.exit_reason.as_deref().is_some_and(|reason| {
+                            reason.starts_with(RESTART_REASON_PREFIX)
+                                || reason.starts_with(SHUTDOWN_REASON_PREFIX)
+                        }))
             })
             .count() as u32;
         attempt.number.saturating_sub(cancelled)
@@ -5291,11 +5711,15 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         &self,
         mut snapshot: Snapshot,
     ) -> Result<Snapshot, DaemonError> {
+        self.overlay_user_contacts(&mut snapshot.runs);
         snapshot.memory = self
             .memory_limits()
             .ok()
             .filter(|limits| limits.commit_limit > 0);
         snapshot.previous_panes = self.previous_panes(&snapshot.runs, &snapshot.panes)?;
+        snapshot.usage = self.usage_snapshot(&snapshot.runs, &snapshot.panes);
+        snapshot.claude_accounts =
+            claude_setup::statuses(&self.accounts_source(), &snapshot.settings);
         snapshot.releases = self.release_states();
         restart_wake::count_wake_previous(&mut snapshot);
         Ok(snapshot)
@@ -6506,6 +6930,88 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         code
     }
 
+    /// Close `pane_id` (`PaneClose`), or with `replaced_by` record it as
+    /// replaced by that newer pane (`PaneReplaced`), whose queued messages
+    /// it takes over. Bound agents die first so no orphan keeps the pane's
+    /// ring warm; the pane row itself goes last. Panes outlive agents
+    /// elsewhere, so close stays explicit (never implied by exit).
+    pub(crate) fn close_pane(
+        &mut self,
+        pane_id: &PaneId,
+        replaced_by: Option<&PaneId>,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let doomed: Vec<AgentId> = self
+            .journal
+            .agents()
+            .map(|agents| {
+                agents
+                    .into_iter()
+                    .filter(|a| a.pane_id == *pane_id)
+                    .map(|a| a.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut seqs = Vec::new();
+        for agent_id in doomed {
+            if let Some(pty) = self.ptys.remove(&agent_id.0) {
+                self.rings.remove(&agent_id.0);
+                let code = self.stop_tree(&agent_id, &pty);
+                seqs.push(
+                    self.journal
+                        .append(&Event::AgentExited { agent_id, code })?,
+                );
+            } else {
+                // Known to the journal but never supervised here
+                // (restart): record the exit so projections converge.
+                seqs.push(self.journal.append(&Event::AgentExited {
+                    agent_id,
+                    code: 999,
+                })?);
+            }
+        }
+        if let Some(by) = replaced_by {
+            // Its messages (to "orchestrator", mostly) go to its replacement.
+            let moved: Vec<String> = self
+                .pending()?
+                .iter()
+                .filter(|(_, queued)| queued == pane_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &moved {
+                seqs.push(self.journal.append(&Event::MessageQueued {
+                    message_id: id.clone(),
+                    pane_id: by.clone(),
+                })?);
+            }
+            for (id, queued) in self.pending()?.iter_mut() {
+                if moved.contains(id) {
+                    *queued = by.clone();
+                }
+            }
+        }
+        self.forget_pane(pane_id);
+        self.drop_pending_for(pane_id);
+        self.sleep.wake_retries.remove(&pane_id.0);
+        seqs.extend(self.clear_attention(&messages_waiting_attention_id(pane_id))?);
+        seqs.extend(self.clear_attention(&pane_wake_failed_attention_id(pane_id))?);
+        if let Some(file) = self.screen_file(pane_id) {
+            let _ = std::fs::remove_file(file);
+        }
+        seqs.push(self.journal.append(&match replaced_by {
+            Some(by) => Event::PaneReplaced {
+                pane_id: pane_id.clone(),
+                by: by.clone(),
+                at: self.now().to_string(),
+            },
+            None => Event::PaneClosed {
+                pane_id: pane_id.clone(),
+            },
+        })?);
+        // Its agents' briefs have nobody left to hear the answer.
+        seqs.extend(self.close_pane_briefs(pane_id)?);
+        Ok(seqs)
+    }
+
     /// A session's PTY while its process is still running.
     fn live_pty(&self, agent_id: &AgentId) -> Option<Arc<SupervisedPty>> {
         let pty = self.ptys.get(&agent_id.0)?;
@@ -6516,28 +7022,38 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
     /// Newest live orchestrator of a run, recognized as `spawn_session`
     /// assigns the role. Worker sessions never qualify.
     fn live_orchestrator(&self, run_id: &RunId) -> Result<Option<AgentId>, DaemonError> {
-        let panes = self.journal.panes()?;
-        let workers: Vec<AgentId> = self
-            .journal
-            .attempts()?
-            .into_iter()
-            .filter_map(|attempt| attempt.agent_id)
-            .collect();
-        Ok(self
+        // Only a live agent of the plan can be it: most plans have none, and
+        // reading every pane and attempt per plan (knowledge notices ask for
+        // each plan of a workspace) held the lock for tens of seconds.
+        let live: Vec<Agent> = self
             .journal
             .agents()?
             .into_iter()
             .rev()
-            .filter(|agent| agent.run_id == *run_id && !workers.contains(&agent.id))
-            .find(|agent| {
-                let titled = panes.iter().any(|pane| {
-                    pane.id == agent.pane_id
-                        && pane.title.to_ascii_lowercase().contains("orchestrator")
-                });
-                (titled || agent.profile.to_ascii_lowercase().contains("orchestrator"))
-                    && self.live_pty(&agent.id).is_some()
-            })
-            .map(|agent| agent.id))
+            .filter(|agent| agent.run_id == *run_id && self.live_pty(&agent.id).is_some())
+            .collect();
+        if live.is_empty() {
+            return Ok(None);
+        }
+        let workers: HashSet<String> = self
+            .journal
+            .attempt_agents()?
+            .into_iter()
+            .filter_map(|(_, agent)| agent)
+            .collect();
+        for agent in live {
+            if workers.contains(&agent.id.0) {
+                continue;
+            }
+            let titled = self
+                .journal
+                .pane(&agent.pane_id)?
+                .is_some_and(|pane| pane.title.to_ascii_lowercase().contains("orchestrator"));
+            if titled || agent.profile.to_ascii_lowercase().contains("orchestrator") {
+                return Ok(Some(agent.id));
+            }
+        }
+        Ok(None)
     }
 
     /// Best-effort: type a journaled message into its recipient's live
@@ -6714,13 +7230,16 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 )));
             }
             // Claude writes transcripts lazily: without one there is nothing
-            // to lose, and `--resume` would fail on the unknown ID.
+            // to lose, and `--resume` would fail on the unknown ID. Only the
+            // folder of the pane's own account counts: `--resume` finds
+            // nothing anywhere else. A conversation carried over from
+            // another account (`account_move`) that has no transcript of
+            // its own yet is forked from the old one again.
             if self
-                .claude_config
-                .as_deref()
-                .is_some_and(|dir| !sambl_harness_claude::transcript_exists(dir, &native.value))
+                .claude_folder_of(profile)
+                .is_some_and(|dir| !sambl_harness_claude::transcript_exists(&dir, &native.value))
             {
-                return Ok(None);
+                return Ok(account_move::fork_argv(profile, used));
             }
             return Self::resume_argv(profile, used).map(Some).ok_or_else(|| {
                 DaemonError::Rejected(format!(
@@ -6880,6 +7399,36 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         } else {
             Some(session_cli_path().map_err(DaemonError::Rejected)?)
         };
+        // Never on a Claude account folder that is not onboarded and
+        // signed in: it would sit on the theme picker or login screen
+        // (`claude_setup`).
+        // A new conversation takes its run's account (plan, parent plan,
+        // workspace, global default; a role its workspace's); a resume
+        // stays in the folder its session lives in (older panes: the
+        // default account).
+        let launch_account = if cli == Some(AgentCli::Claude) {
+            // A fresh one goes to an account with room
+            // (`account_switch`), or is held while every account is at
+            // its limit.
+            let account = match &profile.claude_account {
+                Some(account) if resuming => account.clone(),
+                None if resuming => ClaudeAccountRef::main(),
+                _ => self.launch_account_pick(&run_id, &pane_id, &pane_title, worker)?,
+            };
+            if let Some(reason) = self.claude_launch_blocked(Some(&account)) {
+                tracing::warn!(run = %run_id.0, pane = %pane_id.0, %reason, "Claude launch held");
+                return Err(DaemonError::Rejected(reason));
+            }
+            Some(account)
+        } else {
+            None
+        };
+        // A Claude account's setup terminal: the user's own shell, with no
+        // `SAMBL_*` variable (also when relaunched).
+        let setup_account = (cli.is_none() && profile.name == claude_setup::SETUP_PROFILE)
+            .then(|| profile.claude_account.clone())
+            .flatten();
+        let mut usage_dir: Option<PathBuf> = None;
         let (launch_binary, argv) = if let Some(cli) = cli {
             let context = if role.wants_system_context(resuming) {
                 let title = run
@@ -6910,7 +7459,9 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                         &run_id,
                         title,
                         workspace_root,
-                        run.as_ref().map(|run| run.settings).unwrap_or_default(),
+                        run.as_ref()
+                            .map(|run| run.settings.clone())
+                            .unwrap_or_default(),
                         &ctx,
                     )
                 } else {
@@ -6946,10 +7497,13 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 // Recorded so a resume relaunches with the same flags.
                 profile.skip_permissions = Some(skip_permissions);
                 profile.permission_mode = permission_mode;
+                profile.claude_account = launch_account.clone();
             }
             if !resuming {
-                // "Always allow" rules belong to one conversation.
+                // "Always allow" rules belong to one conversation, and so
+                // does a carried-over transcript (`account_move`).
                 profile.allowed_tools.clear();
+                profile.claude_fork_from = None;
             }
             if skip_permissions {
                 tracing::info!(
@@ -6984,7 +7538,18 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                     (!skip_permissions && minutes > 0).then(|| u64::from(minutes) * 60);
                 // A role pane's own `--settings` (its shared memory folder)
                 // merges into this one: Claude Code keeps only the last.
-                argv = sambl_harness_claude::with_session_hooks(argv, permission_secs);
+                // The usage statusLine rides along unless the user has one
+                // (`usage`).
+                usage_dir = self.usage_status_line_for(
+                    run.as_ref(),
+                    &cwd,
+                    profile.claude_account.as_ref(),
+                )?;
+                argv = sambl_harness_claude::with_session_hooks(
+                    argv,
+                    permission_secs,
+                    usage_dir.is_some(),
+                );
             }
             // Test mode swaps a bare agent name for its fake (`test_mode`).
             let launch_binary = if let Some(fake) = test_mode::fake_launch(&binary) {
@@ -7013,10 +7578,14 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             .unwrap_or_else(sambl_wire::fresh_trace);
         let run_value = run_id.0.clone();
         let attempt_value = attempt_id.clone().unwrap_or_default();
-        let scratch_dir = self
-            .prepare_scratch(&pane_id, role, &run_id, attempt_id.as_deref())
-            .map(|dir| dir.to_string_lossy().into_owned());
+        let scratch_dir = if setup_account.is_some() {
+            None
+        } else {
+            self.prepare_scratch(&pane_id, role, &run_id, attempt_id.as_deref())
+                .map(|dir| dir.to_string_lossy().into_owned())
+        };
         let quiet_box = cli == Some(AgentCli::Claude) && role.has_no_typist();
+        let agent_pane = cli.is_some() || role.has_no_typist();
         let mut argv = argv;
         if let Some(cli) = cli {
             // The Windows command-line limit: long prompts go to files or
@@ -7041,6 +7610,12 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             };
             let knowledge = (!matches!(role, SessionRole::Session) && run.is_some())
                 .then_some((&render as &dyn Fn(usize) -> knowledge::Rendered, cap));
+            // A fresh worker's earlier-work sections go before its brief
+            // would move to a file.
+            let optional = match (role, attempt_id.as_deref()) {
+                (SessionRole::Worker, Some(id)) => self.launch_optional(id),
+                _ => Vec::new(),
+            };
             let fit = cmdline::fit_command_line(
                 cli,
                 matches!(role, SessionRole::Worker | SessionRole::Role),
@@ -7048,6 +7623,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 &mut argv,
                 &dir,
                 knowledge,
+                &optional,
             )
             .map_err(|error| DaemonError::Rejected(format!("spawn {binary}: {error}")))?;
             if fit.changed() {
@@ -7061,6 +7637,13 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             }
         }
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        // The real git first on the pane's PATH, past Git's launcher
+        // (`sambl_natives::git::child_path`); the CLI path already has it.
+        let pane_path = session_cli_path.clone().or_else(|| {
+            sambl_natives::git::child_path(&std::env::var_os("PATH").unwrap_or_default())
+                .into_string()
+                .ok()
+        });
         let role = role.as_str();
         let mut env = vec![
             ("SAMBL_TRACE_ID", trace.as_str()),
@@ -7091,19 +7674,55 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         if let Some(dir) = scratch_dir.as_deref() {
             env.push((sambl_natives::scratch::SCRATCH_ENV, dir));
         }
-        if let Some(path) = session_cli_path.as_deref() {
+        // Forward slashes: Git Bash runs the statusLine command.
+        let usage_env = usage_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().replace('\\', "/"));
+        if let Some(dir) = usage_env.as_deref() {
+            env.push((sambl_harness_claude::usage::USAGE_DIR_ENV, dir));
+        }
+        if let Some(path) = pane_path.as_deref() {
             env.push(("PATH", path));
+        }
+        // Another account's folder, exactly as recorded; the default
+        // account never gets one (`claude_accounts`).
+        if cli == Some(AgentCli::Claude) {
+            env.extend(claude_accounts::config_dir_env(
+                profile.claude_account.as_ref(),
+            ));
         }
         if quiet_box {
             env.push(sambl_harness_claude::NO_PROMPT_SUGGESTIONS_ENV);
         }
+        // Agents never sign in: their `git fetch` fails at once with "Cannot
+        // prompt" instead of opening a credential window on the user's
+        // desktop. A plain shell is the user's own and may.
+        if agent_pane {
+            env.extend(worktrees::NO_CREDENTIAL_PROMPT_ENV);
+        }
 
-        let remove_env = if cli == Some(AgentCli::Claude) {
+        // The setup terminal gets the account's folder (none for the
+        // default account) and its PATH, and loses every `SAMBL_*` the
+        // daemon has: the user signs in there, no agent.
+        let setup_removed = if let Some(account) = &setup_account {
+            env.clear();
+            env.extend(claude_accounts::config_dir_env(Some(account)));
+            if let Some(path) = pane_path.as_deref() {
+                env.push(("PATH", path));
+            }
+            claude_setup::setup_removed_env()
+        } else {
+            Vec::new()
+        };
+        let setup_removed: Vec<&str> = setup_removed.iter().map(String::as_str).collect();
+        let remove_env = if setup_account.is_some() {
+            &setup_removed[..]
+        } else if cli == Some(AgentCli::Claude) {
             sambl_harness_claude::PARENT_SESSION_ENV
         } else {
             &[]
         };
-        let child_path = session_cli_path
+        let child_path = pane_path
             .as_deref()
             .map(std::ffi::OsString::from)
             .or_else(|| std::env::var_os("PATH"))
@@ -7124,6 +7743,11 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         // own memory job before its first instruction (see `memory`).
         let memory_limit = self.pane_memory_limit(run.as_ref(), worker)?;
         let memory_job = self.memory.job(memory_limit);
+        // Its heavy processes (builds, node) move into a heavy job nested
+        // in it, limited at the heavy floor (`memory`).
+        let heavy_job = memory_job
+            .as_ref()
+            .and_then(|job| self.memory.heavy_job(job));
         let pty = RealPty::spawn_in(
             &launch_binary,
             &args,
@@ -7140,9 +7764,37 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         )
         .map_err(|error| DaemonError::Rejected(format!("spawn {binary}: {error}")))?;
         if let Some(job) = memory_job {
-            self.memory.adopt(&id, job, worker);
+            self.memory.adopt(&id, job, heavy_job, worker);
+            self.resize_heavy_jobs();
         }
         tracing::info!(trace_id = %trace, profile = %profile.name, role, memory_limit, "agent spawned");
+        // Whose tokens this session spends, kept apart from the journal
+        // (`usage`): fresh, resumed, woken fresh, refreshed or replaced.
+        if let Some(native) = profile.native_session.as_ref().filter(|native| {
+            cli == Some(AgentCli::Claude) && native.provider == sambl_harness_claude::PROVIDER
+        }) {
+            let stage_id = match attempt_id.as_deref() {
+                Some(attempt) => self
+                    .journal
+                    .attempt(attempt)?
+                    .map(|attempt| attempt.stage_id.0),
+                None => None,
+            };
+            self.record_usage_session(
+                &usage::SessionOwner {
+                    session: native.value.clone(),
+                    run_id: run_id.0.clone(),
+                    stage_id,
+                    attempt_id: attempt_id.clone(),
+                    pane_id: pane_id.0.clone(),
+                    role: role.to_string(),
+                    agent_id: id.0.clone(),
+                    account: String::new(),
+                    at: self.now(),
+                },
+                profile.claude_account.as_ref(),
+            );
+        }
         let profile_name = profile.name.clone();
         let agent = Agent {
             id: id.clone(),
@@ -7158,10 +7810,16 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             .into_iter()
             .find(|pane| pane.id == pane_id);
         let new_pane = previous_pane.is_none();
-        let trust_accepted = previous_pane.and_then(|pane| pane.trust_accepted);
+        // ... and a usage limit it hit that has not reset yet, and a move
+        // to another account still waiting (`account_move`).
+        let (trust_accepted, usage_limit, account_move) = previous_pane
+            .map(|pane| (pane.trust_accepted, pane.usage_limit, pane.account_move))
+            .unwrap_or_default();
         let pane = Pane {
             sleeping: None,
             trust_accepted,
+            usage_limit,
+            account_move,
             id: pane_id,
             run_id,
             title: pane_title,
@@ -7311,6 +7969,17 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             let test_level = self.attempt_test_level(&attempt.run_id, &attempt.stage_id);
             // A stage starts: its workspace's check host boots meanwhile.
             self.power_on_for_run(&attempt.run_id);
+            // Where it starts: the plan tips its checkout was made at, read
+            // by the dispatch outside the lock (kept across a relaunch).
+            let commits = Self::plan_checkout(&attempt)
+                .map(check_base::checkout_start_commits)
+                .unwrap_or_default();
+            if attempt.start_commits.is_empty() && !commits.is_empty() {
+                seqs.push(self.journal.append(&Event::AttemptStartCommits {
+                    attempt_id: attempt.id.clone(),
+                    commits,
+                })?);
+            }
             seqs.push(self.journal.append(&Event::AttemptStarted {
                 attempt_id,
                 agent_id: Some(agent.id),
@@ -7400,66 +8069,85 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                     )
                 });
             known = Some(attempts);
-            if bound.is_some() {
-                if let Some(relaunched) = self.resume_exited(&agent_id)? {
-                    done.extend(relaunched);
-                    known = None;
-                    continue;
-                }
-            }
-            if let Some((attempt, retryable)) = bound {
-                // A merge held for risky paths waits for the user instead.
-                if let Some(held) = self.risky_worker_exited(&attempt)? {
-                    done.extend(held);
-                    done.extend(self.reconcile_runnable_stage(&attempt.run_id)?);
-                    known = None;
-                    continue;
-                }
-                // A clean exit is not a result: only worker done completes
-                // an attempt (and merges an isolated branch).
-                let reason = if code == 0 {
-                    "agent exited without reporting `sambl worker done`".to_string()
-                } else {
-                    format!("agent exited with code {code}")
-                };
-                done.push(self.journal.append(&Event::AttemptFinished {
-                    attempt_id: attempt.id.clone(),
-                    status: AttemptStatus::Failed,
-                    finished_at: Self::now_millis().to_string(),
-                    exit_reason: Some(if retryable {
-                        format!("retryable: {reason}")
-                    } else {
-                        format!("terminal: {reason}")
-                    }),
-                })?);
-                let stage = self.stage_for_run(&attempt.run_id, &attempt.stage_id)?;
-                done.push(self.journal.append(&Event::StageUpdated {
-                    run_id: attempt.run_id.clone(),
-                    stage_id: attempt.stage_id.clone(),
-                    status: if retryable {
-                        StageStatus::Queued
-                    } else {
-                        StageStatus::Failed
-                    },
-                    progress: stage.progress,
-                    done_items: stage.done_items,
-                    total_items: stage.total_items,
-                })?);
-                done.extend(self.reconcile_runnable_stage(&attempt.run_id)?);
-                // It may have bound a new attempt to a live agent.
+            let Some((attempt, retryable)) = bound else {
+                // Not a running worker's: its pane sleeps as exited.
+                done.extend(self.agent_exited(&agent_id, code)?);
+                continue;
+            };
+            if let Some(relaunched) = self.resume_exited(&agent_id)? {
+                done.extend(relaunched);
                 known = None;
+                continue;
             }
+            // A merge held for risky paths waits for the user instead.
+            if let Some(held) = self.risky_worker_exited(&attempt)? {
+                done.extend(held);
+                done.extend(self.reconcile_runnable_stage(&attempt.run_id)?);
+                known = None;
+                continue;
+            }
+            // Windows ended the worker at shutdown: interrupted, not
+            // failed. Its stage queues again without using up a retry.
+            let shutdown = code == SHUTDOWN_EXIT_CODE;
+            let retryable = retryable || shutdown;
+            // A clean exit is not a result: only worker done completes
+            // an attempt (and merges an isolated branch).
+            let reason = if code == 0 {
+                "agent exited without reporting `sambl worker done`".to_string()
+            } else {
+                format!("agent exited with code {code}")
+            };
+            done.push(self.journal.append(&Event::AttemptFinished {
+                attempt_id: attempt.id.clone(),
+                status: AttemptStatus::Failed,
+                finished_at: Self::now_millis().to_string(),
+                exit_reason: Some(if shutdown {
+                    format!("{SHUTDOWN_REASON_PREFIX} ended the worker ({reason}); a new attempt starts after the restart")
+                } else if retryable {
+                    format!("retryable: {reason}")
+                } else {
+                    format!("terminal: {reason}")
+                }),
+            })?);
+            let stage = self.stage_for_run(&attempt.run_id, &attempt.stage_id)?;
+            done.push(self.journal.append(&Event::StageUpdated {
+                run_id: attempt.run_id.clone(),
+                stage_id: attempt.stage_id.clone(),
+                status: if retryable {
+                    StageStatus::Queued
+                } else {
+                    StageStatus::Failed
+                },
+                progress: stage.progress,
+                done_items: stage.done_items,
+                total_items: stage.total_items,
+            })?);
+            // Not while Windows shuts down: Git and new processes fail
+            // then, and the failed checkout would fail the stage
+            // (2026-12-05). The restart dispatches the queued stage.
+            if shutdown {
+                tracing::warn!(attempt = %attempt.id, run = %attempt.run_id.0, "Windows shutdown ended a worker; its stage starts again after the restart");
+            } else {
+                done.extend(self.reconcile_runnable_stage(&attempt.run_id)?);
+            }
+            // It may have bound a new attempt to a live agent.
+            known = None;
         }
         // A reaped worker no longer holds its checkout; finish any cleanup
         // that failed while it was still running.
         if reaped {
             done.extend(self.sweep_soon());
         }
+        done.extend(timed("check_usage_limits", || self.check_usage_limits())?);
+        done.extend(timed("check_account_switch", || {
+            self.check_account_switch()
+        })?);
+        done.extend(timed("usage_tick", || self.usage_tick())?);
         done.extend(timed("check_stalls", || self.check_stalls())?);
         done.extend(timed("tick_briefs", || self.tick_briefs())?);
         // Serving, the maintenance thread checks, sizing outside the lock,
         // and syncs knowledge origins, their Git outside the lock.
-        if !self.serving {
+        if !self.serving && !self.low_memory {
             done.extend(self.sync_knowledge_origins_periodically()?);
             done.extend(self.check_disk_space_periodically()?);
         }
@@ -7634,6 +8322,8 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             test_level,
             test_level_reason,
             runs_on,
+            cloud_primary,
+            local_reason,
             by,
         } = command
         else {
@@ -7660,6 +8350,29 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             _ => as_proposed,
         };
         let repos = self.checked_stage_repos(&run_id, &repos)?;
+        // The workspace's cloud defaults: where it runs, its repos and
+        // primary, and the reason a local step must give.
+        let placement = self.stage_placement(
+            &run,
+            serde_json::to_value(stage_kind)
+                .ok()
+                .and_then(|kind| kind.as_str().map(str::to_string))
+                .as_deref()
+                .unwrap_or("implementor"),
+            &title,
+            &spec,
+            runs_on,
+            repos,
+            cloud_primary,
+            local_reason,
+        )?;
+        let (runs_on, repos, local_reason) =
+            (placement.runs_on, placement.repos, placement.local_reason);
+        let cloud_primary = match placement.cloud_primary {
+            Some(primary) => Some(self.checked_cloud_primary(&run_id, &primary, &repos)?),
+            None => None,
+        }
+        .filter(|primary| !primary.is_empty());
         let test_choice = self
             .stage_test_level_choice(
                 &run,
@@ -7710,6 +8423,8 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             risk_accepted: None,
             auto_added: false,
             runs_on,
+            cloud_primary,
+            local_reason,
         };
         self.check_stage_order(&run_id, |order| {
             let at = after
@@ -7907,6 +8622,10 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             Command::ScratchList { temp } => ok(
                 serde_json::to_value(self.scratch_list(temp)).unwrap_or(serde_json::Value::Null)
             ),
+            Command::Usage { window } => match self.usage_report(window.as_deref()) {
+                Ok(report) => ok(serde_json::to_value(report).unwrap_or(serde_json::Value::Null)),
+                Err(e) => fail(e.to_string()),
+            },
             Command::RunBranchTips { run_id } => match self.branch_tips(&run_id) {
                 Ok(tips) => ok(tips),
                 Err(e) => fail(e.to_string()),
@@ -7927,6 +8646,16 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 Ok(found) => ok(found),
                 Err(e) => fail(e.to_string()),
             },
+            // Served off the lock by the HTTP thread (`http.rs`); here for
+            // callers without one.
+            command @ Command::KnowledgeSearch { .. } => {
+                let query =
+                    knowledge_search::SearchQuery::of(&command).expect("a knowledge search");
+                match knowledge_search::search(&self.journal, &query) {
+                    Ok(found) => ok(found),
+                    Err(e) => fail(e.to_string()),
+                }
+            }
             // Answers with one line per entry.
             Command::KnowledgeRelease {
                 entry_ids,
@@ -7986,6 +8715,18 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 Ok(log) => ok(serde_json::to_value(log).unwrap_or(serde_json::Value::Null)),
                 Err(e) => fail(e.to_string()),
             },
+            Command::ReleaseLast { workspace_id, repo } => {
+                match self.last_releases(&workspace_id, repo.as_deref()) {
+                    Ok(last) => ok(serde_json::to_value(last).unwrap_or(serde_json::Value::Null)),
+                    Err(e) => fail(e.to_string()),
+                }
+            }
+            Command::PlanArchiveSuggestions { workspace_id, days } => {
+                match self.archive_suggestions(workspace_id.as_deref(), days) {
+                    Ok(found) => ok(serde_json::to_value(found).unwrap_or(serde_json::Value::Null)),
+                    Err(e) => fail(e.to_string()),
+                }
+            }
             // Names the record, or the one it repeats.
             cmd @ Command::DecisionRecord { .. } => {
                 match self.record_decision(decisions::NewDecision::from_command(cmd)) {
@@ -8048,6 +8789,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 timeout_secs,
                 place,
                 limits,
+                no_reuse,
             } => match self.start_attempt_check(
                 &run_id,
                 &attempt_id,
@@ -8058,6 +8800,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 timeout_secs,
                 place,
                 limits,
+                no_reuse,
             ) {
                 Ok((check_id, attached, seqs)) => ok(serde_json::json!({
                     "seqs": seqs,
@@ -8172,23 +8915,72 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                     Err(e) => fail(e.to_string()),
                 }
             }
-            // Name what was added, so callers need not diff snapshots.
-            cmd @ Command::PlanAddStage { .. } => match self.add_stage(cmd) {
-                Ok((stage_id, seqs)) => {
-                    let accepted = self
-                        .journal
-                        .stages()
-                        .ok()
-                        .and_then(|stages| stages.into_iter().find(|stage| stage.id == stage_id))
-                        .is_some_and(|stage| stage.accepted);
-                    ok(serde_json::json!({
-                        "seqs": seqs,
-                        "stage_id": stage_id,
-                        "accepted": accepted,
-                    }))
+            // Each plan archived (or restored) or refused, and why.
+            Command::RunsSetArchived { run_ids, archived } => {
+                match archive::set_archived_many(self, &run_ids, archived) {
+                    Ok(done) => ok(serde_json::json!({ "seqs": done.seqs, "plans": done.plans })),
+                    Err(e) => fail(e.to_string()),
                 }
-                Err(e) => fail(e.to_string()),
-            },
+            }
+            // Name what was added, so callers need not diff snapshots.
+            cmd @ Command::PlanAddStage { .. } => {
+                let (run_id, by) = match &cmd {
+                    Command::PlanAddStage { run_id, by, .. } => (run_id.clone(), by.clone()),
+                    _ => unreachable!(),
+                };
+                match self.add_stage(cmd) {
+                    Ok((stage_id, seqs)) => {
+                        let accepted = self
+                            .journal
+                            .stages()
+                            .ok()
+                            .and_then(|stages| {
+                                stages.into_iter().find(|stage| stage.id == stage_id)
+                            })
+                            .is_some_and(|stage| stage.accepted);
+                        let mut result = serde_json::json!({
+                            "seqs": seqs,
+                            "stage_id": stage_id,
+                            "accepted": accepted,
+                        });
+                        if let Some(hint) =
+                            self.hand_made_verify_hint(&run_id, &stage_id, by.as_ref())
+                        {
+                            result["hint"] = hint.into();
+                        }
+                        ok(result)
+                    }
+                    Err(e) => fail(e.to_string()),
+                }
+            }
+            // An agent's edit to kind verify is told it will not count.
+            cmd @ Command::PlanEditStage {
+                stage_kind: Some(StageKind::Verify),
+                by: Some(_),
+                ..
+            } => {
+                let (run_id, stage_id, by) = match &cmd {
+                    Command::PlanEditStage {
+                        run_id,
+                        stage_id,
+                        by,
+                        ..
+                    } => (run_id.clone(), stage_id.clone(), by.clone()),
+                    _ => unreachable!(),
+                };
+                match self.execute(cmd) {
+                    Ok(seqs) => {
+                        let mut result = serde_json::json!({ "seqs": seqs });
+                        if let Some(hint) =
+                            self.hand_made_verify_hint(&run_id, &stage_id, by.as_ref())
+                        {
+                            result["hint"] = hint.into();
+                        }
+                        ok(result)
+                    }
+                    Err(e) => fail(e.to_string()),
+                }
+            }
             // Name the message and say whether it reached anyone.
             cmd @ Command::MessageSend { .. } => match self.execute(cmd) {
                 Ok(seqs) => {
@@ -8579,7 +9371,10 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             .saturating_add(1);
         let attempt = StageAttempt {
             briefed_knowledge: Vec::new(),
+            start_commits: Vec::new(),
             cloud: None,
+            handover: None,
+            brief_sections: None,
             id: self.fresh_id("attempt"),
             run_id: run_id.clone(),
             stage_id: stage_id.clone(),
@@ -8653,7 +9448,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 run.title, run.id.0
             )));
         }
-        let git_root = worktrees::quiet_command("git")
+        let git_root = worktrees::git_command()
             .args(["-C", &run.root, "rev-parse", "--show-toplevel"])
             .output();
         if run.settings.worktree_policy == WorktreePolicy::Main
@@ -8706,6 +9501,24 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         Ok(None)
     }
 
+    /// Reading the HEADs of `attempt_id`'s checkout, outside the lock, for
+    /// the next attempt if its worker is reused; `None` when its plan does
+    /// not reuse workers or it has no plan checkout.
+    pub(crate) fn start_heads_job(&self, attempt_id: &str) -> Option<check_base::StartHeadsJob> {
+        let attempt = self.journal.attempt(attempt_id).ok()??;
+        let run = self.run_by_id(&attempt.run_id)?;
+        if run.settings.worker_assignment != WorkerAssignment::Reuse {
+            return None;
+        }
+        let checkout = Self::plan_checkout(&attempt)?;
+        Some(check_base::StartHeadsJob::of(attempt_id, checkout))
+    }
+
+    /// Hand worker done the HEADs read outside the lock (`http::rpc`).
+    pub(crate) fn set_start_heads(&mut self, heads: Option<(String, Vec<AttemptStartCommit>)>) {
+        self.start_heads = heads;
+    }
+
     /// Continue only on a strictly sequential edge. A retained PTY remains
     /// bound to its original agent/pane, but the next attempt gets a fresh ID.
     fn reuse_worker(
@@ -8715,6 +9528,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         agent_id: &AgentId,
         handover: &str,
         checkout: Option<AttemptWorktree>,
+        finished: &str,
     ) -> Result<Option<Vec<u64>>, DaemonError> {
         let Some(pty) = self.ptys.get(&agent_id.0).cloned() else {
             return Ok(None);
@@ -8739,7 +9553,6 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         let attempt = self
             .active_attempt(run_id, &stage.id)?
             .ok_or_else(|| DaemonError::Rejected("reused attempt not projected".into()))?;
-        let compact = handover.chars().take(1200).collect::<String>();
         let hint = self.interrupted_attempt_hint(&attempt)?;
         // Knowledge new to the worker: written since it was launched (its
         // first attempt), or relevant to this stage and in none of its
@@ -8765,11 +9578,11 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         let (knowledge, briefed) = self.worker_knowledge(&attempt, stage, Some(&reused))?;
         let testing = self.testing_brief(&attempt, stage, None)?;
         let prompt = format!(
-            "Previous stage finished. Compact handover (worker-reported; verify before relying on it): {compact}\n\
+            "Previous stage finished. Compact handover (worker-reported; verify before relying on it): {handover}\n\
              New stage '{}' (attempt {}), run {}. Acceptance specification: {}\n{testing}\n{knowledge}{hint}\
              Work only on this new stage. The daemon adds sambl to PATH. Your process inherited the PREVIOUS SAMBL_ATTEMPT_ID: \
              pass `--attempt {}` to EVERY `sambl worker heartbeat|progress|ask|done` and `sambl message send` call. \
-             Do not report on the previous attempt. Finish with `sambl worker done --attempt {} --outcome succeeded --summary \"...\"`. Begin now.",
+             Do not report on the previous attempt. Finish with `sambl worker done --attempt {} --outcome succeeded --summary \"...\" --handover \"...\"`. Begin now.",
             stage.title, attempt.id, run_id.0,
             if stage.spec.trim().is_empty() { "No additional specification." } else { &stage.spec },
             attempt.id, attempt.id,
@@ -8778,12 +9591,24 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         // a turn; a spec's "1." would pick an option), then typed and
         // confirmed like a message.
         self.send_to_agent(agent_id, prompt, "next-stage prompt")?;
-        // The reused worker keeps working in the checkout it already has.
+        // The reused worker keeps working in the checkout it already has,
+        // from where the last attempt left it.
         if let Some(checkout) = checkout {
+            let commits = match self.start_heads.take() {
+                Some((id, commits)) if id == finished => commits,
+                // Inline (tests, restart): Git under the lock.
+                _ => check_base::StartHeadsJob::of("", &checkout).run(),
+            };
             seqs.push(self.journal.append(&Event::AttemptCheckoutPrepared {
                 attempt_id: attempt.id.clone(),
                 worktree: checkout,
             })?);
+            if !commits.is_empty() {
+                seqs.push(self.journal.append(&Event::AttemptStartCommits {
+                    attempt_id: attempt.id.clone(),
+                    commits,
+                })?);
+            }
         }
         if !briefed.is_empty() {
             seqs.push(self.journal.append(&Event::AttemptKnowledgeBriefed {
@@ -8816,13 +9641,15 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         Ok(self.worker_brief_with_knowledge(attempt, stage)?.0)
     }
 
-    /// [`Self::worker_brief`] and the knowledge entries it carries in full.
+    /// [`Self::worker_brief`], the knowledge entries it carries in full and
+    /// its earlier-work sections (`earlier_work`, the cloud brief's too).
     fn worker_brief_with_knowledge(
         &self,
         attempt: &StageAttempt,
         stage: &Stage,
-    ) -> Result<(String, Vec<KnowledgeId>), DaemonError> {
+    ) -> Result<(String, Vec<KnowledgeId>, earlier_work::EarlierWork), DaemonError> {
         let (knowledge, briefed) = self.worker_knowledge(attempt, stage, None)?;
+        let earlier = self.local_earlier_work(attempt, stage)?;
         let checkout = match Self::plan_checkout(attempt) {
             Some(checkout) if !checkout.repos.is_empty() => self.multi_repo_brief(attempt, checkout),
             Some(checkout) => {
@@ -8862,6 +9689,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 "Acceptance specification: {}\n",
                 "{}",
                 "{}",
+                "{}",
                 "{}\n",
                 "{}",
                 "{}",
@@ -8878,7 +9706,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 "Your briefs and questions go to your plan's orchestrator first; it answers them or hands them to the user with a note. ",
                 "Kinds a person must decide (`--kind approval|merge|deploy|migration|credentials|login`) go straight to the user, and `--to user` sends any brief there.\n",
                 "{} {} {}\n",
-                "Finish with `sambl worker done --attempt {} --outcome succeeded --summary \"...\"`.\n",
+                "Finish with `sambl worker done --attempt {} --outcome succeeded --summary \"...\" --handover \"...\"`; handover: one short sentence for the next step (files that matter and why, decisions, traps, what to check first).\n",
                 "These commands inherit SAMBL_RUN_ID, SAMBL_AGENT_ID, and SAMBL_ATTEMPT_ID.\n",
                 scratch_rule!(),
                 " In `sambl worker done`, list anything you left outside SAMBL_SCRATCH_DIR and your checkout (a folder in %TEMP%, a second build target) with its path and size.\n",
@@ -8893,7 +9721,8 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 &stage.spec
             },
             self.verify_failure_brief(attempt, stage)?,
-            self.worker_notes(attempt)?,
+            self.worker_notes(attempt)? + &self.cloud_default_brief(&attempt.run_id),
+            earlier.text(),
             self.testing_brief(attempt, stage, None)?,
             knowledge,
             self.interrupted_attempt_hint(attempt)?,
@@ -8905,7 +9734,18 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             TURN_SUMMARY,
             attempt.id,
         );
-        Ok((brief, briefed))
+        Ok((brief, briefed, earlier))
+    }
+
+    /// What a worker brief says in a workspace whose steps run in the cloud
+    /// by default (`cloud_default::CLOUD_DEFAULT_LINE`); empty elsewhere.
+    fn cloud_default_brief(&self, run_id: &RunId) -> String {
+        match self.run_by_id(run_id) {
+            Some(run) if self.cloud_by_default(&run) => {
+                format!("{}\n", cloud_default::CLOUD_DEFAULT_LINE)
+            }
+            _ => String::new(),
+        }
     }
 
     /// The plan notes section of a worker brief (empty without notes).
@@ -9056,12 +9896,23 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         if self.run_paused(run_id)? {
             return Ok(Vec::new());
         }
-        // The Verify plan stage runs its checks with no agent first.
-        if Self::is_auto_verify(stage) {
+        // The Verify plan stage runs its checks with no agent first. An
+        // after-landing check's stage is only ever a cloud session.
+        if Self::is_auto_verify(stage) && !crate::cloud_verify::is_after_landing_stage(stage) {
             if let Some(seqs) = self.dispatch_verify_stage(run_id, stage)? {
                 return Ok(seqs);
             }
         }
+        self.dispatch_stage_normally(run_id, stage)
+    }
+
+    /// Dispatch `stage` as any stage: its worker's checkout and start, or
+    /// its cloud session (`prepare::dispatch_steps`).
+    pub(crate) fn dispatch_stage_normally(
+        &mut self,
+        run_id: &RunId,
+        stage: &Stage,
+    ) -> Result<Vec<u64>, DaemonError> {
         // Serving, Git runs on the prepare thread, outside the lock.
         if self.serving {
             return self.queue_dispatch(run_id, stage, true);
@@ -9210,8 +10061,10 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
             skip_permissions: None,
             permission_mode: None,
             allowed_tools: Vec::new(),
+            claude_account: None,
+            claude_fork_from: None,
         };
-        let (prompt, briefed) = self.worker_brief_with_knowledge(&attempt, stage)?;
+        let (prompt, briefed, earlier) = self.worker_brief_with_knowledge(&attempt, stage)?;
         let attempt_id = attempt.id.clone();
         self.defer_ready_check = true;
         match self.spawn_session(
@@ -9233,6 +10086,8 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
                 return Ok(seqs);
             }
         }
+        seqs.extend(self.record_brief_sections(&attempt_id, &earlier)?);
+        self.changed_files.remove(&attempt_id);
         if !briefed.is_empty() {
             seqs.push(self.journal.append(&Event::AttemptKnowledgeBriefed {
                 attempt_id,
@@ -9314,7 +10169,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         let mut seqs = if archived {
             Vec::new()
         } else {
-            let mut seqs = self.ensure_verify_stage(&run)?;
+            let mut seqs = self.ensure_verify_stage(&run, false)?;
             seqs.extend(self.requeue_stale_verification(&run)?);
             seqs
         };
@@ -9328,7 +10183,7 @@ The user sees this conflict only if you escalate it or it stays open for {} min.
         // a plan with an unreleased wait needs them.
         if archived
             || (run.waits.iter().any(|wait| wait.released_at.is_none())
-                && family::plan_wait_reason(&self.journal.plans_snapshot()?, &run).is_some())
+                && family::plan_wait_reason(&self.waits_snapshot(Some(run_id))?, &run).is_some())
         {
             return Ok(seqs);
         }
@@ -9494,26 +10349,42 @@ mod alloc_probe;
 mod barrier_tests;
 #[cfg(all(test, windows))]
 mod briefs_tests;
+#[cfg(test)]
+mod build_stamp;
 #[cfg(all(test, windows))]
 mod chat_answers_tests;
-#[cfg(test)]
+#[cfg(all(test, sambl_check_host))]
 mod check_host_tests;
 #[cfg(test)]
-mod checks_tests;
+mod check_reuse_tests;
 #[cfg(test)]
+mod checks_tests;
+#[cfg(all(test, sambl_cloud))]
+mod cloud_default_tests;
+#[cfg(all(test, sambl_cloud))]
 mod cloud_tests;
 #[cfg(test)]
 mod cmdline_tests;
+#[cfg(test)]
+mod contact_tests;
 #[cfg(test)]
 mod decisions_tests;
 #[cfg(all(test, windows))]
 mod dialog_tests;
 #[cfg(test)]
+mod earlier_work_tests;
+#[cfg(test)]
 mod fork_tests;
 #[cfg(test)]
+mod handover_size_tests;
+#[cfg(test)]
 mod keep_awake_tests;
+#[cfg(test)]
+mod keep_tests;
 #[cfg(all(test, windows))]
 mod kill_tests;
+#[cfg(test)]
+mod warm_build_tests;
 // Shares the fake-agent fixture of trust_tests, which is Windows-only.
 #[cfg(all(test, windows))]
 mod knowledge_digest_tests;
@@ -9529,8 +10400,12 @@ mod knowledge_release_tests;
 mod knowledge_scope_tests;
 #[cfg(test)]
 mod knowledge_sync_tests;
+#[cfg(test)]
+mod light_checks_tests;
 #[cfg(all(test, windows))]
 mod memory_tests;
+#[cfg(all(test, sambl_cloud))]
+mod network_git_tests;
 #[cfg(all(test, windows))]
 mod permission_mode_tests;
 #[cfg(test)]
@@ -9540,11 +10415,15 @@ mod plan_notes_tests;
 #[cfg(test)]
 mod prod_tests;
 #[cfg(test)]
+mod reboot_tests;
+#[cfg(test)]
 mod recent_chat_tests;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
 mod risky_tests;
+#[cfg(test)]
+mod role_address_tests;
 #[cfg(test)]
 mod role_duties_tests;
 #[cfg(test)]
@@ -9573,7 +10452,8 @@ mod tests {
     use super::*;
     use sambl_natives::scratch::TempGuard;
 
-    #[path = "../residue_tests.rs"]
+    // src/tests/residue_tests.rs: a `#[path = "../x.rs"]` here only
+    // resolves on Windows (unix opens the missing src/tests/ folder).
     mod residue_tests;
 
     /// Records writes; while `blocked` is set, a write waits (a console
@@ -9939,7 +10819,7 @@ mod tests {
             &run.id,
             &run.title,
             &run.root,
-            run.settings,
+            run.settings.clone(),
             &PlanContext {
                 family: family::plan_family_context(snapshot, run),
                 ..PlanContext::default()
@@ -10167,6 +11047,8 @@ mod tests {
                     test_level: None,
                     test_level_reason: None,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 })
                 .unwrap();
         }
@@ -10319,7 +11201,8 @@ mod tests {
         let echo = if cfg!(windows) {
             "echo URL=%SAMBL_DAEMON_URL%;TOKEN=%SAMBL_DAEMON_TOKEN%;"
         } else {
-            "echo URL=$SAMBL_DAEMON_URL;TOKEN=$SAMBL_DAEMON_TOKEN;"
+            // Quoted: in sh a bare `;` would end the echo.
+            "echo \"URL=$SAMBL_DAEMON_URL;TOKEN=$SAMBL_DAEMON_TOKEN;\""
         };
         reopened
             .execute(Command::SessionSend {
@@ -10446,7 +11329,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "other-root-attempt".into(),
                     run_id: RunId("run-3".into()),
                     stage_id: StageId("s".into()),
@@ -10492,7 +11378,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "busy-attempt".into(),
                     run_id: busy_run,
                     stage_id: StageId("s".into()),
@@ -10599,7 +11488,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "blocker-attempt".into(),
                     run_id: blocker.clone(),
                     stage_id: StageId("blocker-stage".into()),
@@ -10731,7 +11623,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "manual-blocker-attempt".into(),
                     run_id: blocker,
                     stage_id: StageId("blocker-stage".into()),
@@ -10851,10 +11746,13 @@ mod tests {
             test_level: None,
             test_level_reason: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
-        // Run, stage, attempt, plan branch, attempt checkout, spawn, start, update.
-        assert_eq!(d.cursor().unwrap(), 8);
+        // Run, stage, attempt, plan branch, attempt checkout, spawn, start
+        // commits, start, update.
+        assert_eq!(d.cursor().unwrap(), 9);
         let snapshot = d.snapshot().unwrap();
         assert_eq!(snapshot.stages[0].status, StageStatus::Running);
         assert_eq!(snapshot.attempts.len(), 1);
@@ -10863,7 +11761,7 @@ mod tests {
             "auto-dispatched attempt owns its worker"
         );
         assert!(d.reconcile_runnable_stage(&run_id).unwrap().is_empty());
-        assert_eq!(d.cursor().unwrap(), 8);
+        assert_eq!(d.cursor().unwrap(), 9);
     }
 
     #[test]
@@ -10885,6 +11783,8 @@ mod tests {
             test_level: None,
             test_level_reason: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
         let snapshot = d.snapshot().unwrap();
@@ -11051,7 +11951,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "busy-writer".into(),
                     run_id: run_id.clone(),
                     stage_id: StageId("other-stage".into()),
@@ -11107,6 +12010,8 @@ mod tests {
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -11150,6 +12055,8 @@ mod tests {
             test_level: None,
             test_level_reason: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
         let stage_id = d.journal.stages().unwrap().into_iter().next().unwrap().id;
@@ -11246,7 +12153,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: attempt_id.clone(),
                     run_id,
                     stage_id: StageId("isolated-stage".into()),
@@ -11306,6 +12216,7 @@ mod tests {
             agent_id: AgentId(format!("agent-{tag}")),
             outcome: AttemptStatus::Succeeded,
             summary: format!("{tag} finished"),
+            handover: None,
         })
     }
 
@@ -11506,6 +12417,34 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        if args.first() == Some(&"init") {
+            // The daemon's own commits and merges in this repo (and its
+            // worktrees) need an identity too: never the machine's global
+            // one, which a check host does not have.
+            git_identity(dir);
+        }
+    }
+
+    /// Write a `reference-transaction` hook at `hook` that refuses to move
+    /// `refs/heads/main`: executable, as Git on unix skips one that is not.
+    pub(crate) fn refuse_moving_main(hook: &Path) {
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(
+            hook,
+            "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read old new ref; do\n  [ \"$ref\" = refs/heads/main ] && exit 1\ndone\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// Give `repo` a commit identity of its own.
+    pub(crate) fn git_identity(repo: &Path) {
+        git_in(repo, &["config", "user.email", "t@t"]);
+        git_in(repo, &["config", "user.name", "t"]);
     }
 
     /// Journal a running attempt of `stage_id` whose worker works directly in
@@ -11526,7 +12465,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: attempt_id.into(),
                     run_id: run_id.clone(),
                     stage_id: StageId(stage_id.into()),
@@ -11556,6 +12498,7 @@ mod tests {
                 pane: Pane {
                     sleeping: None,
                     trust_accepted: None,
+                    usage_limit: None,
                     id: pane_id,
                     run_id,
                     title: "worker".into(),
@@ -11565,6 +12508,7 @@ mod tests {
                         cols: 80,
                         rows: 24,
                     }),
+                    account_move: None,
                 },
             })
             .unwrap();
@@ -11679,6 +12623,7 @@ mod tests {
                 agent_id,
                 outcome: AttemptStatus::Succeeded,
                 summary: "owned finished".into(),
+                handover: None,
             })
             .unwrap();
         assert_eq!(
@@ -11720,7 +12665,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-exits".into(),
                     run_id: run_id.clone(),
                     stage_id: StageId("exits".into()),
@@ -11890,6 +12838,8 @@ mod tests {
                         risk_accepted: None,
                         auto_added: false,
                         runs_on: None,
+                        cloud_primary: None,
+                        local_reason: None,
                     },
                     after: None,
                 })
@@ -11970,6 +12920,8 @@ mod tests {
                     repos: None,
                     test_level: None,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 })
                 .unwrap();
         }
@@ -12118,6 +13070,8 @@ mod tests {
                     repos: None,
                     test_level: None,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 })
                 .unwrap();
         }
@@ -12145,7 +13099,10 @@ mod tests {
                 .append(&Event::AttemptCreated {
                     attempt: StageAttempt {
                         briefed_knowledge: Vec::new(),
+                        start_commits: Vec::new(),
                         cloud: None,
+                        handover: None,
+                        brief_sections: None,
                         id: format!("attempt-{stage}"),
                         run_id: run_id.clone(),
                         stage_id: StageId(stage.into()),
@@ -12299,6 +13256,8 @@ mod tests {
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
 
@@ -12572,6 +13531,8 @@ mod tests {
             test_level: None,
             test_level_reason: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
         let stage_id = d.journal.stages().unwrap()[0].id.clone();
@@ -12588,6 +13549,8 @@ mod tests {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
         d.journal.rebuild_projections().unwrap();
@@ -12628,6 +13591,8 @@ mod tests {
                 test_level_reason: None,
                 by: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             }),
             Err(DaemonError::Rejected(_))
         ));
@@ -12672,6 +13637,8 @@ mod tests {
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         daemon
@@ -12700,6 +13667,8 @@ mod tests {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         }
     }
 
@@ -13047,6 +14016,8 @@ mod tests {
                     test_level: None,
                     test_level_reason: None,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 })
             };
         let edit_group = |daemon: &mut Daemon, stage: &StageId, group: &str| {
@@ -13063,6 +14034,8 @@ mod tests {
                 test_level_reason: None,
                 by: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
         };
         let titles = |daemon: &Daemon| -> String {
@@ -13166,7 +14139,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-waiting".into(),
                     run_id: run_id.clone(),
                     stage_id: stage_id.clone(),
@@ -13229,6 +14205,8 @@ mod tests {
             test_level: None,
             test_level_reason: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
         // Find the stage id from replay.
@@ -13252,7 +14230,12 @@ mod tests {
             })
             .unwrap();
         let err = d
-            .execute(Command::PlanRemoveStage { run_id, stage_id })
+            .execute(Command::PlanRemoveStage {
+                run_id,
+                stage_id,
+                reason: None,
+                by: None,
+            })
             .unwrap_err();
         assert!(matches!(err, DaemonError::Rejected(_)));
     }
@@ -13490,11 +14473,14 @@ mod tests {
             test_level: None,
             test_level_reason: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
         let snap = d.snapshot().unwrap();
-        // The first dispatch also records the plan branch and the attempt checkout.
-        assert_eq!(snap.cursor, 8);
+        // The first dispatch also records the plan branch, the attempt
+        // checkout and the attempt's start commits.
+        assert_eq!(snap.cursor, 9);
         assert_eq!(snap.runs.len(), 1);
         assert_eq!(snap.stages.len(), 1);
         assert!(snap.attention.is_empty());
@@ -13531,6 +14517,8 @@ mod tests {
                 risk_accepted: None,
                 auto_added: false,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             },
             after: None,
         };
@@ -13656,6 +14644,8 @@ mod tests {
                         risk_accepted: None,
                         auto_added: false,
                         runs_on: None,
+                        cloud_primary: None,
+                        local_reason: None,
                     },
                     after: None,
                 })
@@ -13667,7 +14657,10 @@ mod tests {
                 .append(&Event::AttemptCreated {
                     attempt: StageAttempt {
                         briefed_knowledge: Vec::new(),
+                        start_commits: Vec::new(),
                         cloud: None,
+                        handover: None,
+                        brief_sections: None,
                         id: format!("active-{n}"),
                         run_id: run_id.clone(),
                         stage_id: StageId(format!("running-{n}")),
@@ -13749,6 +14742,8 @@ mod tests {
             skip_permissions: None,
             permission_mode: None,
             allowed_tools: Vec::new(),
+            claude_account: None,
+            claude_fork_from: None,
         }
     }
 
@@ -13786,6 +14781,8 @@ mod tests {
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after,
             })
@@ -13836,6 +14833,8 @@ mod tests {
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         let stage_id = daemon.snapshot().unwrap().stages[0].id.clone();
@@ -13914,6 +14913,8 @@ mod tests {
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         assert!(daemon
@@ -14014,17 +15015,11 @@ mod tests {
         ("/bin/sleep", vec!["60"])
     }
 
+    /// About 60 s of ping, deaf to typed input: PowerShell's start alone
+    /// costs about 2 s of CPU, far more in a loaded full suite.
     #[cfg(target_os = "windows")]
     fn long_lived_process() -> (&'static str, Vec<&'static str>) {
-        (
-            "powershell.exe",
-            vec![
-                "-NoLogo",
-                "-NoProfile",
-                "-Command",
-                "Start-Sleep -Seconds 60",
-            ],
-        )
+        ("cmd", vec!["/d", "/c", "ping -n 61 127.0.0.1 >nul"])
     }
 
     /// Tests whose panes run `sambl` need the CLI built into the same target
@@ -14034,6 +15029,31 @@ mod tests {
         if let Err(error) = session_cli_path() {
             panic!("this test runs the sambl CLI: {error}");
         }
+    }
+
+    /// A pane's output without its window titles (`ESC ] ... BEL` or `ESC ]
+    /// ... ESC \`): cmd.exe puts the command it runs into the title, so a
+    /// marker the command echoes is there before it ran.
+    fn without_titles(output: &str) -> String {
+        let mut text = String::with_capacity(output.len());
+        let mut rest = output;
+        while let Some(start) = rest.find("\u{1b}]") {
+            text.push_str(&rest[..start]);
+            let title = &rest[start..];
+            let end = [
+                title.find('\u{7}').map(|at| at + 1),
+                title.find("\u{1b}\\").map(|at| at + 2),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            match end {
+                Some(end) => rest = &title[end..],
+                None => return text,
+            }
+        }
+        text.push_str(rest);
+        text
     }
 
     #[test]
@@ -14079,7 +15099,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-worker-cli".into(),
                     run_id: run_id.clone(),
                     stage_id: StageId("worker-cli-stage".into()),
@@ -14122,14 +15145,23 @@ mod tests {
                 "sambl worker ask --question 'worker question' --json && printf 'CLI-OK:%s:%s\\n' \"$SAMBL_RUN_ID\" \"$SAMBL_ATTEMPT_ID\"",
             ],
         );
+        // cmd.exe, not PowerShell: in a loaded full suite PowerShell's own
+        // start used up the deadline (check-397316, check-397539).
         #[cfg(windows)]
         let (binary, args) = (
-            "powershell.exe",
+            "cmd.exe",
             vec![
-                "-NoLogo",
-                "-NoProfile",
-                "-Command",
-                "sambl worker ask --question 'worker question' --json; if ($LASTEXITCODE -eq 0) { Write-Output \"CLI-OK:$env:SAMBL_RUN_ID`:$env:SAMBL_ATTEMPT_ID\" }",
+                "/d",
+                "/c",
+                "sambl",
+                "worker",
+                "ask",
+                "--question",
+                "worker question",
+                "--json",
+                "&&",
+                "echo",
+                "CLI-OK:%SAMBL_RUN_ID%:%SAMBL_ATTEMPT_ID%",
             ],
         );
         lock()
@@ -14153,12 +15185,12 @@ mod tests {
             .unwrap();
         let started = std::time::Instant::now();
         loop {
-            let output = String::from_utf8_lossy(&lock().output(&agent_id)).into_owned();
+            let output = without_titles(&String::from_utf8_lossy(&lock().output(&agent_id)));
             if output.contains("CLI-OK:run-1:attempt-worker-cli") {
                 break;
             }
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
+                started.elapsed() < std::time::Duration::from_secs(60),
                 "worker CLI did not run: {output}"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -14229,12 +15261,31 @@ mod tests {
         );
         #[cfg(windows)]
         let (binary, args) = (
-            "powershell.exe",
+            "cmd.exe",
             vec![
-                "-NoLogo",
-                "-NoProfile",
-                "-Command",
-                "sambl plan add --run run-2 --kind implementor --title cross-plan --proposed --json; if ($LASTEXITCODE -eq 0) { sambl plan create --title 'orchestrator made' --json }; if ($LASTEXITCODE -eq 0) { Write-Output \"CLI-OK:$env:SAMBL_RUN_ID\" }",
+                "/d",
+                "/c",
+                "sambl",
+                "plan",
+                "add",
+                "--run",
+                "run-2",
+                "--kind",
+                "implementor",
+                "--title",
+                "cross-plan",
+                "--proposed",
+                "--json",
+                "&&",
+                "sambl",
+                "plan",
+                "create",
+                "--title",
+                "orchestrator made",
+                "--json",
+                "&&",
+                "echo",
+                "CLI-OK:%SAMBL_RUN_ID%",
             ],
         );
         lock()
@@ -14255,12 +15306,12 @@ mod tests {
         let agent_id = lock().snapshot().unwrap().agents[0].id.clone();
         let started = std::time::Instant::now();
         loop {
-            let output = String::from_utf8_lossy(&lock().output(&agent_id)).into_owned();
+            let output = without_titles(&String::from_utf8_lossy(&lock().output(&agent_id)));
             if output.contains("CLI-OK:run-1") {
                 break;
             }
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                started.elapsed() < std::time::Duration::from_secs(60),
                 "orchestrator CLI did not run: {output}"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -14332,7 +15383,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-first".into(),
                     run_id: run_id.clone(),
                     stage_id: StageId("first".into()),
@@ -14377,6 +15431,7 @@ mod tests {
                 agent_id: agent.clone(),
                 outcome: AttemptStatus::Succeeded,
                 summary: "first done".into(),
+                handover: None,
             })
             .unwrap();
         let snapshot = daemon.snapshot().unwrap();
@@ -14439,6 +15494,7 @@ mod tests {
                 agent_id: agent.clone(),
                 outcome: AttemptStatus::Succeeded,
                 summary: "second done".into(),
+                handover: None,
             })
             .unwrap();
         assert_eq!(daemon.tail(&agent, 8192, None).unwrap()["alive"], false);
@@ -14453,6 +15509,200 @@ mod tests {
         assert!(parallel
             .iter()
             .all(|attempt| attempt.agent_id.as_ref() != Some(&agent)));
+    }
+
+    /// Prints the stage base and the plan base a check command gets.
+    #[cfg(windows)]
+    const SHOW_STAGE_BASE: &str = "echo stage=%SAMBL_STAGE_BASE% base=%SAMBL_BASE%";
+    #[cfg(not(windows))]
+    const SHOW_STAGE_BASE: &str = "echo stage=${SAMBL_STAGE_BASE-unset} base=${SAMBL_BASE-unset}";
+
+    /// A check of `attempt` running `SHOW_STAGE_BASE`: its log.
+    fn stage_base_log(
+        daemon: &mut Daemon,
+        run_id: &RunId,
+        attempt: &str,
+        agent: &AgentId,
+    ) -> String {
+        let (id, _, _) = daemon
+            .start_attempt_check(
+                run_id,
+                attempt,
+                agent,
+                Some(TestLevel::ChangeOnly),
+                false,
+                vec![SHOW_STAGE_BASE.into()],
+                None,
+                CheckWhere::Auto,
+                CommandLimits::default(),
+                true,
+            )
+            .unwrap();
+        let check = daemon.journal.check(&id).unwrap().unwrap();
+        let log = std::fs::read_to_string(&check.log_path).unwrap();
+        assert_eq!(check.status, CheckState::Pass, "{log}");
+        log
+    }
+
+    #[test]
+    fn stage_checks_get_where_their_attempt_started_also_after_reuse_and_restart() {
+        let dir = TempGuard::new("stage-base");
+        let path = dir.join("journal.db");
+        let mut daemon = Daemon::over_journal(Journal::open(&path).unwrap()).unwrap();
+        let (repo, _) = test_repo("stage-base");
+        let run_id = plan_on(&mut daemon, &repo, "stage-base", WorktreePolicy::Main);
+        // Reuse needs auto start; no stage is queued for a dispatch.
+        daemon
+            .execute(Command::RunSetSettings {
+                run_id: run_id.clone(),
+                settings: PlanSettings {
+                    worktree_policy: WorktreePolicy::Main,
+                    worker_assignment: WorkerAssignment::Reuse,
+                    ..PlanSettings::default()
+                },
+            })
+            .unwrap();
+        append_test_stage(&mut daemon, &run_id, "s1", "s1", StageStatus::Running, None);
+        append_test_stage(
+            &mut daemon,
+            &run_id,
+            "s2",
+            "s2",
+            StageStatus::Queued,
+            Some(StageId("s1".into())),
+        );
+        daemon
+            .journal
+            .append(&Event::AttemptCreated {
+                attempt: StageAttempt {
+                    briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
+                    cloud: None,
+                    handover: None,
+                    brief_sections: None,
+                    id: "attempt-s1".into(),
+                    run_id: run_id.clone(),
+                    stage_id: StageId("s1".into()),
+                    number: 1,
+                    status: AttemptStatus::Created,
+                    agent_id: None,
+                    started_at: None,
+                    finished_at: None,
+                    heartbeat_at: None,
+                    stalled_since: None,
+                    exit_reason: None,
+                    worktree: None,
+                    setup: Vec::new(),
+                    test_level: None,
+                },
+            })
+            .unwrap();
+        let cwd = PathBuf::from(
+            daemon
+                .prepare_worker_checkout(&run_id, "attempt-s1")
+                .unwrap(),
+        );
+        let plan_base = git_out(&cwd, &["rev-parse", "HEAD"]);
+        let (binary, args) = worker_process();
+        daemon
+            .spawn_session(
+                run_id.clone(),
+                PaneId("pane-attempt-s1".into()),
+                "worker s1".into(),
+                test_profile(binary, &args),
+                binary.into(),
+                args.iter().map(|a| (*a).into()).collect(),
+                cwd.to_string_lossy().into_owned(),
+                80,
+                24,
+                false,
+                Some("attempt-s1".into()),
+            )
+            .unwrap();
+        let start = |repo: &str, commit: &str| AttemptStartCommit {
+            repo: repo.into(),
+            commit: commit.into(),
+        };
+        // Launched: it starts at the plan tip its checkout was made at.
+        let first = attempt_of(&daemon, "attempt-s1");
+        assert_eq!(first.start_commits, vec![start("", &plan_base)]);
+        let agent = first.agent_id.clone().unwrap();
+        let log = stage_base_log(&mut daemon, &run_id, "attempt-s1", &agent);
+        assert!(
+            log.contains(&format!(
+                "# SAMBL_STAGE_BASE={plan_base} (start of attempt-s1)\n"
+            )),
+            "{log}"
+        );
+
+        // Stage 1 commits; the reused worker's next attempt starts there.
+        std::fs::write(cwd.join("s1.txt"), "s1\n").unwrap();
+        commit_all(&cwd, "s1");
+        let after_s1 = git_out(&cwd, &["rev-parse", "HEAD"]);
+        plan_worker_done(&mut daemon, &run_id, "attempt-s1", &agent).unwrap();
+        let next = daemon
+            .snapshot()
+            .unwrap()
+            .attempts
+            .into_iter()
+            .find(|attempt| attempt.stage_id.0 == "s2")
+            .unwrap();
+        assert_eq!(
+            next.agent_id.as_ref(),
+            Some(&agent),
+            "the worker was reused"
+        );
+        assert_eq!(next.start_commits, vec![start("", &after_s1)]);
+        std::fs::write(cwd.join("s2.txt"), "s2\n").unwrap();
+        commit_all(&cwd, "s2");
+        let log = stage_base_log(&mut daemon, &run_id, &next.id, &agent);
+        assert!(
+            log.contains(&format!(
+                "# SAMBL_STAGE_BASE={after_s1} (start of {})\n",
+                next.id
+            )),
+            "{log}"
+        );
+        // SAMBL_BASE stays the plan's merge-base, which counts stage 1.
+        assert!(
+            log.contains(&format!("# SAMBL_BASE={plan_base} (merge-base")),
+            "{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.trim() == format!("stage={after_s1} base={plan_base}")),
+            "{log}"
+        );
+        // A relaunch keeps the first start (the journal merges per repo).
+        daemon
+            .journal
+            .append(&Event::AttemptStartCommits {
+                attempt_id: next.id.clone(),
+                commits: vec![start("", &plan_base)],
+            })
+            .unwrap();
+        assert_eq!(
+            attempt_of(&daemon, &next.id).start_commits,
+            vec![start("", &after_s1)]
+        );
+
+        // A restart keeps them: the next check reads them from the journal.
+        drop(daemon);
+        let mut daemon = Daemon::over_journal(Journal::open(&path).unwrap()).unwrap();
+        assert_eq!(
+            attempt_of(&daemon, &next.id).start_commits,
+            vec![start("", &after_s1)]
+        );
+        let log = stage_base_log(&mut daemon, &run_id, &next.id, &agent);
+        assert!(
+            log.contains(&format!(
+                "# SAMBL_STAGE_BASE={after_s1} (start of {})\n",
+                next.id
+            )),
+            "{log}"
+        );
+        let _ = worktrees::remove(&repo, &daemon.plan_worktree_path(&run_id), true);
+        remove_disk_test_dirs(&daemon, &repo, &[]);
     }
 
     #[test]
@@ -14486,7 +15736,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-worker-done".into(),
                     run_id: run_id.clone(),
                     stage_id: first,
@@ -14612,6 +15865,7 @@ mod tests {
                 agent_id: worker.clone(),
                 outcome: AttemptStatus::Succeeded,
                 summary: "completed".into(),
+                handover: None,
             })
             .unwrap();
         let duplicate = daemon
@@ -14621,6 +15875,7 @@ mod tests {
                 agent_id: worker.clone(),
                 outcome: AttemptStatus::Succeeded,
                 summary: "duplicate report".into(),
+                handover: None,
             })
             .unwrap();
         assert!(duplicate.is_empty(), "duplicate completion must be a no-op");
@@ -14712,7 +15967,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-exited-worker".into(),
                     run_id: run_id.clone(),
                     stage_id,
@@ -14786,6 +16044,7 @@ mod tests {
             agent_id: worker.clone(),
             outcome: AttemptStatus::Succeeded,
             summary: "reported after exit".into(),
+            handover: None,
         });
         assert!(
             result.is_ok(),
@@ -14956,14 +16215,28 @@ mod tests {
                 "printf 'FOUND:%s\\n' \"$(command -v sambl)\"; sleep 5",
             ],
         );
+        // cmd's own PATH search (`%~$PATH:i`, empty when not found), then
+        // about 5 s of ping as the wait; PowerShell's start alone could use
+        // up the deadline in a loaded full suite.
         #[cfg(windows)]
         let (binary, args) = (
-            "powershell.exe",
+            "cmd.exe",
             vec![
-                "-NoLogo",
-                "-NoProfile",
-                "-Command",
-                "Write-Output \"FOUND:$((Get-Command sambl -ErrorAction SilentlyContinue).Source)\"; Start-Sleep 5",
+                "/d",
+                "/c",
+                "for",
+                "%i",
+                "in",
+                "(sambl.exe)",
+                "do",
+                "@echo",
+                "FOUND:%~$PATH:i",
+                "&",
+                "ping",
+                "-n",
+                "6",
+                "127.0.0.1",
+                ">nul",
             ],
         );
         daemon
@@ -14984,7 +16257,7 @@ mod tests {
         let agent = daemon.snapshot().unwrap().agents[0].id.clone();
         let started = std::time::Instant::now();
         let output = loop {
-            let output = String::from_utf8_lossy(&daemon.output(&agent)).into_owned();
+            let output = without_titles(&String::from_utf8_lossy(&daemon.output(&agent)));
             if output.contains("FOUND:")
                 && output.lines().any(|line| {
                     line.contains("FOUND:")
@@ -14994,7 +16267,7 @@ mod tests {
                 break output;
             }
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                started.elapsed() < std::time::Duration::from_secs(30),
                 "no lookup result: {output}"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -15492,6 +16765,7 @@ mod tests {
                     pane: Pane {
                         sleeping: None,
                         trust_accepted: None,
+                        usage_limit: None,
                         id: pane.clone(),
                         run_id: RunId("shared-workspace".into()),
                         title: "orchestrator".into(),
@@ -15501,6 +16775,7 @@ mod tests {
                             cols: 80,
                             rows: 24,
                         }),
+                        account_move: None,
                     },
                 })
                 .unwrap();
@@ -15673,6 +16948,7 @@ mod tests {
                     pane: Pane {
                         sleeping: None,
                         trust_accepted: None,
+                        usage_limit: None,
                         id: pane_id.clone(),
                         run_id: RunId("run-legacy".into()),
                         title: "orchestrator".into(),
@@ -15682,6 +16958,7 @@ mod tests {
                             cols: 80,
                             rows: 24,
                         }),
+                        account_move: None,
                     },
                 })
                 .unwrap();
@@ -15974,6 +17251,8 @@ mod tests {
                     skip_permissions: None,
                     permission_mode: None,
                     allowed_tools: Vec::new(),
+                    claude_account: None,
+                    claude_fork_from: None,
                 },
             })
             .unwrap_err();
@@ -16013,6 +17292,8 @@ mod tests {
                     skip_permissions: None,
                     permission_mode: None,
                     allowed_tools: Vec::new(),
+                    claude_account: None,
+                    claude_fork_from: None,
                 },
             })
             .unwrap_err();
@@ -16410,7 +17691,10 @@ mod tests {
                 .append(&Event::AttemptCreated {
                     attempt: StageAttempt {
                         briefed_knowledge: Vec::new(),
+                        start_commits: Vec::new(),
                         cloud: None,
+                        handover: None,
+                        brief_sections: None,
                         id: "attempt-worker".into(),
                         run_id: run_id.clone(),
                         stage_id: stage_id.clone(),
@@ -16450,6 +17734,7 @@ mod tests {
                     pane: Pane {
                         sleeping: None,
                         trust_accepted: None,
+                        usage_limit: None,
                         id: pane_id.clone(),
                         run_id: run_id.clone(),
                         title: "worker".into(),
@@ -16459,6 +17744,7 @@ mod tests {
                             cols: 80,
                             rows: 24,
                         }),
+                        account_move: None,
                     },
                 })
                 .unwrap();
@@ -16538,6 +17824,8 @@ mod tests {
                 skip_permissions: None,
                 permission_mode: None,
                 allowed_tools: Vec::new(),
+                claude_account: None,
+                claude_fork_from: None,
             };
             daemon
                 .journal
@@ -16560,6 +17848,8 @@ mod tests {
                         }),
                         sleeping: None,
                         trust_accepted: None,
+                        usage_limit: None,
+                        account_move: None,
                     },
                 })
                 .unwrap();
@@ -17108,7 +18398,7 @@ Reply: sambl message send --to \"{from}\" --body '...'"
         daemon
             .execute(Command::RunSetSettings {
                 run_id: run_id.clone(),
-                settings,
+                settings: settings.clone(),
             })
             .unwrap();
         let orchestrator = spawn_test_orchestrator(&mut daemon, &run_id);
@@ -17158,6 +18448,8 @@ Reply: sambl message send --to \"{from}\" --body '...'"
                     test_level: None,
                     test_level_reason: None,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 })
                 .unwrap();
         }
@@ -17187,12 +18479,14 @@ Reply: sambl message send --to \"{from}\" --body '...'"
                 test_level_reason: None,
                 by: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         daemon
             .execute(Command::RunSetSettings {
                 run_id: run_id.clone(),
-                settings,
+                settings: settings.clone(),
             })
             .unwrap();
         assert!(daemon.snapshot().unwrap().attempts.is_empty());
@@ -17405,6 +18699,7 @@ Reply: sambl message send --to \"{from}\" --body '...'"
                 agent_id: worker.clone(),
                 outcome: AttemptStatus::Succeeded,
                 summary: "late".into(),
+                handover: None,
             },
         ];
         for command in late {
@@ -17450,7 +18745,10 @@ Reply: sambl message send --to \"{from}\" --body '...'"
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-blocker".into(),
                     run_id: blocker,
                     stage_id: StageId("stage-blocker".into()),
@@ -17504,7 +18802,10 @@ Reply: sambl message send --to \"{from}\" --body '...'"
         let run_id = RunId("run-hint".into());
         let attempt = |id: &str, number, status, agent: Option<&str>| StageAttempt {
             briefed_knowledge: Vec::new(),
+            start_commits: Vec::new(),
             cloud: None,
+            handover: None,
+            brief_sections: None,
             id: id.into(),
             run_id: run_id.clone(),
             stage_id: StageId("stage-hint".into()),
@@ -17728,6 +19029,7 @@ Reply: sambl message send --to \"{from}\" --body '...'"
                 agent_id: done,
                 outcome: AttemptStatus::Failed,
                 summary: "gave up".into(),
+                handover: None,
             })
             .unwrap();
         let open = question_items(&daemon);
@@ -17799,7 +19101,10 @@ Reply: sambl message send --to \"{from}\" --body '...'"
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-typed".into(),
                     run_id: run_id.clone(),
                     stage_id: StageId("typed".into()),
@@ -18022,6 +19327,7 @@ Reply: sambl message send --to \"{from}\" --body '...'"
                 agent_id: agent,
                 outcome: AttemptStatus::Succeeded,
                 summary: "legacy work".into(),
+                handover: None,
             })
             .unwrap();
         assert!(
@@ -18107,7 +19413,10 @@ Reply: sambl message send --to \"{from}\" --body '...'"
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: attempt_id.clone(),
                     run_id: run_id.clone(),
                     stage_id: StageId(stage.into()),
@@ -18141,6 +19450,7 @@ Reply: sambl message send --to \"{from}\" --body '...'"
             agent_id: agent.clone(),
             outcome: AttemptStatus::Succeeded,
             summary: "done".into(),
+            handover: None,
         })
     }
 
@@ -18295,7 +19605,10 @@ Reply: sambl message send --to \"{from}\" --body '...'"
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     stalled_since: None,
                     id: attempt_id.clone(),
                     run_id: run_id.clone(),
@@ -18332,10 +19645,12 @@ Reply: sambl message send --to \"{from}\" --body '...'"
                 pane: Pane {
                     sleeping: None,
                     trust_accepted: None,
+                    usage_limit: None,
                     id: pane_id,
                     run_id: run_id.clone(),
                     title: "Orchestrator".into(),
                     restart: None,
+                    account_move: None,
                 },
             })
             .unwrap();
@@ -18358,7 +19673,7 @@ Reply: sambl message send --to \"{from}\" --body '...'"
             &run.id,
             &run.title,
             &run.root,
-            run.settings,
+            run.settings.clone(),
             &daemon.plan_context(&snapshot, run),
         )
     }
@@ -18804,33 +20119,16 @@ Reply: sambl message send --to \"{from}\" --body '...'"
         let start = brief.find("Workspace knowledge for").unwrap();
         let end = brief.find(knowledge::WORKER_PROPOSE_LINE).unwrap();
         let block = brief[start..end].trim_end();
-        // Bodies within the worker cap, the rest in the index: every entry
-        // reaches the brief.
-        let index = block
-            .find(
-                "
-Index of the other ",
-            )
-            .unwrap();
-        assert!(index <= KNOWLEDGE_WORKER_CAP, "{index}");
-        assert!(block[index..].chars().count() <= KNOWLEDGE_INDEX_CAP);
-        assert!(block.ends_with(knowledge::INDEX_SHOW_LINE), "{block}");
-        let full = block[..index]
-            .matches(
-                "
-- [kn-",
-            )
-            .count();
-        let indexed = block[index..]
-            .matches(
-                "
-- [kn-",
-            )
-            .count();
-        assert!(full > 0 && indexed > 0);
+        // Bodies within the worker cap, no index: one line counts the rest
+        // and says how to find them.
+        assert!(!block.contains("Index of the other"), "{block}");
+        let more = block.rfind('\n').unwrap();
+        assert!(more <= KNOWLEDGE_WORKER_CAP, "{more}");
+        let full = block.matches("\n- [kn-").count();
+        let unlisted = ENTRIES - full - (0..ENTRIES).filter(|n| n % 8 == 6).count();
+        assert!(full > 0 && unlisted > 0);
         // Every entry but the planning ones (every 8th from n = 6).
-        let planning = (0..ENTRIES).filter(|n| n % 8 == 6).count();
-        assert_eq!(full + indexed, ENTRIES - planning);
+        assert_eq!(&block[more + 1..], knowledge::worker_more_line(unlisted));
         assert!(
             !block.contains("## planning") && !block.contains("] planning: "),
             "planning is for orchestrators"
@@ -18854,9 +20152,11 @@ Index of the other ",
 ",
             knowledge::WORKER_PROPOSE_LINE
         )));
-        assert_eq!((preview.full, preview.index_only), (full, indexed));
+        assert_eq!((preview.full, preview.index_only), (full, 0));
         assert!(preview.body_chars <= preview.body_cap);
         assert_eq!(preview.body_cap, KNOWLEDGE_WORKER_CAP);
+        assert_eq!(preview.index_cap, 0, "a worker block has no index");
+        assert_eq!(preview.index_chars, block[more..].chars().count());
         let prompt = orchestrator_prompt_of(&daemon, &run_id);
         let start = prompt.find("Workspace knowledge for").unwrap();
         let index = prompt[start..]
@@ -19238,7 +20538,10 @@ Index of the other ",
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-g1".into(),
                     run_id: run_id.clone(),
                     stage_id: StageId("g1".into()),
@@ -19655,6 +20958,7 @@ Index of the other ",
                 from: "1111111".into(),
                 to: "2222222".into(),
                 at: at.clone(),
+                overrides: Vec::new(),
             },
         ];
         for event in &events {
@@ -19697,6 +21001,8 @@ Index of the other ",
                     risk_accepted: None,
                     auto_added: true,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -19723,11 +21029,17 @@ Index of the other ",
                             .into_owned(),
                         kind: CheckStepKind::Test,
                         remote: false,
+                        unchanged_since: None,
+                        knowledge: None,
                         limits: CommandLimits::default(),
+                        inputs: Vec::new(),
+                        light: false,
                     }],
                     skipped: Vec::new(),
                     commit: None,
                     repo_commits: Vec::new(),
+                    trees: Vec::new(),
+                    full_requested: false,
                     timeout_secs: 3600,
                     memory_limit: 0,
                     log_path: String::new(),
@@ -19735,6 +21047,7 @@ Index of the other ",
                     started_by: "daemon".into(),
                     status: CheckState::Running,
                     waiting_for: None,
+                    no_slot: None,
                     host_wait: None,
                     finished_at: None,
                     duration_ms: None,
@@ -19742,6 +21055,7 @@ Index of the other ",
                     last_lines: None,
                     memory_limit_hit: None,
                     checkout_changes: None,
+                    not_reusable: None,
                     results: Vec::new(),
                     remote: None,
                 },
@@ -19780,6 +21094,7 @@ Index of the other ",
                     log_path: String::new(),
                     memory_limit_hit: None,
                     checkout_changes: None,
+                    not_reusable: None,
                     results: Vec::new(),
                     remote: None,
                 },
@@ -20356,7 +21671,12 @@ Index of the other ",
         // worker done recorded its intent and merged, then the daemon died
         // before any journal record; the checkout is still registered.
         daemon
-            .record_pending_done(&attempt, AttemptStatus::Succeeded, "did the work")
+            .record_pending_done(
+                &attempt,
+                AttemptStatus::Succeeded,
+                "did the work",
+                Some("Check reconcile.rs first."),
+            )
             .unwrap();
         daemon.merge_done_attempt(&run_id, &attempt).unwrap();
         assert!(worktrees::is_registered(&repo, &checkout).unwrap());
@@ -20366,11 +21686,18 @@ Index of the other ",
         let attempt = attempt_of(&daemon, &attempt_id);
         assert_eq!(attempt.status, AttemptStatus::Succeeded);
         assert_eq!(attempt.exit_reason.as_deref(), Some("did the work"));
+        // The handover survives the crash with the summary.
+        assert_eq!(
+            attempt.handover.as_deref(),
+            Some("Check reconcile.rs first.")
+        );
         assert_eq!(stage_status(&daemon, "isolated-stage"), StageStatus::Done);
         let snapshot = daemon.snapshot().unwrap();
         assert_eq!(snapshot.attempts.len(), 1, "merged work is never redone");
         assert!(snapshot.messages.iter().any(|message| {
-            message.message_type == "worker_done" && message.body == "did the work"
+            message.message_type == "worker_done"
+                && message.body.starts_with("did the work\n\nHandover")
+                && message.body.ends_with("Check reconcile.rs first.")
         }));
         assert!(pending(&daemon, "pending-done:").is_empty());
         assert!(recovery_item(&daemon).is_none());
@@ -20386,7 +21713,7 @@ Index of the other ",
             journaled_plan_attempt("crash-before-merge");
         let attempt = attempt_of(&daemon, &attempt_id);
         daemon
-            .record_pending_done(&attempt, AttemptStatus::Succeeded, "never merged")
+            .record_pending_done(&attempt, AttemptStatus::Succeeded, "never merged", None)
             .unwrap();
         drop(daemon);
 
@@ -20406,6 +21733,137 @@ Index of the other ",
             "queued again, not done"
         );
         assert!(pending(&daemon, "pending-done:").is_empty());
+        remove_plan_worktree(&repo, &daemon, &run_id);
+        let _ = worktrees::remove(&repo, &checkout, true);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    // --- Worker handovers (see `handover`). ---
+
+    #[test]
+    fn worker_done_handover_is_stored_survives_restart_and_is_editable() {
+        let (path, mut daemon, repo, run_id, attempt_id, agent, checkout) =
+            journaled_plan_attempt("handover-trip");
+        let handover = "Files: handover.rs holds the rules.\nCheck the restart test first.";
+        daemon
+            .execute(Command::WorkerDone {
+                run_id: run_id.clone(),
+                attempt_id: attempt_id.clone(),
+                agent_id: agent.clone(),
+                outcome: AttemptStatus::Succeeded,
+                summary: "did the work".into(),
+                handover: Some(format!("  {handover}\n")),
+            })
+            .unwrap();
+        assert_eq!(
+            attempt_of(&daemon, &attempt_id).handover.as_deref(),
+            Some(handover)
+        );
+        let message = daemon
+            .snapshot()
+            .unwrap()
+            .messages
+            .into_iter()
+            .find(|message| message.message_type == "worker_done")
+            .unwrap();
+        assert_eq!(
+            message.body,
+            format!("did the work\n\nHandover for the next steps (worker-reported; verify before relying on it):\n{handover}")
+        );
+        drop(daemon);
+
+        // A restart replays it from the journal.
+        let mut daemon = Daemon::open(&path).unwrap();
+        assert_eq!(
+            attempt_of(&daemon, &attempt_id).handover.as_deref(),
+            Some(handover)
+        );
+        let stage = attempt_of(&daemon, &attempt_id).stage_id;
+        let set = |daemon: &mut Daemon, text: &str, by: Option<&str>| {
+            daemon.execute(Command::PlanSetHandover {
+                run_id: run_id.clone(),
+                stage_id: stage.clone(),
+                handover: text.into(),
+                by: by.map(str::to_string),
+            })
+        };
+        // The worker cannot rewrite it; the orchestrator (or the user) can.
+        let refused = set(&mut daemon, "mine", Some(&agent.0)).unwrap_err();
+        assert!(
+            matches!(&refused, DaemonError::Rejected(m) if m.contains("workers cannot change a handover")),
+            "{refused:?}"
+        );
+        let refused = set(&mut daemon, &"x".repeat(MAX_HANDOVER_CHARS + 1), None).unwrap_err();
+        assert!(
+            matches!(&refused, DaemonError::Rejected(m) if m.contains("1501 characters; the limit is 1500")),
+            "{refused:?}"
+        );
+        assert!(!set(&mut daemon, "Check the restart test first.", None)
+            .unwrap()
+            .is_empty());
+        assert!(
+            set(&mut daemon, "Check the restart test first.", None)
+                .unwrap()
+                .is_empty(),
+            "the same text journals nothing"
+        );
+        assert_eq!(
+            attempt_of(&daemon, &attempt_id).handover.as_deref(),
+            Some("Check the restart test first.")
+        );
+        set(&mut daemon, "", None).unwrap();
+        assert_eq!(attempt_of(&daemon, &attempt_id).handover, None);
+        drop(daemon);
+        let daemon = Daemon::open(&path).unwrap();
+        assert_eq!(
+            attempt_of(&daemon, &attempt_id).handover,
+            None,
+            "cleared for good"
+        );
+        remove_plan_worktree(&repo, &daemon, &run_id);
+        let _ = worktrees::remove(&repo, &checkout, true);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn worker_done_refuses_an_over_limit_handover_and_finishes_nothing() {
+        let (_path, mut daemon, repo, run_id, attempt_id, agent, checkout) =
+            journaled_plan_attempt("handover-over");
+        let refused = daemon
+            .execute(Command::WorkerDone {
+                run_id: run_id.clone(),
+                attempt_id: attempt_id.clone(),
+                agent_id: agent.clone(),
+                outcome: AttemptStatus::Succeeded,
+                summary: "did the work".into(),
+                handover: Some("é".repeat(MAX_HANDOVER_CHARS + 1)),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&refused, DaemonError::Rejected(m) if m.contains("1501 characters; the limit is 1500") && m.contains("shorten")),
+            "{refused:?}"
+        );
+        let attempt = attempt_of(&daemon, &attempt_id);
+        assert_ne!(attempt.status, AttemptStatus::Succeeded);
+        assert_eq!(attempt.handover, None);
+        assert!(pending(&daemon, "pending-done:").is_empty());
+        // No finished attempt yet: nothing to edit.
+        let none = daemon
+            .execute(Command::PlanSetHandover {
+                run_id: run_id.clone(),
+                stage_id: attempt.stage_id.clone(),
+                handover: "early".into(),
+                by: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(&none, DaemonError::Rejected(m) if m.contains("no finished attempt")),
+            "{none:?}"
+        );
+        // Without a handover it finishes as before.
+        plan_worker_done(&mut daemon, &run_id, &attempt_id, &agent).unwrap();
         remove_plan_worktree(&repo, &daemon, &run_id);
         let _ = worktrees::remove(&repo, &checkout, true);
         drop(daemon);
@@ -20485,7 +21943,10 @@ Index of the other ",
                 .append(&Event::AttemptCreated {
                     attempt: StageAttempt {
                         briefed_knowledge: Vec::new(),
+                        start_commits: Vec::new(),
                         cloud: None,
+                        handover: None,
+                        brief_sections: None,
                         id: id.clone(),
                         run_id: run_id.clone(),
                         stage_id: StageId(stage.into()),
@@ -20544,7 +22005,10 @@ Index of the other ",
     fn attempts_ended_by_a_restart_use_up_no_retry() {
         let attempt = |number: u32, status: AttemptStatus, reason: &str| StageAttempt {
             briefed_knowledge: Vec::new(),
+            start_commits: Vec::new(),
             cloud: None,
+            handover: None,
+            brief_sections: None,
             id: format!("a{number}"),
             run_id: RunId("r".into()),
             stage_id: StageId("s".into()),
@@ -20591,7 +22055,10 @@ Index of the other ",
                 .append(&Event::AttemptCreated {
                     attempt: StageAttempt {
                         briefed_knowledge: Vec::new(),
+                        start_commits: Vec::new(),
                         cloud: None,
+                        handover: None,
+                        brief_sections: None,
                         id: "attempt-ghost".into(),
                         run_id,
                         stage_id: StageId("ghost".into()),
@@ -20712,12 +22179,7 @@ Index of the other ",
         let main_before = git_out(&repo, &["rev-parse", "main"]);
         // main refuses to move.
         let hook = repo.join(".git/hooks/reference-transaction");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(
-            &hook,
-            "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read old new ref; do\n  [ \"$ref\" = refs/heads/main ] && exit 1\ndone\nexit 0\n",
-        )
-        .unwrap();
+        refuse_moving_main(&hook);
 
         let error = land(&mut daemon, &run_id).unwrap_err();
         let DaemonError::Rejected(message) = &error else {
@@ -20826,6 +22288,9 @@ Index of the other ",
             run_id: run_id.clone(),
             expect,
             repos: None,
+            skip_verify: None,
+            allow_failed: None,
+            by: None,
         })
     }
 
@@ -21201,6 +22666,9 @@ Index of the other ",
                 base_sha: "0".repeat(40),
                 plan_sha: "0".repeat(40),
             }],
+            skip_verify: None,
+            allow_failed: None,
+            by: None,
         });
         assert!(
             matches!(&stale, Err(DaemonError::Rejected(m)) if m.contains("confirmed preview")),
@@ -21318,6 +22786,8 @@ Index of the other ",
             .execute(Command::PlanRemoveStage {
                 run_id: run_id.clone(),
                 stage_id: stage_id.clone(),
+                reason: None,
+                by: None,
             })
             .unwrap();
         let fresh = add_resolution(&mut daemon, &run_id);
@@ -21356,7 +22826,10 @@ Index of the other ",
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     stalled_since: None,
                     id: attempt_id.clone(),
                     run_id: run_id.clone(),
@@ -21989,6 +23462,9 @@ jobs:
                 run_id: run_id.clone(),
                 expect,
                 repos: None,
+                skip_verify: None,
+                allow_failed: None,
+                by: None,
             })
             .unwrap_err();
         assert!(
@@ -22039,6 +23515,9 @@ jobs:
                 run_id: run_id.clone(),
                 expect: fresh,
                 repos: None,
+                skip_verify: None,
+                allow_failed: None,
+                by: None,
             })
             .unwrap();
         let files = git_out(&repo, &["ls-tree", "--name-only", "main"]);
@@ -22048,6 +23527,87 @@ jobs:
                 .all(|file| files.contains(file)),
             "{files}"
         );
+        assert_eq!(landing_events(&daemon), (1, 0));
+        remove_plan_worktree(&repo, &daemon, &run_id);
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    #[test]
+    fn landing_accepts_the_short_shas_the_preview_prints() {
+        let mut daemon = Daemon::in_memory().unwrap();
+        let (repo, _) = test_repo("land-short-sha");
+        let run_id = plan_on(&mut daemon, &repo, "short-sha", WorktreePolicy::Isolated);
+        plan_with_work(
+            &mut daemon,
+            &run_id,
+            "work",
+            &[(
+                "plan.txt", "plan
+",
+            )],
+        );
+        let seen = seen_by_preview(&daemon, &run_id).remove(0);
+        let (base, plan) = (seen.base_sha.clone(), seen.plan_sha.clone());
+        let cut = |sha: &str, n: usize| sha[..n].to_string();
+        let with = |base_sha: String, plan_sha: String| {
+            vec![LandExpectation {
+                repo: seen.repo.clone(),
+                base_sha,
+                plan_sha,
+            }]
+        };
+        assert_eq!(crate::landing::sha_confirms(&base, &base), Ok(true));
+        assert_eq!(
+            crate::landing::sha_confirms(&cut(&base, 10).to_uppercase(), &base),
+            Ok(true)
+        );
+
+        // Six characters, or not hex, is refused as not a SHA.
+        land_refused(
+            &mut daemon,
+            &run_id,
+            with(cut(&base, 6), cut(&plan, 10)),
+            "give at least 7 hex characters",
+        );
+        land_refused(
+            &mut daemon,
+            &run_id,
+            with(cut(&base, 10), "zzzzzzzzzz".into()),
+            "is not a SHA",
+        );
+
+        // A wrong prefix is refused, naming the full SHAs.
+        let wrong = if base.starts_with('0') {
+            "1111111"
+        } else {
+            "0000000"
+        };
+        land_refused(
+            &mut daemon,
+            &run_id,
+            with(wrong.into(), cut(&plan, 10)),
+            &format!("main is at {base} and"),
+        );
+        land_refused(
+            &mut daemon,
+            &run_id,
+            with(wrong.into(), cut(&plan, 10)),
+            &plan,
+        );
+        assert_eq!(landing_events(&daemon), (0, 0));
+
+        // The 10-character SHAs the preview prints land.
+        daemon
+            .execute(Command::RunLand {
+                run_id: run_id.clone(),
+                expect: with(cut(&base, 10), cut(&plan, 10)),
+                repos: None,
+                skip_verify: None,
+                allow_failed: None,
+                by: None,
+            })
+            .unwrap();
+        assert_eq!(git_out(&repo, &["rev-parse", "main"]), plan);
         assert_eq!(landing_events(&daemon), (1, 0));
         remove_plan_worktree(&repo, &daemon, &run_id);
         let _ = std::fs::remove_dir_all(repo);
@@ -22126,7 +23686,10 @@ jobs:
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: attempt_id.clone(),
                     run_id: run_id.clone(),
                     stage_id: StageId(stage.into()),
@@ -22325,6 +23888,8 @@ jobs:
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -22532,6 +24097,7 @@ jobs:
             Some(memory::FreeMemory {
                 commit: probe.load(Ordering::SeqCst),
                 ram: 16 * gib,
+                ..Default::default()
             })
         });
         other_plan_worker(&mut daemon, &root);
@@ -22584,6 +24150,17 @@ jobs:
             Some(memory::FreeMemory {
                 commit: probe.load(Ordering::SeqCst),
                 ram: 16 * gib,
+                ..Default::default()
+            })
+        });
+        // The automatic floors are capped at a sixteenth of the commit
+        // limit: a machine's own (a 10 GiB check host) would lower them.
+        daemon.set_memory_status_probe(move || {
+            Some(sambl_natives::memory::MemoryStatus {
+                total_ram: 16 * gib,
+                commit_limit: 64 * gib,
+                commit_free: 2 * gib,
+                ram_free: 16 * gib,
             })
         });
         other_plan_worker(&mut daemon, &root);
@@ -22598,7 +24175,7 @@ jobs:
             &daemon,
             &run_id,
             "a",
-            "Waiting for memory, 2.0 GiB free, 5.0 GiB needed (1.0 GiB reserve + 4.0 GiB for a worker)",
+            "Waiting for memory, 2.0 GiB free, 6.0 GiB needed (2.0 GiB heavy floor + 4.0 GiB for a worker)",
         );
         let snapshot = daemon.snapshot().unwrap();
         let wait = snapshot
@@ -22608,7 +24185,7 @@ jobs:
             .unwrap();
         assert!(
             wait.wait_reason.starts_with(
-                "memory, 2.0 GiB free, 5.0 GiB needed (1.0 GiB reserve + 4.0 GiB for a worker; starts by itself once a worker fits"
+                "memory, 2.0 GiB free, 6.0 GiB needed (2.0 GiB heavy floor + 4.0 GiB for a worker; starts by itself once a worker fits"
             ),
             "{}",
             wait.wait_reason
@@ -22631,6 +24208,7 @@ jobs:
             Some(memory::FreeMemory {
                 commit: 64 << 30,
                 ram: 256 << 20,
+                ..Default::default()
             })
         });
         start_automatically(&mut daemon, &ram_run);
@@ -22638,7 +24216,7 @@ jobs:
             &daemon,
             &ram_run,
             "r",
-            "Waiting for memory, 256 MiB RAM free, 512 MiB needed (half the reserve)",
+            "Waiting for memory, 256 MiB RAM free, 1.0 GiB needed (half the heavy floor)",
         );
 
         // Above the budget it is dispatched (its checkout is made to fail,
@@ -22648,6 +24226,7 @@ jobs:
             Some(memory::FreeMemory {
                 commit: probe.load(Ordering::SeqCst),
                 ram: 16 * gib,
+                ..Default::default()
             })
         });
         free.store(6 * gib, Ordering::SeqCst);
@@ -22700,6 +24279,7 @@ jobs:
             Some(memory::FreeMemory {
                 commit: probe.load(Ordering::SeqCst),
                 ram: 1712 << 20,
+                ..Default::default()
             })
         });
         other_plan_worker(&mut daemon, &root);
@@ -22775,9 +24355,19 @@ jobs:
 
     #[test]
     fn a_zero_memory_reserve_or_nothing_running_never_holds_dispatch() {
+        use std::sync::atomic::{AtomicU64, Ordering};
         let root = TempGuard::new("memory-off");
         let mut daemon = Daemon::in_memory().unwrap();
-        daemon.set_memory_probe(|| Some(memory::FreeMemory { commit: 1, ram: 1 }));
+        // 1 GiB above the 2 GiB floor (reserve and heavy floor alike).
+        let free = Arc::new(AtomicU64::new(3 << 30));
+        let probe = Arc::clone(&free);
+        daemon.set_memory_probe(move || {
+            Some(memory::FreeMemory {
+                commit: probe.load(Ordering::SeqCst),
+                ram: 8 << 30,
+                ..Default::default()
+            })
+        });
         let plan = |daemon: &mut Daemon, name: &str| {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -22786,10 +24376,19 @@ jobs:
             run_id
         };
 
-        // Nothing of Sambl's runs: waiting would last for good.
+        // Nothing of Sambl's runs: waiting would last for good, so it
+        // starts with 1 GiB free above the floor, but not at the floor.
+        let short = plan(&mut daemon, "short");
+        free.store(2 << 30, Ordering::SeqCst);
+        start_automatically(&mut daemon, &short);
+        assert_waits(&daemon, &short, "short", "Waiting for memory, 2.0 GiB free");
+        free.store(3 << 30, Ordering::SeqCst);
+        daemon.retry_memory_waits().unwrap();
+        assert_dispatched(&daemon, &short, "short");
         let alone = plan(&mut daemon, "alone");
         start_automatically(&mut daemon, &alone);
         assert_dispatched(&daemon, &alone, "alone");
+        free.store(1, Ordering::SeqCst);
 
         // With a worker running, a plan's reserve of 0 still starts it.
         other_plan_worker(&mut daemon, &root);
@@ -22877,6 +24476,8 @@ jobs:
                 test_level_reason: None,
                 by: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             },
         )
     }
@@ -22910,7 +24511,7 @@ jobs:
         daemon
             .execute(Command::RunSetSettings {
                 run_id: run_id.clone(),
-                settings: manual,
+                settings: manual.clone(),
             })
             .unwrap();
 
@@ -23802,6 +25403,8 @@ jobs:
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -23811,7 +25414,10 @@ jobs:
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: attempt_id.clone(),
                     run_id: run_id.clone(),
                     stage_id: StageId(stage.into()),
@@ -23897,6 +25503,9 @@ jobs:
             run_id: run_id.clone(),
             repos,
             expect,
+            skip_verify: None,
+            allow_failed: None,
+            by: None,
         })
     }
 
@@ -24564,6 +26173,9 @@ jobs:
                 run_id: run_id.clone(),
                 repos: Some(vec!["api".into()]),
                 expect,
+                skip_verify: None,
+                allow_failed: None,
+                by: None,
             },
             "r-land-log",
         );
@@ -24840,6 +26452,9 @@ jobs:
                     run_id: run_id.clone(),
                     repos: None,
                     expect: Vec::new(),
+                    skip_verify: None,
+                    allow_failed: None,
+                    by: None,
                 },
                 "r-deadline-land",
             ),
@@ -24983,12 +26598,7 @@ jobs:
         let (root, mut daemon, run_id) = multi_repo_plan_with_work("land-part-msg");
         // web's main refuses to move, so web fails after api landed.
         let hook = root.join("web/.git/hooks/reference-transaction");
-        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(
-            &hook,
-            "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\nwhile read old new ref; do\n  [ \"$ref\" = refs/heads/main ] && exit 1\ndone\nexit 0\n",
-        )
-        .unwrap();
+        refuse_moving_main(&hook);
 
         let error = land_repos(&mut daemon, &run_id, None).unwrap_err();
         assert!(
@@ -26667,6 +28277,7 @@ jobs:
         let seqs = daemon
             .execute(Command::SessionCreate {
                 claude_skip_permissions: None,
+                claude_account: None,
                 root: root.to_string_lossy().into_owned(),
                 title: String::new(),
                 agent_cli: None,
@@ -26809,6 +28420,8 @@ jobs:
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap_err();
         assert!(
@@ -26975,6 +28588,7 @@ jobs:
                     mode: SessionMode::Main,
                     panes: 1,
                     claude_skip_permissions: choice,
+                    claude_account: None,
                 })
                 .unwrap();
             let run_id = match &daemon.read_after(seqs[0] - 1, 1).unwrap()[0].event {
@@ -27004,6 +28618,7 @@ jobs:
             let error = daemon
                 .execute(Command::SessionCreate {
                     claude_skip_permissions: None,
+                    claude_account: None,
                     root: root.clone(),
                     title: String::new(),
                     agent_cli: None,
@@ -27189,6 +28804,8 @@ jobs:
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         for command in [
@@ -27498,6 +29115,8 @@ jobs:
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         let (attempt_id, worker, cwd) = plan_attempt(&mut daemon, &run.id, "work");
@@ -27925,6 +29544,7 @@ jobs:
                 agent_id: agent,
                 outcome: AttemptStatus::Succeeded,
                 summary: "a done".into(),
+                handover: None,
             })
             .unwrap();
         assert_dispatched(&daemon, &b, "b1");
@@ -27980,6 +29600,8 @@ jobs:
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         daemon.reconcile_all_runnable_stages().unwrap();
@@ -28203,6 +29825,8 @@ jobs:
                 test_level: None,
                 test_level_reason: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         daemon

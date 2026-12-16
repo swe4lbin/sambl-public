@@ -66,6 +66,9 @@ fn session_promote_turns_a_session_into_a_plan() {
     let repo = tmp.join("app");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // The daemon commits here too: never with the machine's global identity.
+    git(&repo, &["config", "user.email", "t@t"]);
+    git(&repo, &["config", "user.name", "t"]);
     std::fs::write(repo.join("README.md"), "x\n").unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "init"]);

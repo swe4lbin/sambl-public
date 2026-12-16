@@ -16,8 +16,17 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// Blocks at least this big get their stack captured.
+/// Blocks at least this big get their stack captured, unless
+/// [`set_big_block`] lowered it (the per-tick steps, whose blocks are
+/// 1-4 MiB).
 pub(crate) const BIG_BLOCK: usize = 32 << 20;
+static BIG: AtomicUsize = AtomicUsize::new(BIG_BLOCK);
+
+/// Capture stacks from `size` bytes on; returns the old threshold.
+#[cfg_attr(not(feature = "alloc-probe"), allow(dead_code))]
+pub(crate) fn set_big_block(size: usize) -> usize {
+    BIG.swap(size, Ordering::SeqCst)
+}
 
 /// Bytes allocated and not freed, process-wide (negative after frees of
 /// blocks from before the probe was installed: only differences count).
@@ -33,7 +42,7 @@ thread_local! {
     static CAPTURING: Cell<bool> = const { Cell::new(false) };
 }
 
-/// One block of [`BIG_BLOCK`] or more.
+/// One block at or above the stack threshold.
 pub(crate) struct Big {
     pub size: usize,
     pub thread: String,
@@ -58,7 +67,7 @@ impl Probe {
             return;
         }
         LARGEST.fetch_max(new, Ordering::Relaxed);
-        if new < BIG_BLOCK {
+        if new < BIG.load(Ordering::Relaxed) {
             return;
         }
         let _ = CAPTURING.try_with(|capturing| {
@@ -217,7 +226,16 @@ impl Report {
             bytes(self.peak),
             self.ms
         );
-        for big in &self.bigs {
+        // The biggest few: a low threshold catches many alike.
+        let mut bigs: Vec<&Big> = self.bigs.iter().collect();
+        bigs.sort_by_key(|big| std::cmp::Reverse(big.size));
+        if bigs.len() > 4 {
+            println!(
+                "   {} blocks over the threshold, the 4 largest:",
+                bigs.len()
+            );
+        }
+        for big in bigs.into_iter().take(4) {
             println!("   block {} on thread {}:", bytes(big.size), big.thread);
             for frame in frames(&big.stack) {
                 println!("      {frame}");

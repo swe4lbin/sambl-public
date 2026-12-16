@@ -15,6 +15,9 @@ mod brief;
 pub use brief::*;
 mod checks;
 mod cloud;
+// The remote check host's key parts: private build only (build.rs).
+#[cfg(sambl_check_host)]
+mod check_host;
 mod decisions;
 mod knowledge_sync;
 mod prod;
@@ -23,6 +26,8 @@ mod risky;
 mod roles;
 mod sliders;
 mod testing;
+#[cfg(sambl_check_host)]
+pub use check_host::*;
 pub use checks::*;
 pub use cloud::*;
 pub use decisions::*;
@@ -250,6 +255,16 @@ pub struct Stage {
     /// (docs/adr/009-cloud-workers.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runs_on: Option<RunsOn>,
+    /// The repo a multi-repo cloud stage's session starts in and reports
+    /// through (its status branch); `None` = the first of its repos in
+    /// sorted order (ADR-009 amendment 2026-12, A2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_primary: Option<String>,
+    /// Why the stage runs on this PC, given when its workspace runs steps in
+    /// the cloud by default (`WorkspaceCloudWorkers::default_runs_on`):
+    /// "needs the Mac test server", "needs a device".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -301,11 +316,69 @@ pub struct StageAttempt {
     /// sent the relevant entries it has not had yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub briefed_knowledge: Vec<KnowledgeId>,
+    /// Per repo, the commit the attempt started from
+    /// (`AttemptStartCommits`): its checkout's HEAD when it began, for a
+    /// reused worker when this attempt began. Checks of the attempt give
+    /// it as `SAMBL_STAGE_BASE[_<REPO>]`. Empty on older attempts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub start_commits: Vec<AttemptStartCommit>,
     /// A cloud attempt's pushed branch (`CloudAttemptPushed`,
     /// docs/adr/009-cloud-workers.md). `None` for local attempts and cloud
     /// attempts not pushed yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudAttempt>,
+    /// The worker's handover for the next steps (`worker done --handover`,
+    /// a cloud session's `Sambl-Handover`), as the plan's orchestrator last
+    /// left it (`PlanSetHandover`). Worker-reported, never checked: shown
+    /// with "verify before relying on it". At most `MAX_HANDOVER_CHARS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
+    /// The sizes of the optional sections a fresh worker's brief (local or
+    /// cloud) carried about the plan's work so far
+    /// (`AttemptBriefSections`). `None` when it carried neither, and on
+    /// older attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_sections: Option<BriefSections>,
+}
+
+/// What a fresh worker's brief carried about the plan's earlier work
+/// (`StageAttempt::brief_sections`), in characters as built (before any
+/// command-line fitting).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BriefSections {
+    /// The "Handover from earlier steps" section; 0 = none.
+    pub handover_chars: u32,
+    /// Earlier stages whose handover it shows.
+    pub handover_stages: u32,
+    /// Earlier handovers left out for its length limit.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub handover_left_out: u32,
+    /// The list of files changed on the plan branch; 0 = none.
+    pub changed_files_chars: u32,
+}
+
+/// Longest handover (`StageAttempt::handover`) accepted, in characters.
+pub const MAX_HANDOVER_CHARS: usize = 1500;
+
+/// The handover check of `worker done` and `plan handover`: `None` for an
+/// empty text, the trimmed text, or why it is refused.
+pub fn checked_handover(text: &str) -> Result<Option<String>, String> {
+    let text = text.trim();
+    let chars = text.chars().count();
+    if chars > MAX_HANDOVER_CHARS {
+        return Err(format!(
+            "the handover is {chars} characters; the limit is {MAX_HANDOVER_CHARS}: shorten it and retry"
+        ));
+    }
+    Ok((!text.is_empty()).then(|| text.to_string()))
+}
+
+/// One repo's commit an attempt started from (`StageAttempt::start_commits`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttemptStartCommit {
+    /// Path relative to the workspace root; "" for a single-repo workspace.
+    pub repo: String,
+    pub commit: String,
 }
 
 /// State of one repo's setup command in an attempt's checkout.
@@ -348,6 +421,11 @@ pub struct AttemptSetup {
     /// a later attempt in the same checkout skips an unchanged install.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile_key: Option<String>,
+    /// Peak commit of its process tree in bytes, once it ended on Windows:
+    /// the next run of the same command waits until about that much is
+    /// free (`GlobalSettings::check_memory_estimate_mb`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_commit: Option<u64>,
 }
 
 /// An attempt's Git checkout: its directory and branch. A worker that runs
@@ -438,6 +516,16 @@ pub struct WorkspaceSettings {
     /// `None` follows it (`WorkspaceSetClaudeTrust`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_accept_claude_trust: Option<bool>,
+    /// Workspace override of `GlobalSettings::claude_usage_status_line`;
+    /// `None` follows it (`WorkspaceSetClaudeUsageStatusLine`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_usage_status_line: Option<bool>,
+    /// The Claude account (`ClaudeAccount::id`) fresh Claude Code sessions
+    /// of this workspace start under, unless their plan picks one; its
+    /// roles (Coordinator, ...) always use it (`WorkspaceSetClaudeAccount`).
+    /// `None` = `GlobalSettings::claude_default_account`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_account: Option<String>,
     /// Display name (`WorkspaceRename`). `None` = the root folder's basename.
     /// Only a label: the folder, the workspace id, plan roots, plan branches
     /// and worktree paths never change with it. Names need not be unique.
@@ -472,6 +560,12 @@ pub struct WorkspaceSettings {
     /// the user's only, never an agent's.
     #[serde(default, skip_serializing_if = "ProductionConfig::is_empty")]
     pub production: ProductionConfig,
+    /// Days without user contact after which a done, landed (and released)
+    /// plan is suggested for archiving (`PlanArchiveSuggestions`,
+    /// `WorkspaceSetArchiveSuggest`). `None` =
+    /// [`DEFAULT_ARCHIVE_SUGGEST_AFTER_DAYS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_suggest_after_days: Option<u32>,
 }
 
 impl WorkspaceSettings {
@@ -546,6 +640,7 @@ struct StoredWorkspaceCheckHost {
     destination: Option<String>,
     #[serde(default)]
     port: Option<u16>,
+    #[cfg(sambl_check_host)]
     #[serde(default)]
     host_key: Option<String>,
     #[serde(default)]
@@ -569,7 +664,10 @@ impl From<StoredWorkspaceCheckHost> for WorkspaceCheckHost {
             (Some(destination), Some(base_dir)) => Some(CheckHost {
                 destination,
                 port: stored.port,
-                host_key: stored.host_key,
+                #[cfg(sambl_check_host)]
+                pin: HostKeyPin {
+                    host_key: stored.host_key,
+                },
                 base_dir,
                 slots: stored.slots,
                 memory_limit_mb: stored.memory_limit_mb,
@@ -603,10 +701,10 @@ pub struct CheckHost {
     /// `None` = 22.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// The pinned host key, one known_hosts key ("ssh-ed25519 AAAA...").
-    /// `None` = not pinned yet: nothing runs remotely.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_key: Option<String>,
+    /// The pinned host key (`HostKeyPin`): private build only.
+    #[cfg(sambl_check_host)]
+    #[serde(flatten)]
+    pub pin: HostKeyPin,
     /// Absolute POSIX folder that holds everything Sambl keeps on the box,
     /// e.g. `/srv/sambl`.
     pub base_dir: String,
@@ -837,72 +935,6 @@ impl CheckHost {
     }
 }
 
-/// What `CheckHostTest` found out about the check host.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CheckHostProbe {
-    /// First 12 hex of SHA-256 over destination, port and base folder.
-    pub host_id: String,
-    pub destination: String,
-    /// The host answered (the connection and the login worked).
-    pub reachable: bool,
-    /// Checks can run there now.
-    pub ok: bool,
-    /// Why not, and what to do.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
-    /// The key the host offered ("ssh-ed25519 AAAA..."), when it is not
-    /// the pinned one or none is pinned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offered_key: Option<String>,
-    /// Its SHA256 fingerprint, to compare with the provider's console.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub offered_fingerprint: Option<String>,
-    /// The offered key was pinned by this request.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub pinned: bool,
-    /// `git --version` on the host.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git: Option<String>,
-    /// systemd's user manager can cap memory (`systemd-run --user --scope`).
-    #[serde(default)]
-    pub systemd: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_mb: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disk_free_mb: Option<u64>,
-    /// The host's system as its probe found it: `linux` or `darwin`
-    /// (macOS: process groups and a soft RSS cap instead of systemd).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub os: Option<String>,
-    /// macOS: whether the base folder's volume is case-sensitive (checks
-    /// on a case-insensitive one miss file-name case errors Linux catches).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub case_sensitive: Option<bool>,
-    /// macOS: what the host lacks to run checks, each with its fix.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub missing: Vec<String>,
-    /// The private key file the daemon logs in with (a path).
-    pub identity_file: String,
-    /// Its public half, for the host's `authorized_keys`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_key: Option<String>,
-}
-
-/// The login key of the check host (`CheckHostKey`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CheckHostKey {
-    pub identity_file: String,
-    /// The public half; `None` when the file does not exist yet.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_key: Option<String>,
-    /// The line for the host's `~/.ssh/authorized_keys` (with `restrict`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authorized_keys_line: Option<String>,
-    /// The key was made by this request.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub generated: bool,
-}
-
 /// Attention kind: a check host offered a key other than the pinned one.
 pub const ATTENTION_CHECK_HOST_KEY: &str = "check-host-key";
 
@@ -952,6 +984,9 @@ impl RepoSetup {
 /// Default free-space reserve on the worktree volume: 5 GiB.
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 5 << 30;
 
+/// Default `WorkspaceSettings::archive_suggest_after_days`.
+pub const DEFAULT_ARCHIVE_SUGGEST_AFTER_DAYS: u32 = 14;
+
 /// Longest workspace display name, in characters (after trimming).
 pub const WORKSPACE_NAME_MAX: usize = 80;
 
@@ -959,6 +994,12 @@ impl WorkspaceSettings {
     /// The free-space reserve, default applied.
     pub fn reserve(&self) -> u64 {
         self.min_free_bytes.unwrap_or(DEFAULT_MIN_FREE_BYTES)
+    }
+
+    /// `archive_suggest_after_days`, default applied.
+    pub fn archive_suggest_days(&self) -> u32 {
+        self.archive_suggest_after_days
+            .unwrap_or(DEFAULT_ARCHIVE_SUGGEST_AFTER_DAYS)
     }
 }
 
@@ -1375,7 +1416,8 @@ pub const KNOWLEDGE_ORCHESTRATOR_CAP: usize = 10_000;
 /// has its own budget, in characters, apart from the worker and
 /// orchestrator caps: sized so 60 lines with titles shortened to
 /// `KNOWLEDGE_INDEX_TITLE_MAX` fit; with more entries titles are shortened
-/// further.
+/// further, and past that the index lists the first entries that fit and
+/// points to `sambl workspace knowledge search` for the rest.
 pub const KNOWLEDGE_INDEX_CAP: usize = 9_000;
 /// Longest title in a knowledge index line, in characters; longer titles
 /// are shortened with `...`.
@@ -1443,6 +1485,8 @@ pub struct KnowledgeBlockPreview {
     pub body_chars: usize,
     pub body_cap: usize,
     /// Characters of the index part and its cap (`KNOWLEDGE_INDEX_CAP`).
+    /// A worker block has no index: its cap is 0, its chars those of the
+    /// line saying how many more entries there are and how to find them.
     pub index_chars: usize,
     pub index_cap: usize,
     /// Every applicable entry in fill order: its relevance tier and whether
@@ -1710,6 +1754,60 @@ pub struct BranchInfo {
     pub warning: Option<String>,
 }
 
+/// One plan of a `RunsSetArchived`: archived (or restored), or refused and
+/// why. The result is `{"seqs": [..], "plans": [PlanArchiveResult, ..]}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlanArchiveResult {
+    pub run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// `PlanArchiveSuggestions`' answer: the plans worth archiving, oldest
+/// contact first. Only a list: nothing is archived.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ArchiveSuggestions {
+    /// The `days` asked for; `None`: each workspace's own setting
+    /// (`ArchiveSuggestion::after_days`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+    pub suggestions: Vec<ArchiveSuggestion>,
+}
+
+/// One plan worth archiving, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ArchiveSuggestion {
+    pub run_id: RunId,
+    pub title: String,
+    pub workspace_id: String,
+    pub root: String,
+    /// The day count it was measured against.
+    pub after_days: u32,
+    /// `Run::last_user_contact` (with contact not journaled yet); `None`:
+    /// no recorded contact (never, or unknown when not `contact_recorded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user_contact: Option<UserContact>,
+    #[serde(default)]
+    pub contact_recorded: bool,
+    /// Its newest landing (epoch ms).
+    pub landed_at: String,
+    pub released: SuggestionRelease,
+}
+
+/// Whether a suggested plan's landing was released.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SuggestionRelease {
+    /// The workspace has a release train and the landing is on its
+    /// remote; `at`: the release push that listed the plan, when one did.
+    Released {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<String>,
+    },
+    /// The workspace has no release train: released does not apply.
+    NotApplicable,
+}
+
 /// The base and plan tips a landing preview showed, confirmed by `RunLand`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LandExpectation {
@@ -1864,6 +1962,9 @@ pub struct PlanLanding {
     pub from: String,
     pub to: String,
     pub at: String,
+    /// The refusals this landing went past, each with who and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
@@ -1973,7 +2074,7 @@ impl ClaudePermissionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PlanSettings {
     pub granularity: PlanningGranularity,
     pub worker_assignment: WorkerAssignment,
@@ -2031,6 +2132,17 @@ pub struct PlanSettings {
     /// (the Parallel slider). `None` = no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_workers: Option<u8>,
+    /// The Claude account (`ClaudeAccount::id`) this plan's fresh Claude
+    /// Code sessions start under. `None` = inherit: the parent plan's, else
+    /// `WorkspaceSettings::claude_account`, else
+    /// `GlobalSettings::claude_default_account`, else the default account
+    /// (docs/investigations/2026-12-multi-account.md, "Account choice").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_account: Option<String>,
+    /// "Stay on this account": the plan's work is never moved to another
+    /// Claude account by itself, not even at a limit. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_stay_on_account: bool,
 }
 
 /// The highest `PlanSettings::max_workers`.
@@ -2094,6 +2206,8 @@ impl Default for PlanSettings {
             auto_accept_knowledge: None,
             testing: TestingSettings::default(),
             max_workers: None,
+            claude_account: None,
+            claude_stay_on_account: false,
         }
     }
 }
@@ -2157,6 +2271,10 @@ pub const DEFAULT_CACHE_TRIM_MB: u64 = 2048;
 /// (`GlobalSettings::cache_trim_idle_hours`).
 pub const DEFAULT_CACHE_TRIM_IDLE_HOURS: u32 = 24;
 
+/// Most MiB the warm Rust build's cache of checks holds
+/// (`GlobalSettings::warm_build_mb`).
+pub const DEFAULT_WARM_BUILD_MB: u64 = 5120;
+
 /// Largest pasted or dropped file the daemon saves for a pane, in MiB
 /// (`GlobalSettings::attachment_max_mb`).
 pub const DEFAULT_ATTACHMENT_MAX_MB: u64 = 25;
@@ -2181,11 +2299,27 @@ impl GlobalSettings {
         self.cache_trim_idle_hours
             .unwrap_or(DEFAULT_CACHE_TRIM_IDLE_HOURS)
     }
+
+    /// [`Self::warm_build_mb`] with its default; 0 = off.
+    pub fn warm_build_mb(&self) -> u64 {
+        self.warm_build_mb.unwrap_or(DEFAULT_WARM_BUILD_MB)
+    }
+
+    /// [`Self::claude_accounts`], or the default account alone while it is
+    /// empty.
+    pub fn claude_account_registry(&self) -> Vec<ClaudeAccount> {
+        if self.claude_accounts.is_empty() {
+            vec![ClaudeAccount::main()]
+        } else {
+            self.claude_accounts.clone()
+        }
+    }
 }
 
 /// Daemon-wide preferences; plans may override individual values.
 /// `SettingsSet` replaces the whole record, so clients send every field
-/// (but `check_host`, which only `SetCheckHost` changes).
+/// (but `check_host`, which only `SetCheckHost` changes, and
+/// `claude_accounts`, which it keeps too).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GlobalSettings {
     #[serde(default)]
@@ -2231,10 +2365,11 @@ pub struct GlobalSettings {
     pub memory_budget_mb: Option<u64>,
     /// Memory kept free when a worker starts, in MiB: a stage stays queued
     /// ("memory, X free, Y needed") while the free commit, or the room left
-    /// in `memory_budget_mb`, is below this plus a worker's estimate
-    /// (`worker_memory_estimate_mb`), or the available RAM below half of
-    /// this, and starts by itself once there is room. `None` =
-    /// [`DEFAULT_DISPATCH_MEMORY_RESERVE_MB`]; 0 = start workers whatever
+    /// in `memory_budget_mb`, is below this (at least the heavy floor,
+    /// `commit_floor_mb` plus `agent_commit_reserve_mb`) plus a worker's
+    /// estimate (`worker_memory_estimate_mb`), or the available RAM below
+    /// half of that floor, and starts by itself once there is room. `None`
+    /// = [`DEFAULT_DISPATCH_MEMORY_RESERVE_MB`]; 0 = start workers whatever
     /// memory is free. Plans may override it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_memory_reserve_mb: Option<u64>,
@@ -2243,6 +2378,70 @@ pub struct GlobalSettings {
     /// [`DEFAULT_WORKER_MEMORY_ESTIMATE_MB`], at most a worker's memory cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_memory_estimate_mb: Option<u64>,
+    /// Free commit, in MiB, that agent CLIs, their shells and the `sambl`
+    /// CLI never take: the memory budget leaves it to the daemon and the
+    /// rest of the machine (the daemon floor). `None` =
+    /// [`DEFAULT_COMMIT_FLOOR_MB`], at most a sixteenth of the commit limit;
+    /// 0 = no floor, the budget is only its cap. Windows only
+    /// (docs/daemon-ops.md, "Pane memory limit").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_floor_mb: Option<u64>,
+    /// Free commit, in MiB, above the daemon floor that heavy work (builds,
+    /// test runners, node, every check and setup command) leaves to the
+    /// agents: heavy work stops growing at `commit_floor_mb` plus this.
+    /// `None` = [`DEFAULT_AGENT_COMMIT_RESERVE_MB`] plus
+    /// [`AGENT_COMMIT_RESERVE_PER_PANE_MB`] per live pane, at most
+    /// [`MAX_AUTO_AGENT_COMMIT_RESERVE_MB`] and a sixteenth of the commit
+    /// limit; 0 = heavy work may use commit down to the daemon floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_commit_reserve_mb: Option<u64>,
+    /// Memory, in MiB, a check command or setup command run on this PC is
+    /// expected to need: it waits in its queue ("waiting: memory, ...")
+    /// until the free commit above the heavy floor covers it. `None` = from
+    /// history: the most the same command (same workspace) committed in
+    /// its last 5 runs, times 1.25, at least 256 MiB and at most its memory
+    /// cap; with no history [`DEFAULT_CHECK_MEMORY_ESTIMATE_MB`]
+    /// ([`DEFAULT_FINAL_CHECK_MEMORY_ESTIMATE_MB`] for a final
+    /// verification). 0 = checks and setup commands never wait for memory.
+    /// Windows only (docs/daemon-ops.md, "Heavy jobs and memory-aware
+    /// dispatch").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_memory_estimate_mb: Option<u64>,
+    /// Minutes heavy work (a check, a setup command or a worker's start)
+    /// may wait for memory without a break before the daemon raises one
+    /// `memory-wait` brief for the user: what waits, what uses memory,
+    /// "Sleep idle panes now" or "Keep waiting". `None` =
+    /// [`DEFAULT_MEMORY_WAIT_BRIEF_MINUTES`]; 0 = never brief, work just
+    /// waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_wait_brief_minutes: Option<u32>,
+    /// Minutes the first check of this PC's heavy-job queue may wait for
+    /// memory while later checks that fit pass it (backfill: each needs a
+    /// free slot and the heavy floor plus its own expected peak free).
+    /// After that it holds a reserve: no new check passes it until it
+    /// starts, and the ones running end as they would. `None` =
+    /// [`DEFAULT_CHECK_RESERVE_MINUTES`]; 0 = no check ever passes one that
+    /// waits for memory (first come, first served). Windows only
+    /// (docs/daemon-ops.md, "Backfill and the reserve").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_reserve_minutes: Option<u32>,
+    /// Free space, in MiB, the memory gates leave on the page file's
+    /// volume when they count the commit a system-managed (or custom,
+    /// below its maximum) page file can still add: checks, worker starts
+    /// and the pane budget count that growth on top of the free commit
+    /// now, never into the last this-much of the disk. `None` =
+    /// [`DEFAULT_PAGEFILE_DISK_MARGIN_MB`]. Windows only
+    /// (docs/daemon-ops.md, "Page file growth").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pagefile_disk_margin_mb: Option<u64>,
+    /// Leaked Windows kernel tokens (the `Toke` pool tag, read every 5
+    /// minutes of awake time) past which the daemon raises one "reboot
+    /// soon" brief for the user, again only after another
+    /// [`TOKEN_LEAK_WARN_STEP`] or once a restart of Windows freed them.
+    /// `None` = [`DEFAULT_TOKEN_LEAK_WARN_TOKENS`]; 0 = never warn. Windows
+    /// only (docs/daemon-ops.md, "Kernel token leak").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_leak_warn_tokens: Option<u64>,
     /// Most checks (`sambl check run`, final verification, Verify plan,
     /// after landing) running at once across all plans: the heavy jobs
     /// (builds, full test suites, e2e scripts). More wait in a queue for a
@@ -2261,6 +2460,20 @@ pub struct GlobalSettings {
     /// `None` = [`DEFAULT_CACHE_TRIM_IDLE_HOURS`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_trim_idle_hours: Option<u32>,
+    /// Warm Rust build of checks run on this PC: their commands get sccache
+    /// as `RUSTC_WRAPPER` with one cache of at most this many MiB for every
+    /// checkout, so a fresh checkout takes the compiled crates.io
+    /// dependencies from it instead of compiling them again. Only while
+    /// sccache is found (the daemon's PATH, then `~/.cargo/bin`) and the
+    /// daemon has no `RUSTC_WRAPPER` of its own. `None` =
+    /// [`DEFAULT_WARM_BUILD_MB`]; 0 = off (the cache folder goes once no
+    /// check runs). docs/daemon-ops.md, "Warm Rust build".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_build_mb: Option<u64>,
+    /// The warm Rust build's cache folder. `None` =
+    /// `sambl-warm-build/<instance>` under the daemon's worktree root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_build_dir: Option<String>,
     /// Minutes without visible progress after which a running worker is
     /// stalled: it is nudged once, and after as many minutes more it gets a
     /// `worker-stalled` attention item. 0 = off. Plans may override it
@@ -2283,6 +2496,14 @@ pub struct GlobalSettings {
     /// launched or resumed after them.
     #[serde(default = "default_claude_permission_minutes")]
     pub claude_permission_minutes: u32,
+    /// Give Claude Code panes Sambl's usage statusLine (docs/daemon-ops.md,
+    /// "Claude usage"): it writes the account's 5-hour and weekly limit %
+    /// for `sambl usage`, with bash builtins only, and prints nothing. A
+    /// pane whose user or project settings define their own `statusLine`
+    /// never gets it. Workspaces may override it. Changes affect sessions
+    /// launched or resumed after them.
+    #[serde(default = "default_true")]
+    pub claude_usage_status_line: bool,
     /// Accept stages proposed with `as_proposed` at once. When they start
     /// still follows the plan's start policy, waits, pause and archive.
     #[serde(default)]
@@ -2321,15 +2542,338 @@ pub struct GlobalSettings {
     /// override `enabled` (`WorkspaceSettings::cloud_workers`).
     #[serde(default)]
     pub cloud_workers: CloudWorkers,
+    /// The Claude accounts Claude Code panes may run under, each its own
+    /// config folder (docs/investigations/2026-12-multi-account.md,
+    /// "Account registry"). Empty = the default account alone
+    /// ([`Self::claude_account_registry`]). `SettingsSet` keeps it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_accounts: Vec<ClaudeAccount>,
+    /// The Claude account (`ClaudeAccount::id`) fresh Claude Code sessions
+    /// start under when neither their plan nor their workspace picks one.
+    /// `None` = the default account (`main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_default_account: Option<String>,
+    /// Percent of an account's 5-hour window at which Claude Code work
+    /// switches to another account with room (docs/investigations/
+    /// 2026-12-multi-account.md, "Switching"): new starts go elsewhere and
+    /// its panes move with their conversations. `None` =
+    /// [`DEFAULT_CLAUDE_SWITCH_AT_PCT`]. Separate from the usage-near-limit
+    /// warning items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_switch_at_five_hour_pct: Option<u8>,
+    /// The same for the weekly window. `None` =
+    /// [`DEFAULT_CLAUDE_SWITCH_AT_PCT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_switch_at_seven_day_pct: Option<u8>,
+}
+
+/// Where Claude Code work switches to another account, in percent of a
+/// usage window, unless set (`GlobalSettings::claude_switch_at_*`): each
+/// account is used almost fully before work moves on.
+pub const DEFAULT_CLAUDE_SWITCH_AT_PCT: u8 = 97;
+
+impl GlobalSettings {
+    /// The switch thresholds in percent: the 5-hour window's, the weekly
+    /// window's (1 to 100).
+    pub fn claude_switch_at(&self) -> (f64, f64) {
+        let pct = |value: Option<u8>| {
+            f64::from(value.unwrap_or(DEFAULT_CLAUDE_SWITCH_AT_PCT).clamp(1, 100))
+        };
+        (
+            pct(self.claude_switch_at_five_hour_pct),
+            pct(self.claude_switch_at_seven_day_pct),
+        )
+    }
+}
+
+/// The id of the default Claude account: Claude Code runs without
+/// `CLAUDE_CONFIG_DIR` (in what the daemon itself sees).
+pub const MAIN_CLAUDE_ACCOUNT: &str = "main";
+
+/// A Claude account Sambl may run Claude Code panes under: one Claude config
+/// folder with its own login. Sambl never reads the login itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeAccount {
+    /// Short stable slug (`main`, `work`), never reused.
+    pub id: String,
+    /// The user's name for it.
+    #[serde(default)]
+    pub label: String,
+    /// The folder passed as `CLAUDE_CONFIG_DIR`, always this exact string.
+    /// `None` = the default account: run without the variable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Epoch milliseconds it was added; empty for the synthesised default.
+    #[serde(default)]
+    pub added_at: String,
+    /// Added and not ready yet: the daemon enables it once its folder is
+    /// onboarded and signed in, unless it is a duplicate of another
+    /// account (`ClaudeAccountAdd`). Disabling it clears this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enable_when_ready: bool,
+    /// Cloud sessions may start on it: the user ran `/web-setup` (or
+    /// connected GitHub on claude.ai/code) on this account
+    /// (docs/investigations/2026-12-multi-account.md, section 4). `None` =
+    /// the default: ready for the default account (cloud sessions ran
+    /// there before accounts), not for the others
+    /// ([`Self::is_cloud_ready`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_ready: Option<bool>,
+}
+
+impl ClaudeAccount {
+    /// The default account, as an empty registry reads.
+    pub fn main() -> Self {
+        Self {
+            id: MAIN_CLAUDE_ACCOUNT.into(),
+            label: "Main".into(),
+            config_dir: None,
+            enabled: true,
+            added_at: String::new(),
+            enable_when_ready: false,
+            cloud_ready: None,
+        }
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.id == MAIN_CLAUDE_ACCOUNT
+    }
+
+    /// Whether cloud sessions may start on it ([`Self::cloud_ready`]).
+    pub fn is_cloud_ready(&self) -> bool {
+        self.cloud_ready.unwrap_or_else(|| self.is_main())
+    }
+
+    /// What a pane launched under this account records.
+    pub fn reference(&self) -> ClaudeAccountRef {
+        ClaudeAccountRef {
+            id: self.id.clone(),
+            config_dir: self.config_dir.clone(),
+        }
+    }
+}
+
+/// The Claude account a pane's session (`AgentProfile::claude_account`) or a
+/// cloud attempt (`CloudAttempt::claude_account`) runs under, recorded at
+/// launch: the folder stays even if the registry entry is edited or removed,
+/// so the session's transcripts are found where they were written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeAccountRef {
+    pub id: String,
+    /// The exact `CLAUDE_CONFIG_DIR` string; `None` = the default account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+impl ClaudeAccountRef {
+    /// The default account. Records without one (older journals) are on it.
+    pub fn main() -> Self {
+        ClaudeAccount::main().reference()
+    }
+}
+
+/// Which layer a fresh Claude Code session's account comes from
+/// ([`resolve_claude_account`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaudeAccountSource {
+    /// The plan's own `PlanSettings::claude_account`.
+    Plan,
+    /// A parent plan's (subplans inherit unless they set their own).
+    ParentPlan,
+    /// `WorkspaceSettings::claude_account`.
+    Workspace,
+    /// `GlobalSettings::claude_default_account`.
+    Global,
+    /// None of them picks a usable account: the default account.
+    Default,
+}
+
+impl ClaudeAccountSource {
+    /// "from workspace", as an Inherit row names it.
+    pub fn as_words(self) -> &'static str {
+        match self {
+            ClaudeAccountSource::Plan => "this plan",
+            ClaudeAccountSource::ParentPlan => "from parent plan",
+            ClaudeAccountSource::Workspace => "from workspace",
+            ClaudeAccountSource::Global => "from global default",
+            ClaudeAccountSource::Default => "default account",
+        }
+    }
+}
+
+/// The account a fresh Claude Code session starts under, and where the
+/// choice comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeAccountChoice {
+    pub account: ClaudeAccount,
+    pub source: ClaudeAccountSource,
+}
+
+/// The Claude account of a fresh Claude Code session
+/// (docs/investigations/2026-12-multi-account.md, "Account choice"): the
+/// first of `plans` (the plan, then its parent, its parent's parent, ...)
+/// that picks one, else `workspace`'s, else the global default, else the
+/// default account. A role pane passes no plans. A pick naming an account
+/// that is no longer registered, or is disabled, is passed over: the next
+/// layer decides. An enabled account that needs setup is still the choice
+/// (its starts wait for it).
+pub fn resolve_claude_account(
+    global: &GlobalSettings,
+    workspace: Option<&WorkspaceSettings>,
+    plans: &[&PlanSettings],
+) -> ClaudeAccountChoice {
+    let registry = global.claude_account_registry();
+    let usable = |id: Option<&str>| {
+        let id = id?.trim();
+        registry
+            .iter()
+            .find(|account| account.id == id && account.enabled)
+            .cloned()
+    };
+    let layers = plans
+        .iter()
+        .enumerate()
+        .map(|(at, plan)| {
+            let source = if at == 0 {
+                ClaudeAccountSource::Plan
+            } else {
+                ClaudeAccountSource::ParentPlan
+            };
+            (plan.claude_account.as_deref(), source)
+        })
+        .chain([
+            (
+                workspace.and_then(|workspace| workspace.claude_account.as_deref()),
+                ClaudeAccountSource::Workspace,
+            ),
+            (
+                global.claude_default_account.as_deref(),
+                ClaudeAccountSource::Global,
+            ),
+        ]);
+    for (id, source) in layers {
+        if let Some(account) = usable(id) {
+            return ClaudeAccountChoice { account, source };
+        }
+    }
+    ClaudeAccountChoice {
+        account: registry
+            .into_iter()
+            .find(ClaudeAccount::is_main)
+            .unwrap_or_else(ClaudeAccount::main),
+        source: ClaudeAccountSource::Default,
+    }
+}
+
+/// The pane of a Claude account's setup terminal (`ClaudeAccountSetup`).
+pub fn claude_setup_pane_id(account_id: &str) -> PaneId {
+    PaneId(format!("pane-claude-setup-{account_id}"))
+}
+
+/// What a Claude account is now, as Settings › Claude accounts shows it
+/// (docs/investigations/2026-12-multi-account.md, sections 2 and 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClaudeAccountState {
+    /// Onboarded and signed in, and enabled.
+    Ready,
+    /// Its folder has not finished Claude Code's first-run onboarding, is
+    /// not signed in, or a pane on it showed the login screen or failed
+    /// to authenticate: no Claude pane starts on it.
+    NeedsSetup,
+    /// Signed in to the same Claude account as another registered one.
+    Duplicate,
+    /// Ready, but turned off.
+    Disabled,
+}
+
+/// A registered Claude account with what the daemon observed of its folder
+/// (`.claude.json`: onboarding and the signed-in account's name only; never
+/// the login). Computed when the daemon serves a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeAccountStatus {
+    pub id: String,
+    pub label: String,
+    /// Its config folder; the default account's as the daemon sees it.
+    pub folder: String,
+    /// The default account (no `CLAUDE_CONFIG_DIR`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    pub enabled: bool,
+    pub state: ClaudeAccountState,
+    /// Why it needs setup, for people ("not signed in", "the login screen
+    /// showed in pane-3").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The signed-in account's email, as Claude Code's `/status` shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    /// The registered account it is signed in as too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<String>,
+    /// Enabled by itself once ready ([`ClaudeAccount::enable_when_ready`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enable_when_ready: bool,
+    /// Cloud sessions may start on it ([`ClaudeAccount::is_cloud_ready`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_ready: bool,
+    /// Its name in the usage store: matches
+    /// [`UsageAccountSnapshot::account`].
+    pub usage_account: String,
 }
 
 /// Default of `GlobalSettings::dispatch_memory_reserve_mb`.
 pub const DEFAULT_DISPATCH_MEMORY_RESERVE_MB: u64 = 2048;
 
+/// Default of `GlobalSettings::commit_floor_mb`: a free-commit drop of
+/// 1 GiB within a second outside Sambl was seen (2026-12-04), and the daemon
+/// peaks around 320 MB.
+pub const DEFAULT_COMMIT_FLOOR_MB: u64 = 1536;
+
+/// Base of the automatic `GlobalSettings::agent_commit_reserve_mb`.
+pub const DEFAULT_AGENT_COMMIT_RESERVE_MB: u64 = 512;
+
+/// What the automatic agent reserve adds per live pane: an idle Claude
+/// Code grows 50-200 MB during a turn.
+pub const AGENT_COMMIT_RESERVE_PER_PANE_MB: u64 = 128;
+
+/// Most the automatic agent reserve grows to.
+pub const MAX_AUTO_AGENT_COMMIT_RESERVE_MB: u64 = 2048;
+
 /// Default of `GlobalSettings::worker_memory_estimate_mb` (never more than a
 /// worker's cap): what a worker typically uses, not its cap, since heavy
 /// commands run one at a time as checks.
 pub const DEFAULT_WORKER_MEMORY_ESTIMATE_MB: u64 = 4096;
+
+/// Default of `GlobalSettings::check_memory_estimate_mb` for a command
+/// with no history.
+pub const DEFAULT_CHECK_MEMORY_ESTIMATE_MB: u64 = 2048;
+
+/// The same for a final verification's commands (full suites, builds).
+pub const DEFAULT_FINAL_CHECK_MEMORY_ESTIMATE_MB: u64 = 4096;
+
+/// Default of `GlobalSettings::memory_wait_brief_minutes`.
+pub const DEFAULT_MEMORY_WAIT_BRIEF_MINUTES: u32 = 45;
+
+/// Default of `GlobalSettings::check_reserve_minutes`.
+pub const DEFAULT_CHECK_RESERVE_MINUTES: u32 = 20;
+
+/// Default of `GlobalSettings::pagefile_disk_margin_mb`: the gates count
+/// no page file growth into the last 10 GiB of its disk.
+pub const DEFAULT_PAGEFILE_DISK_MARGIN_MB: u64 = 10240;
+
+/// Default of `GlobalSettings::token_leak_warn_tokens`: on 2026-12-04 two
+/// million leaked tokens held 5-6 GiB of paged pool and the daemon ran out
+/// of memory.
+pub const DEFAULT_TOKEN_LEAK_WARN_TOKENS: u64 = 1_500_000;
+
+/// More leaked tokens past the last warning that warn again.
+pub const TOKEN_LEAK_WARN_STEP: u64 = 500_000;
 
 /// Default of `GlobalSettings::max_heavy_jobs`: one heavy job at a time.
 pub const DEFAULT_MAX_HEAVY_JOBS: u32 = 1;
@@ -2417,13 +2961,23 @@ impl Default for GlobalSettings {
             memory_budget_mb: None,
             dispatch_memory_reserve_mb: None,
             worker_memory_estimate_mb: None,
+            commit_floor_mb: None,
+            agent_commit_reserve_mb: None,
+            check_memory_estimate_mb: None,
+            memory_wait_brief_minutes: None,
+            check_reserve_minutes: None,
+            pagefile_disk_margin_mb: None,
+            token_leak_warn_tokens: None,
             max_heavy_jobs: DEFAULT_MAX_HEAVY_JOBS,
             cache_trim_mb: None,
             cache_trim_idle_hours: None,
+            warm_build_mb: None,
+            warm_build_dir: None,
             worker_stall_minutes: DEFAULT_WORKER_STALL_MINUTES,
             claude_skip_permissions: false,
             claude_permission_mode: None,
             claude_permission_minutes: DEFAULT_CLAUDE_PERMISSION_MINUTES,
+            claude_usage_status_line: true,
             auto_accept_stages: false,
             auto_accept_knowledge: false,
             brief_escalation_minutes: DEFAULT_BRIEF_ESCALATION_MINUTES,
@@ -2432,6 +2986,10 @@ impl Default for GlobalSettings {
             attachment_max_mb: None,
             check_host: None,
             cloud_workers: CloudWorkers::default(),
+            claude_accounts: Vec::new(),
+            claude_default_account: None,
+            claude_switch_at_five_hour_pct: None,
+            claude_switch_at_seven_day_pct: None,
         }
     }
 }
@@ -2770,6 +3328,75 @@ pub struct Run {
     /// (ADR-008 section 5). Missing on older events: the default owner.
     #[serde(default, skip_serializing_if = "PlanOwnership::is_default")]
     pub ownership: PlanOwnership,
+    /// When the user last contacted the run and how (`RunUserContact`):
+    /// typed into one of its panes, wrote to it in chat, or answered one of
+    /// its briefs. `None`: never ([`Run::contact_recorded`]) or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user_contact: Option<UserContact>,
+    /// User contact is recorded for this run from its creation, so a
+    /// missing `last_user_contact` means never. False on runs from before
+    /// recording began: missing means unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub contact_recorded: bool,
+    /// The user's keep pin (`RunSetKept`): automatic cleanup that acts on
+    /// a whole plan skips it, and archive suggestions never list it.
+    /// Missing on older events: not kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+}
+
+/// How the user contacted a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UserContactKind {
+    /// Typed into one of its panes (orchestrator, worker or session
+    /// terminal), from the desktop or a phone.
+    PaneInput,
+    /// A chat message from the user to the run.
+    Chat,
+    /// The user answered one of its briefs (its workers' too).
+    BriefAnswer,
+}
+
+impl UserContactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UserContactKind::PaneInput => "pane_input",
+            UserContactKind::Chat => "chat",
+            UserContactKind::BriefAnswer => "brief_answer",
+        }
+    }
+}
+
+/// The user's last contact with a run (`Run::last_user_contact`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UserContact {
+    /// Epoch milliseconds.
+    pub at: String,
+    pub kind: UserContactKind,
+    /// Found once in what the journal held before contact was recorded
+    /// (the newest user brief answer or chat message), not recorded live.
+    #[serde(default)]
+    pub backfilled: bool,
+}
+
+impl UserContact {
+    /// `at` as epoch milliseconds (0 when unreadable).
+    pub fn at_ms(&self) -> u64 {
+        self.at.parse().unwrap_or(0)
+    }
+
+    /// The newer of `current` and `other` (`current` on a tie).
+    pub fn newest(
+        current: Option<&UserContact>,
+        other: Option<&UserContact>,
+    ) -> Option<UserContact> {
+        match (current, other) {
+            (Some(a), Some(b)) if b.at_ms() > a.at_ms() => Some(b.clone()),
+            (Some(a), _) => Some(a.clone()),
+            (None, b) => b.cloned(),
+        }
+    }
 }
 
 /// A plan's owner and the attribution of its plan-level fields (ADR-008
@@ -2950,6 +3577,39 @@ pub struct AgentProfile {
     /// user's Claude settings. A fresh conversation starts empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_tools: Vec<String>,
+    /// The Claude account this Claude Code session runs under (recorded by
+    /// the daemon at every fresh launch; a resume keeps it). `None` = the
+    /// default account, as for every pane of an older journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_account: Option<ClaudeAccountRef>,
+    /// The transcript (absolute `.jsonl` path in another account's folder)
+    /// this session was carried over from when the pane moved to
+    /// `claude_account` (`PaneAccountMoved`). While the session has no
+    /// transcript of its own yet, a resume forks this one again
+    /// (`--session-id <native_session> --fork-session --resume <path>`);
+    /// the old file is only read. A fresh launch clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_fork_from: Option<String>,
+}
+
+/// A move of a pane's Claude conversation to another account that waits
+/// for a safe point (`Pane.account_move`): the end of its turn, or its
+/// wake when it sleeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PaneAccountMove {
+    pub to: ClaudeAccountRef,
+    /// When it was asked for, epoch milliseconds.
+    pub at: String,
+    /// Asked for by the daemon because the pane's account is at its limit
+    /// or switch threshold (not by `PaneMoveAccount`): picked again when
+    /// `to` has no room by the time the pane can move, and called off when
+    /// no account has room or its own account has room again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    /// Why it waits although the pane could move (its target is not set up
+    /// or has no room now); `None` while it only waits for a safe point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2987,6 +3647,230 @@ pub struct Pane {
     /// this pane (`ClaudeTrustAccepted`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_accepted: Option<PaneTrustAccepted>,
+    /// The Claude usage limit this pane's agent hit, until it resets or the
+    /// pane works again (`PaneUsageLimitChanged`). The stall watch sends it
+    /// no nudge meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<UsageLimit>,
+    /// A move of its conversation to another Claude account waiting for
+    /// the end of its turn or its wake (`PaneAccountMoveChanged`); cleared
+    /// when it moved (`PaneAccountMoved`) or was called off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_move: Option<PaneAccountMove>,
+}
+
+/// A Claude usage limit an agent hit (its `StopFailure` hook with error
+/// `rate_limit`, docs/investigations/2026-12-usage-display.md).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageLimit {
+    /// Claude Code's window (`rateLimitType`): `five_hour`, `seven_day`,
+    /// `seven_day_opus`, `seven_day_sonnet`, `seven_day_overage_included`
+    /// or `overage`. Empty when unknown.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub window: String,
+    /// When the window resets, epoch milliseconds. `None` when unknown: the
+    /// limit holds until the pane works again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    /// When the daemon recorded the hit, epoch milliseconds (empty in
+    /// `AgentWaiting`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub at: String,
+}
+
+/// Attention `kind` of a Claude account's usage nearing a limit: the
+/// 5-hour window at 90% or more, or the weekly one at 75% or more (Claude
+/// Code's own warning thresholds), with the reset time. Cleared when the
+/// reading drops below or the window resets. The daemon's own account's
+/// item has this id; another account's `usage-near-limit-<account key>`.
+pub const ATTENTION_USAGE_NEAR_LIMIT: &str = "usage-near-limit";
+
+/// One limit window's latest reading (the statusLine of a Claude pane).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageReading {
+    /// 0-100, as Claude Code reports it.
+    pub used_percentage: f64,
+    /// When the window resets, RFC 3339 UTC.
+    pub resets_at: String,
+    /// When the reading was taken (its file's write time), RFC 3339 UTC.
+    pub observed_at: String,
+    /// The pane whose statusLine wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_pane: Option<String>,
+    /// `resets_at` has passed: the window reset and `used_percentage` is
+    /// old; the next reading comes with the next request of any pane.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
+}
+
+/// A usage limit a pane hit (`Pane.usage_limit`), the newest one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageHit {
+    /// Claude Code's window (`rateLimitType`); empty when unknown.
+    pub kind: String,
+    /// RFC 3339 UTC; `None` when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+    /// When the daemon recorded it, RFC 3339 UTC.
+    pub at: String,
+    pub pane: String,
+}
+
+/// The account's limits. A window no pane has reported yet is `None`:
+/// unknown, never 0%.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageLimits {
+    #[serde(default)]
+    pub five_hour: Option<UsageReading>,
+    #[serde(default)]
+    pub seven_day: Option<UsageReading>,
+    #[serde(default)]
+    pub hit: Option<UsageHit>,
+}
+
+/// Tokens spent: input, output, cache reads and cache writes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageTokens {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+}
+
+impl UsageTokens {
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+}
+
+/// One pane's part of a plan's spend: every Claude session it ran (fresh
+/// wakes and refreshes included). `pane_id` `None`: sessions in the plan's
+/// checkouts Sambl did not start.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsagePane {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane_id: Option<String>,
+    /// `worker`, `orchestrator`, `role`, `session`, `agent`; `unknown` for
+    /// sessions Sambl did not start.
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    /// Share of all tokens in the window, 0-1.
+    pub share: f64,
+    pub tokens: UsageTokens,
+    /// What these tokens would cost at API list prices, USD: an estimate,
+    /// not a bill. `None` when no model of them has a price.
+    #[serde(default)]
+    pub api_usd_estimate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsagePlan {
+    pub run_id: String,
+    pub title: String,
+    /// Share of all tokens in the window, 0-1.
+    pub share: f64,
+    pub tokens: UsageTokens,
+    #[serde(default)]
+    pub api_usd_estimate: Option<f64>,
+    pub panes: Vec<UsagePane>,
+}
+
+/// Spend not tied to a plan.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageShare {
+    pub share: f64,
+    pub tokens: UsageTokens,
+    #[serde(default)]
+    pub api_usd_estimate: Option<f64>,
+}
+
+/// Cloud sessions run in their own VMs: nothing about their usage reaches
+/// this PC (they count only inside the account's %).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageCloud {
+    pub measured: bool,
+}
+
+/// Token spend in one window, from the local Claude Code transcripts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageSpend {
+    /// `five_hour`, `seven_day` or `plan` (everything kept: plan lifetime).
+    pub window: String,
+    /// Start of the window, RFC 3339 UTC: the limit window's start when a
+    /// reading has it, else 5 hours / 7 days back. `None` for `plan`.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// `token_share`: plans and panes are ranked by their share of all
+    /// tokens in the window; `api_usd_estimate` is a second, estimated field.
+    pub unit: String,
+    /// What `api_usd_estimate` is.
+    pub estimate: String,
+    pub total_tokens: u64,
+    pub plans: Vec<UsagePlan>,
+    /// Claude Code sessions outside Sambl's plans (the user's own terminals).
+    pub outside_sambl: UsageShare,
+    pub cloud: UsageCloud,
+    /// When the transcripts were last scanned, RFC 3339 UTC; `None` before
+    /// the first scan.
+    #[serde(default)]
+    pub scanned_at: Option<String>,
+    /// The first scan (the last 7 days, at low priority) has not finished:
+    /// numbers are still growing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backfilling: bool,
+}
+
+/// One Claude account's usage. Accounts are told apart by their Claude
+/// config folder (`CLAUDE_CONFIG_DIR`, else `~/.claude`): a second account
+/// is a second entry, never mixed into the first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageAccount {
+    /// The account's Claude config folder (its name; no credential is read).
+    pub account: String,
+    /// The registered Claude account on that folder (`ClaudeAccount::id`)
+    /// and its label, which `sambl usage` names it by; absent for a folder
+    /// no registered account uses and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub limits: UsageLimits,
+    pub spend: UsageSpend,
+}
+
+/// `Command::Usage`'s answer (`sambl usage --json`): one entry per Claude
+/// account, the daemon's own first.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageReport {
+    pub accounts: Vec<UsageAccount>,
+}
+
+/// A plan's share of the 5-hour window's tokens.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsagePlanShare {
+    pub run_id: String,
+    pub share: f64,
+}
+
+/// One account's part of [`UsageSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageAccountSnapshot {
+    /// The account's Claude config folder.
+    pub account: String,
+    pub limits: UsageLimits,
+    /// Plans with tokens in the 5-hour window, largest share first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans_five_hour: Vec<UsagePlanShare>,
+}
+
+/// The slim usage view in every snapshot: per Claude account its limits
+/// and plan shares only.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageSnapshot {
+    pub accounts: Vec<UsageAccountSnapshot>,
 }
 
 /// Sambl accepted Claude Code's folder trust prompt for `folder`.
@@ -3010,6 +3894,10 @@ pub enum SleepReason {
     Restart,
     /// Someone asked (`PaneSleep`).
     Requested,
+    /// Its agent exited by itself while the pane was awake (it crashed, was
+    /// refused memory, or quit): nothing runs in it, the conversation is
+    /// kept, and a wake or a queued message resumes it like any sleep.
+    Exited,
 }
 
 /// A sleeping pane's record.
@@ -3327,6 +4215,20 @@ pub const ATTENTION_ROLE_WAKE_FAILED: &str = "role-wake-failed";
 /// its first 200 lines or 25 KB. Cleared once it is back under both.
 pub const ATTENTION_ROLE_MEMORY_INDEX_LARGE: &str = "role-memory-index-large";
 
+/// Attention `kind` of a sleeping agent pane whose queued wake failed
+/// [`PANE_WAKE_TRIES`] times in a row (its agent did not start, or died
+/// before it was ready); Sambl stops retrying. Cleared when the pane wakes
+/// and gets ready, or closes.
+pub const ATTENTION_PANE_WAKE_FAILED: &str = "pane-wake-failed";
+
+/// Tries of a queued wake before [`ATTENTION_PANE_WAKE_FAILED`].
+pub const PANE_WAKE_TRIES: u32 = 6;
+
+/// Attention id of a pane's failed wakes: one per pane.
+pub fn pane_wake_failed_attention_id(pane_id: &PaneId) -> String {
+    format!("pane-wake-failed-{}", pane_id.0)
+}
+
 /// Attention id of the messages waiting for a sleeping pane: one per pane.
 pub fn messages_waiting_attention_id(pane_id: &PaneId) -> String {
     format!("messages-waiting-{}", pane_id.0)
@@ -3363,6 +4265,31 @@ pub const ATTENTION_WORKER_STALLED: &str = "worker-stalled";
 /// Attention id of an attempt's stall: one per attempt.
 pub fn worker_stalled_attention_id(attempt_id: &str) -> String {
     format!("worker-stalled-{attempt_id}")
+}
+
+/// Attention `kind` of a pane whose agent hit a Claude usage limit
+/// (`Pane.usage_limit`): "Claude usage limit hit (<window>) · resets <local
+/// time>". Raised once per hit; nothing is held. Cleared when the reset
+/// passes or the pane works again.
+pub const ATTENTION_USAGE_LIMIT: &str = "usage-limit";
+
+/// Attention `kind` of an account at its limit or switch threshold whose
+/// work went to another account: "Work is at its 5-hour limit (resets
+/// 4pm): 3 agents moved to Personal, 1 new worker started there", naming
+/// the panes. One per account and episode (id
+/// `claude-account-switched-<account id>`), its counts updated in place;
+/// cleared when that account has room again.
+pub const ATTENTION_CLAUDE_ACCOUNT_SWITCHED: &str = "claude-account-switched";
+
+/// Attention `kind` (and id) of every enabled, set-up Claude account being
+/// at its limit: "Every Claude account is at its limit: 3 workers wait
+/// until 4pm". New Claude starts and moves wait for the first reset;
+/// nothing buys extra usage. Cleared once an account has room.
+pub const ATTENTION_CLAUDE_ACCOUNTS_ALL_LIMITED: &str = "claude-accounts-all-limited";
+
+/// Attention id of a pane's usage-limit hit: one per pane.
+pub fn usage_limit_attention_id(pane_id: &PaneId) -> String {
+    format!("usage-limit-{}", pane_id.0)
 }
 
 /// Attention `kind` of an attempt running longer than its plan's
@@ -3554,6 +4481,21 @@ pub enum Event {
         at: String,
         by: String,
     },
+    /// The user contacted `run_id` at `at` (epoch ms): `Run::last_user_contact`
+    /// keeps the newest. Pane input is journaled at most once per pane per
+    /// few minutes. `backfilled`: found once in older journal records.
+    RunUserContact {
+        run_id: RunId,
+        at: String,
+        contact_kind: UserContactKind,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backfilled: bool,
+    },
+    /// The keep pin of `run_id` was set (`kept`) or taken off (`Run::kept`).
+    RunKept {
+        run_id: RunId,
+        kept: bool,
+    },
     /// An orchestrator suggested moving a slider of `run_id`; replaces the
     /// open suggestion for the same slider.
     RunSliderSuggested {
@@ -3588,9 +4530,14 @@ pub enum Event {
         stage: Stage,
         after: Option<StageId>,
     },
+    /// `verify_skip` = removing Sambl's Verify plan stage before it passed
+    /// skipped the plan's final verification: the user's reason, kept on
+    /// the plan (it is not added again) and on its landing.
     StageRemoved {
         run_id: RunId,
         stage_id: StageId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_skip: Option<String>,
     },
     StageMoved {
         run_id: RunId,
@@ -3622,6 +4569,14 @@ pub enum Event {
         /// The stage's new `runs_on`; `None` (and older events) leaves it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runs_on: Option<RunsOn>,
+        /// The stage's new `cloud_primary`; `None` (and older events)
+        /// leaves it, `""` clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud_primary: Option<String>,
+        /// The stage's new `local_reason`; `None` (and older events)
+        /// leaves it, `""` clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_reason: Option<String>,
     },
     PlanReordered {
         run_id: RunId,
@@ -3680,6 +4635,16 @@ pub enum Event {
         finished_at: String,
         exit_reason: Option<String>,
     },
+    /// An attempt's handover (`StageAttempt::handover`) was left by its
+    /// worker or changed by the plan's orchestrator (`None` = cleared). `by`
+    /// is the worker, "user" or the issuing agent's ID.
+    AttemptHandoverSet {
+        attempt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<String>,
+        #[serde(default)]
+        by: String,
+    },
     /// A running attempt stopped by the user (plan paused with stop
     /// workers). Not a failure: its stage returns to queued and its isolated
     /// checkout, if any, is kept for the next attempt.
@@ -3716,11 +4681,25 @@ pub enum Event {
         attempt_id: String,
         setup: AttemptSetup,
     },
+    /// The commits an attempt started from, per repo
+    /// (`StageAttempt::start_commits`): recorded when it starts, and for a
+    /// repo added to its checkout later. A repo it already has keeps its
+    /// first commit.
+    AttemptStartCommits {
+        attempt_id: String,
+        commits: Vec<AttemptStartCommit>,
+    },
     /// The knowledge entries the attempt's brief (or a reused worker's
     /// next-stage prompt) carried in full; replaces the attempt's record.
     AttemptKnowledgeBriefed {
         attempt_id: String,
         entries: Vec<KnowledgeId>,
+    },
+    /// The sizes of the earlier-work sections the attempt's fresh brief
+    /// carried; sets `StageAttempt::brief_sections`.
+    AttemptBriefSections {
+        attempt_id: String,
+        sections: BriefSections,
     },
     /// A cloud attempt's brief commit was pushed to the repo's origin as
     /// its `sambl/cloud/<run>/<attempt>` branch; sets `StageAttempt::cloud`.
@@ -3736,6 +4715,11 @@ pub enum Event {
         attempt_id: String,
         /// Epoch milliseconds.
         at: String,
+        /// The cloud-ready account the session starts on, picked at its
+        /// start: sets `CloudAttempt::claude_account` (follow-ups use it).
+        /// `None` leaves it as recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_account: Option<ClaudeAccountRef>,
     },
     /// A cloud attempt's session started: the attempt runs in the cloud,
     /// with no local agent. `session` and `url` are what the launcher
@@ -3753,6 +4737,10 @@ pub enum Event {
         branches: Vec<String>,
         /// Epoch milliseconds.
         started_at: String,
+        /// What the launcher printed, saved to a file, when it named no
+        /// session: sets (or clears) `CloudAttempt::start_output`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_output: Option<String>,
     },
     /// A cloud attempt's status branch moved and its commits up to `commit`
     /// were applied (`CloudAttempt::status_commit`, `status_at`). `session`:
@@ -3794,6 +4782,26 @@ pub enum Event {
         attempt_id: String,
         intake: CloudIntake,
     },
+    /// A `claude/*` branch appeared on the origin of `repo` (relative to
+    /// the plan root; the attempt's own repo for a single-repo attempt)
+    /// after the attempt's push: a cloud session's harness pushed it
+    /// (ADR-009 amendment F35). Kept in the repo's `stray_branches` (the
+    /// attempt's for a single-repo attempt), once.
+    CloudStrayBranch {
+        attempt_id: String,
+        #[serde(default)]
+        repo: String,
+        branch: String,
+        /// Epoch milliseconds.
+        at: String,
+    },
+    /// A multi-repo cloud attempt's repos changed on their way onto the
+    /// plan branches (fetched, merged, a conflict's new base pushed):
+    /// replaces `CloudAttempt::repos`.
+    CloudReposChanged {
+        attempt_id: String,
+        repos: Vec<CloudRepoBranch>,
+    },
     /// A cloud attempt's start failed in a way that keeps it waiting (a
     /// usage limit): `reason` sets `CloudAttempt::start_held`; `None`
     /// clears it and `start_begun_at` (`CloudStartRetry`), so the next
@@ -3802,6 +4810,36 @@ pub enum Event {
         attempt_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// A cloud attempt whose start named no session goes back to waiting
+    /// for its start (`CloudRetryUnconfirmed`, after the user found no
+    /// session on claude.ai): created again, its start, session and status
+    /// fields cleared (`start_output` kept), so the next dispatch starts
+    /// the session again.
+    CloudStartReset {
+        attempt_id: String,
+    },
+    /// A cloud session was told to save its progress (`asked_at`), or
+    /// reported it saved (`saved_at`): replaces
+    /// `CloudAttempt::save_asked_at` and `saved_at` (`None` clears).
+    CloudSaveChanged {
+        attempt_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_at: Option<String>,
+    },
+    /// A running cloud attempt's session ends near its account's usage
+    /// limit and a new one continues it on `claude_account`: the session
+    /// goes to `CloudAttempt::earlier_sessions` (with `reason`), its start,
+    /// session, save and wake fields are cleared and the attempt waits for
+    /// its next start, which begins from the result branch.
+    CloudSessionRestarting {
+        attempt_id: String,
+        claude_account: ClaudeAccountRef,
+        reason: String,
+        /// Epoch milliseconds.
+        at: String,
     },
     /// The one wake follow-up of a quiet cloud attempt was queued
     /// (`CloudAttempt::wake_sent_at`); `None` clears it once its status
@@ -3873,7 +4911,8 @@ pub enum Event {
         sha: String,
     },
     /// The base branch of `repo` was fast-forwarded to the plan tip `to`
-    /// (from `from`). Nothing was pushed.
+    /// (from `from`). Nothing was pushed. `overrides`: the refusals it
+    /// landed past (`RunLand::skip_verify`, `allow_failed`), with reasons.
     RunLanded {
         run_id: RunId,
         repo: String,
@@ -3881,6 +4920,8 @@ pub enum Event {
         from: String,
         to: String,
         at: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        overrides: Vec<String>,
     },
     /// A landing stopped after changing nothing: bringing the base into the
     /// plan branch conflicted on `conflict_files` and was aborted.
@@ -4020,6 +5061,15 @@ pub enum Event {
         #[serde(default)]
         fresh: bool,
     },
+    /// An agent pane gave way to `by`, a newer pane of the same role (an
+    /// orchestrator launched because this one could not be woken): it is
+    /// closed like `PaneClosed`, so no restart or message revives it beside
+    /// its replacement. Messages queued for it moved to `by` just before.
+    PaneReplaced {
+        pane_id: PaneId,
+        by: PaneId,
+        at: String,
+    },
     /// A sleeping pane could not be woken: it stays asleep with
     /// `cannot_resume` set to `reason`.
     PaneWakeFailed {
@@ -4033,6 +5083,34 @@ pub enum Event {
         pane_id: PaneId,
         agent_id: AgentId,
         folder: String,
+        at: String,
+    },
+    /// `pane_id`'s agent hit a Claude usage limit (`Some`), or it reset or
+    /// the pane worked again (`None`): `Pane.usage_limit`.
+    PaneUsageLimitChanged {
+        pane_id: PaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<UsageLimit>,
+    },
+    /// A move of `pane_id`'s conversation to another Claude account was
+    /// asked for and waits for a safe point (`Some`), or was called off
+    /// (`None`): `Pane.account_move`.
+    PaneAccountMoveChanged {
+        pane_id: PaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending: Option<PaneAccountMove>,
+    },
+    /// `pane_id`'s Claude conversation moved from account `from` to `to`:
+    /// its agent was relaunched just before (`AgentSpawned`) as session
+    /// `to_session` in `to`'s folder, forked from `from_session`'s
+    /// transcript, which stays untouched in `from`'s folder. Clears
+    /// `Pane.account_move`.
+    PaneAccountMoved {
+        pane_id: PaneId,
+        from: ClaudeAccountRef,
+        to: ClaudeAccountRef,
+        from_session: String,
+        to_session: String,
         at: String,
     },
     /// A message waits for `pane_id` (`OrchestrationMessage.queued_for`).
@@ -4204,6 +5282,12 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brief_id: Option<String>,
     },
+    /// A release went through for `record.repo`: its push and every step
+    /// after it passed (`ReleaseRecord`). Read by kind
+    /// (`Journal::release_records`).
+    ReleaseRecorded {
+        record: ReleaseRecord,
+    },
     /// A named production command ran (`sambl prod check run`, or a
     /// release's pre-push, deploy or post-push step). Its output is only in
     /// `log`, a file under the data folder (read by kind:
@@ -4326,6 +5410,14 @@ pub enum Command {
         /// Where the stage's worker runs; `None` = on this PC.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runs_on: Option<RunsOn>,
+        /// The repo a multi-repo cloud stage starts in (`Stage::cloud_primary`);
+        /// `None` = the first of its repos.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud_primary: Option<String>,
+        /// Why the stage runs on this PC: needed for a local stage in a
+        /// workspace that runs steps in the cloud by default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_reason: Option<String>,
         /// The agent issuing the command; `None` = the user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<AgentId>,
@@ -4358,6 +5450,14 @@ pub enum Command {
         /// Where the stage's worker runs from now on; `None` leaves it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runs_on: Option<RunsOn>,
+        /// New `Stage::cloud_primary`; `None` leaves it, `""` clears it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud_primary: Option<String>,
+        /// New `Stage::local_reason`; `None` leaves it, `""` clears it.
+        /// Needed with `runs_on` local in a workspace that runs steps in
+        /// the cloud by default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_reason: Option<String>,
         /// The agent issuing the command; `None` = the user.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<AgentId>,
@@ -4403,12 +5503,18 @@ pub enum Command {
         agent_id: AgentId,
         outcome: AttemptStatus,
         summary: String,
+        /// A short handover for the next steps, separate from the summary
+        /// (at most `MAX_HANDOVER_CHARS`; longer is refused).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<String>,
     },
     /// An agent's CLI finished its turn and waits for the user (`sambl agent
     /// waiting`, called by the Stop and idle Notification hooks of
     /// Sambl-launched Claude Code sessions). `event` is "stop" or "idle";
     /// `message` is its last assistant message. Raises the agent's `waiting`
-    /// attention item when its scope allows.
+    /// attention item when its scope allows. The StopFailure hook sends
+    /// "failure" (an API error ended the turn: a turn end without a reply)
+    /// or "limit" (a usage limit, `limit`: the pane's `usage-limit` item).
     AgentWaiting {
         run_id: RunId,
         agent_id: AgentId,
@@ -4424,6 +5530,13 @@ pub enum Command {
         /// keep-awake role pane's `refresh_tokens` is measured against.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_tokens: Option<u64>,
+        /// `event` "limit": the usage limit the turn ended on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<UsageLimit>,
+        /// `event` "failure": the StopFailure's `error`
+        /// (`authentication_failed`, `server_error`, ...).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// Take `agent_id`'s pending knowledge digest (`sambl agent digest`,
     /// called by the UserPromptSubmit hook of Sambl-launched Claude Code
@@ -4453,9 +5566,19 @@ pub enum Command {
         done_items: u32,
         total_items: u32,
     },
+    /// Remove a stage that has not started or finished. Removing Sambl's
+    /// Verify plan stage (it has not passed while it can be removed) skips
+    /// the plan's final verification, as `RunLand::skip_verify` would: it
+    /// needs `reason`, and only the user does it; from an agent (`by`,
+    /// stamped from its CLI's agent header) it is refused and an approval
+    /// brief asks the user.
     PlanRemoveStage {
         run_id: RunId,
         stage_id: StageId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// Reorder a queued or blocked stage within its plan. Give exactly one
     /// of `to` (index in the pipeline once the stage is taken out), `after`
@@ -4538,6 +5661,17 @@ pub enum Command {
         pane_id: PaneId,
         #[serde(default)]
         fresh: bool,
+    },
+    /// Move a Claude pane's conversation to another account: relaunch it
+    /// there as a new session forked from its transcript, which stays in
+    /// the old account's folder. An idle pane moves now, a busy one when
+    /// its turn ends, a sleeping one at its wake (`Pane.account_move`).
+    /// Refused for an account that is not set up and signed in, a role
+    /// pane and a pane with no conversation yet; its own account calls off
+    /// a waiting move.
+    PaneMoveAccount {
+        pane_id: PaneId,
+        account_id: String,
     },
     /// Wake, once, the panes that were awake when the daemon last stopped
     /// and still sleep from that restart (`Snapshot::previous_panes`),
@@ -4653,6 +5787,41 @@ pub enum Command {
         run_id: RunId,
         archived: bool,
     },
+    /// `RunSetArchived` for several plans at once (`sambl plan archive
+    /// --run a,b,c`): each is archived (or restored) on its own, the work
+    /// they share (stopping panes, releasing held merges, settling
+    /// knowledge, the sweep) is done once. A plan that cannot be is
+    /// refused alone; the result lists each ([`PlanArchiveResult`]).
+    RunsSetArchived {
+        run_ids: Vec<RunId>,
+        archived: bool,
+    },
+    /// Pin a plan (`kept`) or take the pin off (`sambl plan keep --run <id>
+    /// [--off]`, `Run::kept`). A kept plan is never listed by
+    /// `PlanArchiveSuggestions`, and the daemon's own cleanup skips it.
+    RunSetKept {
+        run_id: RunId,
+        kept: bool,
+    },
+    /// Read-only: plans worth archiving ([`ArchiveSuggestions`]) of
+    /// `workspace_id` (every workspace when unset): not archived, done,
+    /// landed, released where the workspace has a release train, not kept,
+    /// and no user contact for `days` days (default: each workspace's
+    /// `WorkspaceSettings::archive_suggest_after_days`). Never archives.
+    PlanArchiveSuggestions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
+    /// `WorkspaceSettings::archive_suggest_after_days`; `None` resets it to
+    /// [`DEFAULT_ARCHIVE_SUGGEST_AFTER_DAYS`]. Emits
+    /// `WorkspaceSettingsChanged`.
+    WorkspaceSetArchiveSuggest {
+        workspace_id: String,
+        #[serde(default)]
+        days: Option<u32>,
+    },
     WorkspaceSetArchived {
         workspace_id: String,
         archived: bool,
@@ -4668,6 +5837,17 @@ pub enum Command {
     RunSetNotes {
         run_id: RunId,
         notes: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+    /// Replace the handover of a stage's latest finished attempt
+    /// (`StageAttempt::handover`; `handover` empty clears it), so the plan's
+    /// orchestrator can trim or correct it before the next stage starts.
+    /// Workers are refused. Emits `AttemptHandoverSet`.
+    PlanSetHandover {
+        run_id: RunId,
+        stage_id: StageId,
+        handover: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
@@ -5002,6 +6182,13 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },
+    /// Read-only: the last release that went through of each repo of
+    /// `workspace_id` (or `repo` only), `Vec<ReleaseRecord>` by repo.
+    ReleaseLast {
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
     /// Read-only: production runs and pushes (`ProdLog`), of `workspace_id`
     /// or every workspace.
     ProdLog {
@@ -5237,6 +6424,22 @@ pub enum Command {
         #[serde(default)]
         auto_accept: Option<bool>,
     },
+    /// Whether Claude Code panes of this workspace get Sambl's usage
+    /// statusLine; `None` follows `GlobalSettings::claude_usage_status_line`.
+    WorkspaceSetClaudeUsageStatusLine {
+        workspace_id: String,
+        #[serde(default)]
+        on: Option<bool>,
+    },
+    /// The Claude account (`ClaudeAccount::id`) this workspace's fresh
+    /// Claude Code sessions and its roles start under; `None` follows
+    /// `GlobalSettings::claude_default_account`. Refused for an account
+    /// that is not registered and enabled. Emits `WorkspaceSettingsChanged`.
+    WorkspaceSetClaudeAccount {
+        workspace_id: String,
+        #[serde(default)]
+        account: Option<String>,
+    },
     /// Replace the workspace layer of the testing chain; unset values follow
     /// the global settings. Refused unless `testing.validate()` passes.
     /// Emits `WorkspaceSettingsChanged`.
@@ -5267,6 +6470,55 @@ pub enum Command {
         #[serde(default)]
         host: Option<WorkspaceCheckHost>,
     },
+    /// Register a new Claude account (docs/investigations/
+    /// 2026-12-multi-account.md, section 5): creates the folder
+    /// `<home>\.claude-<id>` (an existing one is taken as it is), copies
+    /// the default account's non-secret user files into a new empty one
+    /// when `copy_settings` (settings.json without `env` and auth helpers,
+    /// CLAUDE.md, skills, agents, commands, output styles, keybindings), and
+    /// registers it disabled until its folder is onboarded and signed in.
+    /// Raises the login brief for the user. `id` defaults to the label made
+    /// a slug, else `account-<n>`. Emits `GlobalSettingsChanged`.
+    ClaudeAccountAdd {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default = "default_true")]
+        copy_settings: bool,
+    },
+    /// Rename a Claude account, turn it on or off, or mark it cloud ready
+    /// (`None` leaves a value as it is). Enabling a duplicate is refused;
+    /// enabling one that is not set up enables it once it is. The default
+    /// account stays enabled. `cloud_ready`: the user ran `/web-setup` on
+    /// it, so cloud sessions may start on it
+    /// ([`ClaudeAccount::cloud_ready`]). Emits `GlobalSettingsChanged`.
+    ClaudeAccountEdit {
+        account_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        cloud_ready: Option<bool>,
+    },
+    /// Unregister a Claude account. Its folder, with its login and
+    /// transcripts, stays where it is; panes recorded on it keep it. The
+    /// default account cannot be removed. Emits `GlobalSettingsChanged`.
+    ClaudeAccountRemove {
+        account_id: String,
+    },
+    /// Open the account's setup terminal: a plain shell pane in `run_id`
+    /// (default: the plan the account briefs go to) with
+    /// `CLAUDE_CONFIG_DIR` set to its folder (none for the default account)
+    /// and no `SAMBL_*` variables, where the user runs `claude` to onboard
+    /// and sign in. No agent ever types into it. Its pane is
+    /// [`claude_setup_pane_id`]; one still running is left as it is.
+    ClaudeAccountSetup {
+        account_id: String,
+        #[serde(default)]
+        run_id: Option<RunId>,
+    },
     /// Turn cloud workers on or off for a workspace; `None` follows the
     /// machine's `GlobalSettings::cloud_workers`. Its push approval stays.
     /// Emits `WorkspaceSettingsChanged`.
@@ -5284,6 +6536,14 @@ pub enum Command {
         #[serde(default)]
         repo: String,
         origin: String,
+        /// A multi-repo workspace's brief: every origin it lists (`origin`
+        /// among them), approved together (`CloudPushApproval::origins`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        origins: Vec<String>,
+        /// The workspace's allow list the brief showed
+        /// (`CloudPushApproval::allow_paths`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_paths: Vec<String>,
     },
     /// Ask the push approval brief again after a "Not now": the decline
     /// stops holding the workspace's cloud steps, and the next one raises
@@ -5300,18 +6560,73 @@ pub enum Command {
         #[serde(default)]
         deny_paths: Vec<String>,
     },
+    /// Replace the workspace's reviewed allow list
+    /// (`WorkspaceCloudWorkers::allow_paths`): files under it pass the
+    /// cloud preflight's secret-file rule. A change makes the push approval
+    /// brief ask again. Emits `WorkspaceSettingsChanged`.
+    WorkspaceSetCloudAllowPaths {
+        workspace_id: String,
+        #[serde(default)]
+        allow_paths: Vec<String>,
+    },
+    /// Run a plan's final verification on this PC or the check host
+    /// instead of as a cloud session (a workspace with
+    /// `WorkspaceCloudWorkers::verify_in_cloud`): its Verify plan stage
+    /// runs locally (as `StageRunLocally`, a running verify session
+    /// stopped too), or its held after-landing check starts here. `reason`
+    /// is required and recorded.
+    PlanVerifyLocally {
+        run_id: RunId,
+        reason: String,
+    },
     /// Run a cloud step locally: its `runs_on` becomes local, a cloud
     /// attempt that waits (held, over the cap, a usage limit) is cancelled
     /// and its cloud items cleared, and a step that failed is queued again.
     StageRunLocally {
         run_id: RunId,
         stage_id: StageId,
+        /// Why it runs here (`Stage::local_reason`); `None` = the user's
+        /// "Run locally" in the app, recorded as such.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Where new steps of a workspace run when their `plan add` names
+    /// none, and the primary repo of new multi-repo cloud steps
+    /// (`WorkspaceCloudWorkers::default_runs_on`, `default_cloud_primary`).
+    /// `None` leaves a value, `""` clears the primary. Emits
+    /// `WorkspaceSettingsChanged`. `verify_in_cloud`: whether Verify plan
+    /// (and the after-landing check) runs as a cloud session
+    /// (`WorkspaceCloudWorkers::verify_in_cloud`); `None` leaves it.
+    /// `secret_checks_run`: where secret-needing checks run instead
+    /// (`WorkspaceCloudWorkers::secret_checks_run`); `None` leaves it,
+    /// `""` clears it.
+    WorkspaceSetCloudDefaults {
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_runs_on: Option<RunsOn>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_cloud_primary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify_in_cloud: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_checks_run: Option<String>,
     },
     /// Start a cloud attempt's session again after its start was held by a
     /// usage limit (`CloudAttempt::start_held`): the user's call, since
     /// each start may spend usage.
     CloudStartRetry {
         attempt_id: String,
+    },
+    /// Start a cloud step's session again after its start named none (the
+    /// launcher timed out or ended quietly, or the daemon restarted while
+    /// it ran): the user looked on claude.ai/code and found no session of
+    /// it (`confirm_no_session`). Refused while its start or status branch
+    /// names a session, or while a start is in progress.
+    CloudRetryUnconfirmed {
+        run_id: RunId,
+        stage_id: StageId,
+        #[serde(default)]
+        confirm_no_session: bool,
     },
     /// Probe the check host now (`CheckHostProbe`). With
     /// `pin_fingerprint`, pin the key the host offers when its SHA256
@@ -5361,6 +6676,21 @@ pub enum Command {
     KnowledgeLint {
         workspace_id: String,
     },
+    /// Read-only: a workspace's active entries `run_id` sees (none: the
+    /// user's or a role's view, without plan-scoped entries and entries
+    /// pending landing) that share a word with `words` in title, body or
+    /// paths, best first: `{hits: [{id, section, title, first_line,
+    /// score}], matched}`. `limit` defaults to 10. No events.
+    KnowledgeSearch {
+        workspace_id: String,
+        words: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        section: Option<KnowledgeSection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
+    },
     /// Read-only: one message in full (`OrchestrationMessage`); an error
     /// for an unknown ID. No events.
     MessageShow {
@@ -5409,12 +6739,25 @@ pub enum Command {
     /// if any fails. Repos then land one by one; one that fails midway
     /// leaves the plan partially landed, and landing again retries only the
     /// rest. `repos` lands a subset; `None` = every repo with commits to land.
+    ///
+    /// Landing is also refused while Sambl's Verify plan stage has not
+    /// passed and while a stage is failed; `skip_verify` and `allow_failed`
+    /// land past them, each with its reason, recorded on the landing
+    /// (`PlanLanding::overrides`). Only the user skips Verify: from an
+    /// agent (`by`, stamped from its CLI's agent header) it is refused and
+    /// a brief asks the user.
     RunLand {
         run_id: RunId,
         #[serde(default)]
         repos: Option<Vec<String>>,
         #[serde(default)]
         expect: Vec<LandExpectation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_verify: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_failed: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// Start a plan-less session in the workspace folder `root` and spawn its
     /// first pane (`agent_cli`, or a terminal when `None`) with `SAMBL_RUN_ID`
@@ -5439,6 +6782,11 @@ pub enum Command {
         /// global setting.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude_skip_permissions: Option<bool>,
+        /// Claude Code only: the Claude account (`ClaudeAccount::id`) the
+        /// session's panes start under, kept as the session's
+        /// `PlanSettings::claude_account`. `None` follows the workspace's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_account: Option<String>,
     },
     /// Land a worktree-mode session into its base branch the way `RunLand`
     /// lands a plan, at the tips as they are now, then close its panes, remove
@@ -5687,6 +7035,10 @@ pub enum Command {
         /// `[sambl ...]` annotation beats them); refused without `commands`.
         #[serde(default, skip_serializing_if = "CommandLimits::is_unset")]
         limits: CommandLimits,
+        /// Run every command, even those an earlier pass stands for
+        /// (`sambl check run --no-reuse`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_reuse: bool,
     },
     /// Read-only: one check with its live progress (`{ check, progress }`,
     /// progress `null` once finished). `check_id` names it; else the newest
@@ -5733,6 +7085,14 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reveal: bool,
     },
+    /// Claude usage (`sambl usage`): the account's limit readings and the
+    /// token spend per plan and pane in `window` (`five_hour`, the default;
+    /// `seven_day`; `plan` = everything kept). Read-only; the answer is a
+    /// [`UsageReport`].
+    Usage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<String>,
+    },
     /// Stop a running check (its process tree is killed; `cancelled`).
     CheckCancel {
         check_id: String,
@@ -5741,11 +7101,16 @@ pub enum Command {
         by: Option<String>,
     },
     /// Run a finished check again the way it first ran: a Verify plan
-    /// stage's checks through a retry of the stage (merge included), an
+    /// stage's checks through a retry of the stage (merge included; with
+    /// `full`, no repo skipped as unchanged), an
     /// after-landing check on the landed base. A worker's own check runs
     /// again with `sambl check run`.
     CheckRerun {
         check_id: String,
+        /// A Verify plan check: run every command, none skipped for an
+        /// unchanged repo, until a full run passes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
     },
     /// The user's answer to an `after-landing-check` item: add a proposed
     /// stage that fixes the failure to the landed plan (land it again once
@@ -5830,6 +7195,16 @@ pub struct Snapshot {
     /// before the first restart that recorded them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_panes: Option<PreviousPanes>,
+    /// Claude usage limits and each plan's share of the 5-hour window's
+    /// tokens, computed by the daemon when it serves a snapshot; absent
+    /// before its first reading (`Command::Usage` has the full report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageSnapshot>,
+    /// The registered Claude accounts with their observed state, computed
+    /// by the daemon when it serves a snapshot (the CLI's journal-only
+    /// `sambl snapshot` has none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_accounts: Vec<ClaudeAccountStatus>,
 }
 
 /// The panes awake when the daemon last stopped, kept until the next
@@ -5877,6 +7252,24 @@ pub struct MemoryLimits {
     pub default_pane_limit: u64,
     pub default_worker_limit: u64,
     pub default_budget: u64,
+    /// Free commit agents never take (`GlobalSettings::commit_floor_mb`, in
+    /// effect): the daemon floor.
+    #[serde(default)]
+    pub commit_floor: u64,
+    /// Free commit above the daemon floor heavy work leaves to the agents
+    /// (`GlobalSettings::agent_commit_reserve_mb`, in effect).
+    #[serde(default)]
+    pub agent_commit_reserve: u64,
+    /// Leaked Windows kernel tokens at the daemon's last reading (every 5
+    /// minutes); absent off Windows and before the first reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaked_tokens: Option<u64>,
+    /// Paged pool those tokens and their companion tags hold, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaked_token_bytes: Option<u64>,
+    /// Leaked tokens past which the daemon warns (0 = never).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_leak_warn: Option<u64>,
 }
 
 /// Older messages a recent snapshot keeps per run; agent replies
@@ -5907,7 +7300,8 @@ impl Snapshot {
     /// `messages_per_run` messages, and as many agent replies. A question from a live attempt and a
     /// message still queued for a pane are always kept, since both drive
     /// what a client shows as needing attention. Panes, agents and
-    /// attention stay whole: they are small, and live panes rely on them.
+    /// attention keep their rows: live panes rely on them. Then
+    /// [`Snapshot::slim_recent`].
     pub fn recent(mut self, messages_per_run: usize) -> Snapshot {
         use std::collections::{HashMap, HashSet};
         let archived_workspaces: HashSet<&str> = self
@@ -6016,8 +7410,80 @@ impl Snapshot {
             archived_runs: archived,
             messages,
         });
+        self.slim_recent(now_millis());
         self
     }
+
+    /// What a recent snapshot leaves out on top of the archived plans' rows
+    /// (oom-2026-12-04.md, stage 5 point 4), applied by both builders
+    /// ([`Snapshot::recent`], the journal's `recent_snapshot`) after
+    /// `omitted` is set:
+    /// - panes of archived plans keep their rows (clients treat a missing
+    ///   pane as closed) but not their sleeping screen;
+    /// - closed knowledge reviews of archived plans;
+    /// - `last_lines` and `results` of finished checks past the newest
+    ///   [`RECENT_CHECK_DETAILS_PER_RUN`] per plan (`CheckStatus` reads
+    ///   one whole);
+    /// - closed briefs not updated for [`RECENT_CLOSED_BRIEF_MS`].
+    ///
+    /// An archived plan's view and "older messages" read the full snapshot.
+    pub fn slim_recent(&mut self, now_ms: u64) {
+        use std::collections::{HashMap, HashSet};
+        let archived: HashSet<String> = self
+            .omitted
+            .as_ref()
+            .map(|omitted| {
+                omitted
+                    .archived_runs
+                    .iter()
+                    .map(|id| id.0.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for pane in &mut self.panes {
+            if let Some(sleep) = pane.sleeping.as_mut() {
+                if archived.contains(&pane.run_id.0) {
+                    sleep.screen.clear();
+                }
+            }
+        }
+        self.knowledge_reviews
+            .retain(|review| review.is_open() || !archived.contains(&review.run_id.0));
+        let mut detailed: HashMap<String, usize> = HashMap::new();
+        for check in self.checks.iter_mut().rev() {
+            if check.status == CheckState::Running {
+                continue;
+            }
+            let count = detailed.entry(check.run_id.0.clone()).or_default();
+            *count += 1;
+            if *count > RECENT_CHECK_DETAILS_PER_RUN {
+                check.last_lines = None;
+                check.results.clear();
+            }
+        }
+        let since = now_ms.saturating_sub(RECENT_CLOSED_BRIEF_MS);
+        self.briefs.retain(|brief| {
+            brief.is_open()
+                || brief
+                    .updated_at
+                    .parse::<u64>()
+                    .map_or(true, |updated| updated >= since)
+        });
+    }
+}
+
+/// Finished checks per plan whose `last_lines` and `results` a recent
+/// snapshot keeps ([`Snapshot::slim_recent`]).
+pub const RECENT_CHECK_DETAILS_PER_RUN: usize = 3;
+
+/// How long a closed brief stays in a recent snapshot after its last
+/// update: 7 days ([`Snapshot::slim_recent`]).
+pub const RECENT_CLOSED_BRIEF_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -6267,13 +7733,13 @@ mod tests {
         assert_eq!(settings.granularity, PlanningGranularity::Focused);
         // Unset values stay out of the payload, so older readers see the
         // same JSON as before.
-        let json = serde_json::to_value(settings).unwrap();
+        let json = serde_json::to_value(&settings).unwrap();
         assert!(json.get("max_workers").is_none(), "{json}");
         let limited = PlanSettings {
             max_workers: Some(2),
-            ..settings
+            ..settings.clone()
         };
-        let json = serde_json::to_value(limited).unwrap();
+        let json = serde_json::to_value(&limited).unwrap();
         assert_eq!(json["max_workers"], 2);
         assert_eq!(
             serde_json::from_value::<PlanSettings>(json).unwrap(),
@@ -6422,13 +7888,23 @@ mod tests {
                     memory_budget_mb: None,
                     dispatch_memory_reserve_mb: None,
                     worker_memory_estimate_mb: None,
+                    commit_floor_mb: None,
+                    agent_commit_reserve_mb: None,
+                    check_memory_estimate_mb: None,
+                    memory_wait_brief_minutes: None,
+                    check_reserve_minutes: None,
+                    pagefile_disk_margin_mb: None,
+                    token_leak_warn_tokens: None,
                     max_heavy_jobs: DEFAULT_MAX_HEAVY_JOBS,
                     cache_trim_mb: None,
                     cache_trim_idle_hours: None,
+                    warm_build_mb: None,
+                    warm_build_dir: None,
                     worker_stall_minutes: DEFAULT_WORKER_STALL_MINUTES,
                     claude_skip_permissions: false,
                     claude_permission_mode: None,
                     claude_permission_minutes: DEFAULT_CLAUDE_PERMISSION_MINUTES,
+                    claude_usage_status_line: true,
                     auto_accept_stages: false,
                     auto_accept_knowledge: false,
                     brief_escalation_minutes: DEFAULT_BRIEF_ESCALATION_MINUTES,
@@ -6448,6 +7924,10 @@ mod tests {
                         max_parallel: DEFAULT_CLOUD_MAX_PARALLEL,
                         poll_seconds: DEFAULT_CLOUD_POLL_SECONDS,
                     },
+                    claude_accounts: _,
+                    claude_default_account: None,
+                    claude_switch_at_five_hour_pct: None,
+                    claude_switch_at_seven_day_pct: None,
                 }
             }
         ));
@@ -6467,6 +7947,8 @@ mod tests {
             settings.cache_trim_idle_hours(),
             DEFAULT_CACHE_TRIM_IDLE_HOURS
         );
+        assert_eq!(settings.warm_build_mb(), DEFAULT_WARM_BUILD_MB);
+        assert_eq!(settings.warm_build_dir, None);
         assert_eq!(
             (settings.worker_memory_limit_mb, settings.memory_budget_mb),
             (None, None)
@@ -6522,7 +8004,7 @@ mod tests {
         let off = PlanSettings {
             auto_accept_stages: Some(false),
             auto_accept_knowledge: Some(false),
-            ..plan
+            ..plan.clone()
         };
         assert!(!off.effective_auto_accept_stages(&on));
         assert!(!off.effective_auto_accept_knowledge(&on));
@@ -6554,6 +8036,212 @@ mod tests {
         assert!(matches!(event, Event::StageAccepted { auto: false, .. }));
         let author: KnowledgeAuthor = serde_json::from_str(r#"{"role":"auto"}"#).unwrap();
         assert_eq!(author, KnowledgeAuthor::auto());
+    }
+
+    /// Records written before several Claude accounts read as the default
+    /// account, and write nothing new until one is set.
+    #[test]
+    fn old_records_are_on_the_default_claude_account() {
+        let global: GlobalSettings = serde_json::from_str(r#"{"default_cli":"claude"}"#).unwrap();
+        assert!(global.claude_accounts.is_empty());
+        assert_eq!(
+            global.claude_account_registry(),
+            vec![ClaudeAccount::main()]
+        );
+        let main = &global.claude_account_registry()[0];
+        assert_eq!(main.id, MAIN_CLAUDE_ACCOUNT);
+        assert!(main.enabled && main.config_dir.is_none());
+        assert!(!serde_json::to_string(&global)
+            .unwrap()
+            .contains("claude_accounts"));
+
+        let profile: AgentProfile = serde_json::from_str(
+            r#"{"name":"worker","binary":"claude","args":[],"profile":"",
+                "native_session":{"version":1,"provider":"claude","value":"s"}}"#,
+        )
+        .unwrap();
+        assert_eq!(profile.claude_account, None);
+        assert!(!serde_json::to_string(&profile)
+            .unwrap()
+            .contains("claude_account"));
+
+        // Recorded: the exact folder string round-trips; the default
+        // account records no folder.
+        let work = ClaudeAccount {
+            id: "work".into(),
+            label: "Work".into(),
+            config_dir: Some(r"C:\Users\u\.claude-work".into()),
+            enabled: true,
+            added_at: "1".into(),
+            enable_when_ready: false,
+            cloud_ready: None,
+        };
+        let settings = GlobalSettings {
+            claude_accounts: vec![ClaudeAccount::main(), work.clone()],
+            ..global
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<GlobalSettings>(&json).unwrap(),
+            settings
+        );
+        let on_work = AgentProfile {
+            claude_account: Some(work.reference()),
+            ..profile
+        };
+        let back: AgentProfile =
+            serde_json::from_str(&serde_json::to_string(&on_work).unwrap()).unwrap();
+        assert_eq!(
+            back.claude_account.unwrap().config_dir.as_deref(),
+            Some(r"C:\Users\u\.claude-work")
+        );
+        assert_eq!(
+            serde_json::to_value(ClaudeAccountRef::main()).unwrap(),
+            serde_json::json!({"id": "main"})
+        );
+    }
+
+    /// The account a fresh Claude session starts under: plan, parent plan,
+    /// workspace, global default, default account; a role passes no plan.
+    #[test]
+    fn claude_account_resolves_plan_parent_workspace_global_main() {
+        let account = |id: &str, enabled: bool| ClaudeAccount {
+            id: id.into(),
+            label: id.to_uppercase(),
+            config_dir: Some(format!(r"C:\Users\u\.claude-{id}")),
+            enabled,
+            added_at: "1".into(),
+            enable_when_ready: false,
+            cloud_ready: None,
+        };
+        let mut global = GlobalSettings {
+            claude_accounts: vec![
+                ClaudeAccount::main(),
+                account("work", true),
+                account("home", true),
+                account("old", false),
+            ],
+            ..GlobalSettings::default()
+        };
+        let pick = |id: &str| PlanSettings {
+            claude_account: Some(id.into()),
+            ..PlanSettings::default()
+        };
+        let inherit = PlanSettings::default();
+        let workspace = WorkspaceSettings {
+            workspace_id: "root:c:/w".into(),
+            claude_account: Some("home".into()),
+            ..WorkspaceSettings::default()
+        };
+        let resolved = |global: &GlobalSettings,
+                        workspace: Option<&WorkspaceSettings>,
+                        plans: &[&PlanSettings]| {
+            let choice = resolve_claude_account(global, workspace, plans);
+            (choice.account.id, choice.source)
+        };
+        use ClaudeAccountSource as S;
+
+        // Nothing set anywhere: the default account.
+        assert_eq!(
+            resolved(&global, None, &[&inherit]),
+            ("main".into(), S::Default)
+        );
+        // Global default.
+        global.claude_default_account = Some("work".into());
+        assert_eq!(
+            resolved(&global, None, &[&inherit]),
+            ("work".into(), S::Global)
+        );
+        // The workspace beats the global default; a role (no plan) too.
+        assert_eq!(
+            resolved(&global, Some(&workspace), &[&inherit]),
+            ("home".into(), S::Workspace)
+        );
+        assert_eq!(
+            resolved(&global, Some(&workspace), &[]),
+            ("home".into(), S::Workspace)
+        );
+        // The plan beats the workspace.
+        assert_eq!(
+            resolved(&global, Some(&workspace), &[&pick("work")]),
+            ("work".into(), S::Plan)
+        );
+        assert_eq!(
+            resolved(&global, Some(&workspace), &[&pick("main")]),
+            ("main".into(), S::Plan)
+        );
+        // A subplan inherits its parent's, then its grandparent's, unless it
+        // sets its own.
+        assert_eq!(
+            resolved(&global, Some(&workspace), &[&inherit, &pick("work")]),
+            ("work".into(), S::ParentPlan)
+        );
+        assert_eq!(
+            resolved(
+                &global,
+                Some(&workspace),
+                &[&inherit, &inherit, &pick("main")]
+            ),
+            ("main".into(), S::ParentPlan)
+        );
+        assert_eq!(
+            resolved(&global, Some(&workspace), &[&pick("home"), &pick("work")]),
+            ("home".into(), S::Plan)
+        );
+        // A disabled or removed account is passed over.
+        assert_eq!(
+            resolved(&global, Some(&workspace), &[&pick("old")]),
+            ("home".into(), S::Workspace)
+        );
+        assert_eq!(
+            resolved(&global, None, &[&pick("gone")]),
+            ("work".into(), S::Global)
+        );
+        global.claude_default_account = Some("gone".into());
+        assert_eq!(
+            resolved(&global, None, &[&inherit]),
+            ("main".into(), S::Default)
+        );
+        // An empty registry is the default account alone.
+        assert_eq!(
+            resolved(
+                &GlobalSettings::default(),
+                Some(&workspace),
+                &[&pick("work")]
+            ),
+            ("main".into(), S::Default)
+        );
+
+        // Old records carry no choice; a choice round-trips.
+        let old: PlanSettings = serde_json::from_str(
+            r#"{"granularity":"balanced","worker_assignment":"fresh","start_policy":"auto"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.claude_account, None);
+        assert!(!old.claude_stay_on_account);
+        let json = serde_json::to_value(&old).unwrap();
+        assert!(
+            json.get("claude_account").is_none() && json.get("claude_stay_on_account").is_none()
+        );
+        let stay = PlanSettings {
+            claude_stay_on_account: true,
+            ..pick("work")
+        };
+        let json = serde_json::to_value(&stay).unwrap();
+        assert_eq!(json["claude_account"], "work");
+        assert_eq!(json["claude_stay_on_account"], true);
+        assert_eq!(serde_json::from_value::<PlanSettings>(json).unwrap(), stay);
+        let ws: WorkspaceSettings =
+            serde_json::from_str(&serde_json::to_string(&workspace).unwrap()).unwrap();
+        assert_eq!(ws.claude_account.as_deref(), Some("home"));
+        let command: Command = serde_json::from_str(
+            r#"{"kind":"workspace-set-claude-account","workspace_id":"root:c:/w","account":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            command,
+            Command::WorkspaceSetClaudeAccount { account: None, .. }
+        ));
     }
 
     #[test]
@@ -6627,7 +8315,7 @@ mod tests {
         assert_eq!(ClaudePermissionMode::parse("auto"), None);
         let pinned = PlanSettings {
             claude_permission_mode: default,
-            ..plan
+            ..plan.clone()
         };
         let json = serde_json::to_string(&pinned).unwrap();
         assert!(

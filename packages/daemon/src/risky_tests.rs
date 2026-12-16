@@ -117,6 +117,8 @@ impl Fixture {
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -128,7 +130,10 @@ impl Fixture {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: attempt_id.clone(),
                     run_id: run.id.clone(),
                     stage_id: stage_id.clone(),
@@ -168,6 +173,8 @@ impl Fixture {
                         profile: String::new(),
                         native_session: None,
                         allowed_tools: Vec::new(),
+                        claude_account: None,
+                        claude_fork_from: None,
                     },
                     binary,
                     Vec::new(),
@@ -254,6 +261,7 @@ impl Fixture {
             agent_id: self.agent.clone(),
             outcome: AttemptStatus::Succeeded,
             summary: "done".into(),
+            handover: None,
         })
     }
 

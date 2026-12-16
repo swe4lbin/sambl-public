@@ -66,8 +66,8 @@ beforeEach(() => {
     runs: [{ id: 'run-1', title: 'Split plan', root: 'C:/repo', attention: 0, artifacts: 0, settings: { ...DEFAULT_PLAN_SETTINGS } }],
     stages: [step('a'), step('b')], runStages: { 'run-1': [step('a'), step('b')] },
     planSettingsOpen: false, planSettingsErrors: {}, focusStageId: null, needsOpen: false, needsRunFilter: null,
-    // Oldest first within an urgency, blocking before soon: long, one, other.
-    briefs: [long, brief('brief-one', { created_at: String(Date.now() - 90_000) }), brief('brief-other', { stage_id: 'b' })],
+    // Newest first within an urgency, blocking before soon: long, one, other.
+    briefs: [long, brief('brief-one', { created_at: String(Date.now() - 30_000) }), brief('brief-other', { stage_id: 'b' })],
     briefPending: {}, briefErrors: {}, briefOutcome: {}, briefDesk: {}, briefFocusId: null,
     answerBrief,
   });

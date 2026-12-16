@@ -119,20 +119,21 @@ describe('two-pane inbox keys', () => {
     act(() => usePool.setState({ attention: [], runStages: { a: [], b: [] }, stages: [], needsOpen: true, briefs: [brief('b-old', 'First asked', 9), brief('b-new', 'Asked later', 2)] as never }));
     render(<NeedsDrawer />);
     const rows = () => [...host.querySelectorAll<HTMLElement>('.ib-row')];
-    expect(rows().map((row) => row.dataset.brief)).toEqual(['b-old', 'b-new']);
-    expect(rows().map((row) => row.querySelector('.age')?.textContent)).toEqual(['9m', '2m']);
+    // Newest first within an urgency.
+    expect(rows().map((row) => row.dataset.brief)).toEqual(['b-new', 'b-old']);
+    expect(rows().map((row) => row.querySelector('.age')?.textContent)).toEqual(['2m', '9m']);
     expect(rows()[0].querySelector('.brief-urgency')?.getAttribute('aria-label')).toBe('Soon');
     expect(rows().map((row) => row.getAttribute('aria-selected'))).toEqual(['true', 'false']);
-    expect(host.querySelector('.ib-detail .brief-card')?.getAttribute('data-brief')).toBe('b-old');
+    expect(host.querySelector('.ib-detail .brief-card')?.getAttribute('data-brief')).toBe('b-new');
     press('j');
     expect(rows().map((row) => row.getAttribute('aria-selected'))).toEqual(['false', 'true']);
-    expect(host.querySelector('.ib-detail .brief-card')?.getAttribute('data-brief')).toBe('b-new');
-    press('j');
-    expect(host.querySelector('.ib-detail .brief-card')?.getAttribute('data-brief')).toBe('b-new');
-    press('k');
     expect(host.querySelector('.ib-detail .brief-card')?.getAttribute('data-brief')).toBe('b-old');
-    click(rows()[1]);
+    press('j');
+    expect(host.querySelector('.ib-detail .brief-card')?.getAttribute('data-brief')).toBe('b-old');
+    press('k');
     expect(host.querySelector('.ib-detail .brief-card')?.getAttribute('data-brief')).toBe('b-new');
+    click(rows()[1]);
+    expect(host.querySelector('.ib-detail .brief-card')?.getAttribute('data-brief')).toBe('b-old');
   });
 
   it('forwards 1-9 to the selected card from anywhere in the inbox, and marks a blocking brief as blocking', () => {

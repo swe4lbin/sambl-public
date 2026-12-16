@@ -10,6 +10,7 @@ export const SLEEP_REASON: Record<SleepReason, string> = {
   idle: 'it was idle',
   restart: 'the daemon restarted',
   requested: 'Sleep was requested',
+  exited: 'its agent exited',
 };
 
 /**

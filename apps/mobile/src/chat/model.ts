@@ -535,3 +535,25 @@ export function placeholderFor(kind: AppConversationKind | undefined): string {
   if (kind === 'plan') return 'Message the orchestrator';
   return 'Message the agent';
 }
+
+/** How long after a Send the keyboard may still commit the word it was composing (dictation's final result). */
+export const LATE_COMMIT_MS = 2_000;
+
+const lastWord = (text: string) => (text.trim().split(/\s+/).at(-1) ?? '').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+
+/**
+ * The keyboard's late commit of the word it was composing when Send was tapped (run-450575): the
+ * first change into the box Send emptied, either the sent text again (the field still held it) or
+ * one word that completes the sent text's last word ("do" sent, "Done" committed). Typing a new
+ * message starts with one letter, so it is never taken for one.
+ */
+export function isLateCommit(sent: string, next: string): boolean {
+  const was = sent.trim().toLocaleLowerCase();
+  const now = next.trim().toLocaleLowerCase();
+  if (!was || !now) return false;
+  if (now.startsWith(was)) return true;
+  if (/\s/.test(now)) return false;
+  const tail = lastWord(was);
+  const word = lastWord(now);
+  return !!tail && word.length >= 2 && word.startsWith(tail);
+}

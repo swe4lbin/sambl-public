@@ -92,7 +92,8 @@ impl Daemon {
     }
 
     /// The plan's orchestrator running: nothing when one is live, a
-    /// sleeping one woken, else a new one launched as the window does.
+    /// sleeping (or dead) one woken, else a new one launched as the window
+    /// does, which replaces the run's other orchestrator panes.
     fn launch_orchestrator(&mut self, run: &Run) -> Result<Launched, DaemonError> {
         if self.live_orchestrator(&run.id)?.is_some() {
             return Ok(Launched {
@@ -116,9 +117,9 @@ impl Daemon {
             Vec::new()
         };
         let pane_id = PaneId(self.fresh_id("pane-orchestrator"));
-        let seqs = self.execute(Command::AgentSpawn {
+        let mut seqs = self.execute(Command::AgentSpawn {
             run_id: run.id.clone(),
-            pane_id,
+            pane_id: pane_id.clone(),
             profile: AgentProfile {
                 name: format!("orchestrator · {binary}"),
                 binary: binary.to_string(),
@@ -128,8 +129,13 @@ impl Daemon {
                 skip_permissions: None,
                 permission_mode: None,
                 allowed_tools: Vec::new(),
+                claude_account: None,
+                claude_fork_from: None,
             },
         })?;
+        // The panes that could not be woken give way to it: nothing revives
+        // them beside it (a restart woke them all on 2026-12-01).
+        seqs.extend(self.replace_orchestrators(&run.id, &pane_id)?);
         Ok(Launched {
             how: "launched",
             seqs,

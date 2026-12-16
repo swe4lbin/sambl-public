@@ -94,6 +94,22 @@ export async function fetchCheckLog(checkId: string, after?: number, maxBytes?: 
   };
 }
 
+/**
+ * Whether a finished check came without its step results and log tail: the
+ * recent snapshot keeps them only for the newest few per plan
+ * (`Snapshot::slim_recent`); `check-status` reads the whole check.
+ */
+export function detailsTrimmed(check: Check): boolean {
+  return check.status !== 'running' && !check.last_lines && !(check.results?.length) && check.commands.length > 0;
+}
+
+/** One whole check (`check-status`), or null when the daemon has none. */
+export async function fetchCheck(checkId: string): Promise<Check | null> {
+  if (isDemo()) return null;
+  const result = await postCmd(daemonBase(), { kind: 'check-status', check_id: checkId }) as { check?: Check } | undefined;
+  return result?.check ?? null;
+}
+
 /** Demo mode (`?demo=1`): a running check's log without a daemon. */
 function demoCheckLog(checkId: string, after?: number): CheckLogChunk {
   const text = checkId === 'check-demo-4' ? '# waiting for the heavy-job slot held by check-demo-5; starts once it is free\n' : [
@@ -116,8 +132,14 @@ export async function cancelCheck(checkId: string): Promise<void> {
   await postCmd(daemonBase(), { kind: 'check-cancel', check_id: checkId });
 }
 
-export async function rerunCheck(checkId: string): Promise<void> {
-  await postCmd(daemonBase(), { kind: 'check-rerun', check_id: checkId });
+/** Run a check again; `full`: a Verify plan check keeps no earlier pass for an unchanged repo. */
+export async function rerunCheck(checkId: string, full = false): Promise<void> {
+  await postCmd(daemonBase(), full ? { kind: 'check-rerun', check_id: checkId, full: true } : { kind: 'check-rerun', check_id: checkId });
+}
+
+/** Test commands a Verify plan check did not run: their repos were unchanged since an earlier pass. */
+export function keptPasses(check: Check): number {
+  return check.commands.filter((step) => (!step.kind || step.kind === 'test') && step.unchanged_since).length;
 }
 
 export type FixTarget = 'this-plan' | 'new-plan';

@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { usePool } from './store';
 import { BriefCard, DoneMark, UrgencyMark } from './BriefCard';
-import { briefCreatedAt, briefHistory, briefRevision, historyLine, isOpenForUser, URGENCY_RANK, type Brief } from './briefs-model';
+import { briefCreatedAt, briefHistory, briefRevision, compareBriefs, historyLine, isOpenForUser, type Brief } from './briefs-model';
 import { shortElapsed } from './sidebar-model';
 import { useNow } from './use-now';
 import { useBriefSheet } from './brief-sheet-context';
@@ -12,9 +12,9 @@ export function planBriefsOf(briefs: readonly Brief[], runs: readonly { id: stri
   return briefs.filter((brief) => !!brief.run_id && plan.has(brief.run_id));
 }
 
-/** Open briefs for the user first (most urgent, then oldest first), then the answered and dismissed ones. */
-export function splitPlanBriefs(briefs: readonly Brief[], now: number): { open: Brief[]; history: Brief[] } {
-  const open = briefs.filter(isOpenForUser).sort((a, b) => URGENCY_RANK[a.urgency] - URGENCY_RANK[b.urgency] || (briefCreatedAt(a) ?? now) - (briefCreatedAt(b) ?? now));
+/** Open briefs for the user first (in brief order, compareBriefs), then the answered and dismissed ones. */
+export function splitPlanBriefs(briefs: readonly Brief[]): { open: Brief[]; history: Brief[] } {
+  const open = briefs.filter(isOpenForUser).sort(compareBriefs);
   return { open, history: briefHistory(briefs, 40) };
 }
 
@@ -31,7 +31,7 @@ export function PlanBriefs({ runId }: { runId: string }) {
   const stages = usePool((s) => s.stages);
   const now = useNow(30_000);
   const sheet = useBriefSheet();
-  const { open, history } = useMemo(() => splitPlanBriefs(planBriefsOf(briefs, runs, runId), now), [briefs, runs, runId, now]);
+  const { open, history } = useMemo(() => splitPlanBriefs(planBriefsOf(briefs, runs, runId)), [briefs, runs, runId]);
   const stepOf = (brief: Brief) => { const at = stages.findIndex((stage) => stage.id === brief.stage_id); return at < 0 ? null : `${at + 1}`; };
   return (
     <section className="plan-briefs" aria-label="Briefs of this plan">

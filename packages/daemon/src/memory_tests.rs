@@ -75,6 +75,8 @@ impl Fixture {
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -84,7 +86,10 @@ impl Fixture {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-mem".into(),
                     run_id: run.id.clone(),
                     stage_id: StageId("mem".into()),
@@ -147,6 +152,8 @@ impl Fixture {
                     args: args.iter().map(ToString::to_string).collect(),
                     profile: String::new(),
                     native_session: None,
+                    claude_account: None,
+                    claude_fork_from: None,
                 },
                 "cmd".into(),
                 args.iter().map(ToString::to_string).collect(),
@@ -515,7 +522,11 @@ fn a_restarted_daemon_reopens_its_budget_job_and_counts_the_trees_left_in_it() {
     };
     let left_commit = outer(&second);
     assert!(left_commit > 0);
-    assert_eq!(second.memory.budget_used(), left_commit);
+    // Live processes: the leftover can commit another page or two between
+    // two reads (check-394463 saw 397312 vs 393216).
+    let about = |left: u64, right: u64| left.abs_diff(right) <= 64 << 10;
+    let used = second.memory.budget_used();
+    assert!(about(used, left_commit), "{used} vs {left_commit}");
     assert!(second.memory.state().to_string().contains(&format!(
         " budget_used={} ",
         crate::memory::size(left_commit)
@@ -560,10 +571,10 @@ fn a_restarted_daemon_reopens_its_budget_job_and_counts_the_trees_left_in_it() {
         assert!(pane >= 1, "the pane's tree is in the budget");
         assert_eq!(reopened.processes().unwrap(), pane + 1);
         assert!(reopened.contains(left.id()));
-        assert_eq!(
-            daemon.memory.budget_used(),
-            reopened.commit().unwrap(),
-            "budget_used counts both, once"
+        let (used, both) = (daemon.memory.budget_used(), reopened.commit().unwrap());
+        assert!(
+            about(used, both),
+            "budget_used counts both, once: {used} vs {both}"
         );
         assert!(daemon.memory.budget_used() > budget.commit().unwrap());
     }
@@ -579,4 +590,82 @@ fn a_restarted_daemon_reopens_its_budget_job_and_counts_the_trees_left_in_it() {
     f.finish(agent);
     let _ = left.kill();
     let _ = left.wait();
+}
+
+/// The commit floor (run-392877): a heavy process of a pane (a copy of the
+/// fake named `heavy.exe`, as a build would be) is moved into the pane's
+/// heavy job and refused at the heavy floor, while the agent tier (the
+/// fake as `omp.exe`, started by the same shell) still allocates down to
+/// the daemon floor. The machine's memory is a fake reading: free commit
+/// exactly at the heavy floor.
+#[test]
+fn a_heavy_child_is_refused_at_the_heavy_floor_while_the_agent_still_allocates() {
+    let mib = 1u64 << 20;
+    let f = Fixture::new("heavy", Some(0));
+    let settings = GlobalSettings {
+        commit_floor_mb: Some(1024),
+        agent_commit_reserve_mb: Some(2048),
+        ..GlobalSettings::default()
+    };
+    f.lock().execute(Command::SettingsSet { settings }).unwrap();
+    f.lock().set_memory_status_probe(move || {
+        Some(sambl_natives::memory::MemoryStatus {
+            total_ram: 14 << 30,
+            commit_limit: 40 << 30,
+            commit_free: 3072 * mib,
+            ram_free: 8 << 30,
+        })
+    });
+    let heavy = f.root.join("heavy.exe");
+    std::fs::copy(sambl_test_fakes::fake_agent("omp"), &heavy).unwrap();
+    let script = format!(
+        "{} --alloc-mb 512 --after-ms 1500 & echo HEAVY-DONE & {} --alloc-mb 512 & echo AGENT-DONE & ping -n 120 127.0.0.1 >nul",
+        heavy.display(),
+        sambl_test_fakes::fake_agent("omp").display()
+    );
+    let agent = f.spawn_worker(&script);
+    {
+        let daemon = f.lock();
+        let job = daemon.memory.heavy_job_of(&agent).expect("a heavy job");
+        // Nothing above the heavy floor: the smallest heavy limit.
+        assert_eq!(job.memory().unwrap().limit, 64 * mib);
+        // The budget leaves only the daemon floor: 2 GiB more for the tree.
+        let budget = daemon.memory.budget_job().unwrap().memory().unwrap();
+        assert!(budget.limit >= 2048 * mib, "{}", budget.limit);
+    }
+    let output = f.wait_for_output(&agent, "AGENT-DONE");
+    let (heavy_part, agent_part) = output.split_once("HEAVY-DONE").unwrap();
+    assert!(
+        heavy_part.contains("sambl fake alloc: refused after"),
+        "the heavy allocation must fail: {output:?}"
+    );
+    assert!(
+        agent_part.contains("sambl fake alloc: 512 MB ok"),
+        "the agent tier still gets its memory: {output:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let item = loop {
+        f.lock().poll_exits().unwrap();
+        if let Some(item) = f.memory_items().pop() {
+            break item;
+        }
+        assert!(Instant::now() < deadline, "no memory-limit attention item");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(item.attempt_id.as_deref(), Some("attempt-mem"));
+    assert!(item.label.contains("`heavy.exe`"), "{}", item.label);
+    assert!(item.label.contains("commit floor"), "{}", item.label);
+    let messages = f.lock().snapshot().unwrap().messages;
+    let told = messages
+        .iter()
+        .find(|message| message.message_type == "memory_limit")
+        .expect("the worker is told");
+    assert!(told.body.contains("sambl check run"), "{}", told.body);
+    assert_eq!(f.attempt().status, AttemptStatus::Running);
+    let limits = f.lock().snapshot().unwrap().memory.unwrap();
+    assert_eq!(
+        (limits.commit_floor, limits.agent_commit_reserve),
+        (1024 * mib, 2048 * mib)
+    );
+    f.finish(agent);
 }

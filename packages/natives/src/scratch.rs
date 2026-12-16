@@ -731,17 +731,22 @@ mod tests {
     fn scratch_refuses_home_temp_and_protected_paths() {
         let temp = std::env::temp_dir();
         let parent = temp.parent().unwrap().to_path_buf();
-        let roots = [parent.parent().unwrap().to_path_buf()];
+        // Linux's /tmp sits right under /, its parent the root itself.
+        let roots = [parent.parent().unwrap_or(&parent).to_path_buf()];
         // The temp folder itself, and its parent (it holds the temp folder).
         let r = request(&roots, marker_proof());
         assert!(matches!(
             check_removal(&temp, &r),
             Err(Refusal::Protected(_)) | Err(Refusal::NotUnderAllowedRoot)
         ));
-        assert!(matches!(
-            check_removal(&parent, &r),
-            Err(Refusal::Protected(_))
-        ));
+        if parent.parent().is_some() {
+            assert!(matches!(
+                check_removal(&parent, &r),
+                Err(Refusal::Protected(_))
+            ));
+        } else {
+            assert_eq!(check_removal(&parent, &r), Err(Refusal::DriveRoot));
+        }
         if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
             let home = PathBuf::from(home);
             let roots = [home.parent().unwrap().to_path_buf()];

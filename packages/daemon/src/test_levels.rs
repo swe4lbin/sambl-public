@@ -391,7 +391,7 @@ mod tests {
                 run_id: run.id.clone(),
                 settings: PlanSettings {
                     max_workers: Some(workers),
-                    ..run.settings
+                    ..run.settings.clone()
                 },
             }));
             assert!(message.starts_with("max workers"), "{message}");
@@ -401,7 +401,7 @@ mod tests {
                 run_id: run.id.clone(),
                 settings: PlanSettings {
                     max_workers: Some(3),
-                    ..run.settings
+                    ..run.settings.clone()
                 },
             })
             .unwrap();
@@ -501,6 +501,8 @@ mod tests {
             test_level_reason: reason.map(String::from),
             by: by.map(|agent| AgentId(agent.into())),
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })?;
         Ok(daemon.snapshot().unwrap().stages.pop().unwrap())
     }
@@ -527,6 +529,8 @@ mod tests {
             test_level_reason: reason.map(String::from),
             by: by.map(|agent| AgentId(agent.into())),
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         }
     }
 
@@ -677,6 +681,8 @@ mod tests {
                 test_level_reason: None,
                 by: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
         let edited = stage_of(&daemon, &stage.id);
@@ -893,6 +899,8 @@ mod tests {
                     profile: String::new(),
                     native_session: None,
                     allowed_tools: Vec::new(),
+                    claude_account: None,
+                    claude_fork_from: None,
                 },
                 binary,
                 Vec::new(),

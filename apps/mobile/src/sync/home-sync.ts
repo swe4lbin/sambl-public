@@ -27,7 +27,7 @@
  *   (re)connect asks for the output after it, so a drop or the background
  *   resumes where the terminal stopped instead of redrawing it.
  */
-import { ApiError, createClient, isOlderDaemon, freshRequestId, type Fetch, type HomeClient, type StreamPane, type UploadTransport } from '@/api/client';
+import { ApiError, createClient, isOlderDaemon, isStillRunning, freshRequestId, type Fetch, type HomeClient, type StreamPane, type UploadTransport } from '@/api/client';
 import type { KeyValue } from '@/storage/kv';
 import type { AppChatLine, AppConversations, AppMessagesPage, StreamHello, StreamHint, StreamPing, StreamReset } from '@/wire/app';
 import type { BriefAnswer, Command } from '@/wire/command';
@@ -57,6 +57,11 @@ export const UNREACHABLE_AFTER_MS = 30_000;
 export const COALESCE_MS = 40;
 /** A home without the app API (an older Sambl) is tried again after this. */
 export const OUTDATED_RETRY_MS = 60_000;
+/**
+ * A resend the daemon answered "still running" (its first try has not finished) asks again after
+ * this, under the same request id. The daemon already waited a few seconds before answering.
+ */
+export const STILL_RUNNING_RETRY_MS = 1_000;
 /** A failed read is tried again after this while the stream is up. */
 const READ_RETRY_MS = 2_000;
 const SAVE_DELAY_MS = 500;
@@ -161,6 +166,8 @@ export class HomeSync {
   private watchdog: ReturnType<typeof setInterval> | undefined;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private holdTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Set while the outbox waits to ask again about a request still running on the daemon. */
+  private resendTimer: ReturnType<typeof setTimeout> | undefined;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private lastBeat = 0;
   private backoff = 0;
@@ -227,6 +234,8 @@ export class HomeSync {
     this.detachPanes();
     clearTimeout(this.saveTimer);
     clearTimeout(this.holdTimer);
+    clearTimeout(this.resendTimer);
+    this.resendTimer = undefined;
     if (options.clear) {
       await Promise.all([clearCache(this.deps.kv, this.deps.homeId), this.outbox.clear()]);
     } else {
@@ -1012,6 +1021,12 @@ export class HomeSync {
             this.outbox.update(item.clientId, { state: delivered ? 'delivered' : 'sent', messageId: result?.message_id, delivery: result?.delivery });
           }
         } catch (e) {
+          if (isStillRunning(e)) {
+            // Not refused: the first try may yet be applied. Ask again under the same request id.
+            this.outbox.update(item.clientId, { state: 'queued' });
+            this.askAgainSoon();
+            break;
+          }
           const kind = e instanceof ApiError ? e.kind : 'unreachable';
           const transient = kind === 'unreachable' || kind === 'unauthorized' || kind === 'protocol' || (kind === 'http' && (e as ApiError).status !== undefined && (e as ApiError).status! >= 500);
           if (transient) {
@@ -1021,7 +1036,8 @@ export class HomeSync {
             else if (gen === this.generation) this.failed(e);
             break;
           }
-          this.outbox.update(item.clientId, { state: 'failed', error: errorText(e) });
+          // The daemon (or the address) answered and applied nothing: a retry may take a fresh id.
+          this.outbox.update(item.clientId, { state: 'failed', error: errorText(e), refused: true });
         }
       }
     } finally {
@@ -1029,8 +1045,17 @@ export class HomeSync {
     }
     if (this.dirty.size && this.state.status === 'live') this.scheduleFlush();
     // Something queued while the last send was out.
-    if (gen === this.generation && this.state.status === 'live' && this.outbox.nextQueued()) void this.drain();
+    if (gen === this.generation && this.state.status === 'live' && !this.resendTimer && this.outbox.nextQueued()) void this.drain();
     this.scheduleHeld();
+  }
+
+  /** Drains again after STILL_RUNNING_RETRY_MS (one timer at a time). */
+  private askAgainSoon() {
+    if (this.resendTimer) return;
+    this.resendTimer = setTimeout(() => {
+      this.resendTimer = undefined;
+      void this.drain();
+    }, STILL_RUNNING_RETRY_MS);
   }
 
   /** Wakes the outbox when the next held answer's Undo window ends. */

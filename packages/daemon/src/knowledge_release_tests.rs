@@ -33,10 +33,12 @@ impl Fixture {
                 pane: Pane {
                     sleeping: None,
                     trust_accepted: None,
+                    usage_limit: None,
                     id: pane_id,
                     run_id,
                     title: "Coordinator".into(),
                     restart: None,
+                    account_move: None,
                 },
             })
             .unwrap();

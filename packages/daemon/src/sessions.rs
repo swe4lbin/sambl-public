@@ -43,6 +43,7 @@ impl Daemon {
         mode: SessionMode,
         panes: u8,
         claude_skip_permissions: Option<bool>,
+        claude_account: Option<String>,
     ) -> Result<Vec<u64>, DaemonError> {
         let reject = DaemonError::Rejected;
         let root = root.trim().to_string();
@@ -57,6 +58,12 @@ impl Daemon {
         if !Path::new(&root).is_dir() {
             return Err(reject(format!("root is not a directory: {root}")));
         }
+        // The launch modal's account picker: kept as the session's own
+        // choice, so a fresh pane of it later starts there too.
+        let claude_account = match agent_cli {
+            Some(AgentCli::Claude) => self.checked_claude_account_pick(claude_account, None)?,
+            _ => None,
+        };
         let profile = Self::session_profile(agent_cli);
         let title = match title.trim() {
             "" => format!("{} session", profile.name),
@@ -75,6 +82,7 @@ impl Daemon {
                 agent_cli,
                 claude_skip_permissions: claude_skip_permissions
                     .filter(|_| agent_cli == Some(AgentCli::Claude)),
+                claude_account,
                 ..PlanSettings::default()
             },
             paused: false,
@@ -89,6 +97,9 @@ impl Daemon {
             slider_suggestions: Vec::new(),
             forked_from: None,
             ownership: Default::default(),
+            last_user_contact: None,
+            contact_recorded: true,
+            kept: false,
         };
         let cwd = match mode {
             SessionMode::Main => root,
@@ -179,6 +190,8 @@ impl Daemon {
             skip_permissions: None,
             permission_mode: None,
             allowed_tools: Vec::new(),
+            claude_account: None,
+            claude_fork_from: None,
         }
     }
 
@@ -310,7 +323,7 @@ impl Daemon {
                 run_id: run_id.clone(),
                 settings: PlanSettings {
                     worktree_policy: WorktreePolicy::Isolated,
-                    ..run.settings
+                    ..run.settings.clone()
                 },
             })?);
         }
@@ -414,7 +427,8 @@ impl Daemon {
             ),
             _ => "This session worked in the user's checkout, which Sambl leaves as it is: the plan forks its own plan branch from the base branch at its first stage, so commit anything the stages need first.".into(),
         };
-        let brief = orchestrator_context_prompt(&run.id, title, &run.root, run.settings, ctx);
+        let brief =
+            orchestrator_context_prompt(&run.id, title, &run.root, run.settings.clone(), ctx);
         let notice = format!(
             "Sambl promoted this session to the plan \"{title}\" (run ID {id}, the SAMBL_RUN_ID you already have). You are now its orchestrator and keep talking to the user here; add stages with `sambl plan add --run {id} ... --proposed`. {branch} {brief}",
             id = run.id.0,
@@ -641,7 +655,7 @@ pub(crate) fn land_session<A: Access>(d: &mut A, run_id: &RunId) -> Result<Vec<u
                 run_id.0, session.cwd
             )));
         }
-        Ok((run, d.landing_inputs(run_id, None)?))
+        Ok((run, d.landing_inputs(run_id, None, &landing::LandOverrides::default())?))
     })?;
     let expect: Vec<LandExpectation> = inputs
         .checks()?
@@ -652,7 +666,7 @@ pub(crate) fn land_session<A: Access>(d: &mut A, run_id: &RunId) -> Result<Vec<u
             plan_sha: check.plan_sha,
         })
         .collect();
-    let mut seqs = landing::land_run(d, run_id, None, &expect, true)?;
+    let mut seqs = landing::land_run(d, run_id, None, &expect, true, &Default::default())?;
     seqs.extend(d.with(|d| -> Result<Vec<u64>, DaemonError> {
         let mut seqs = d.close_run_briefs(run_id, "the session was landed")?;
         seqs.extend(d.close_session_panes(run_id)?);

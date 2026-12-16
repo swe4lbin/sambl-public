@@ -2,7 +2,7 @@
  * Plan summaries and workspace grouping shared by Orchestrator, sidebar,
  * palette, and plan selection.
  */
-import type { AfterRestart, AgentCli, GlobalSettings, NotificationSettings, PlanForkOrigin, PlanOwnership, PlanRepoBranch, PlanWait, RepoBase, Run as WireRun, MemoryLimits, SliderSuggestion } from './wire/snapshot';
+import type { AfterRestart, AgentCli, GlobalSettings, NotificationSettings, PlanForkOrigin, PlanOwnership, PlanRepoBranch, PlanWait, RepoBase, Run as WireRun, MemoryLimits, SliderSuggestion, UserContact } from './wire/snapshot';
 import type { Command } from './wire/command';
 
 export type PlanSettings = NonNullable<WireRun['settings']>;
@@ -233,6 +233,12 @@ export interface RunSummary {
   forkedFrom?: PlanForkOrigin | null;
   /** Its owner and who set its plan-level fields (ADR-008); unset = the Coordinator owns it, nothing attributed. */
   ownership?: PlanOwnership;
+  /** The user's keep pin (`run-set-kept`): archive suggestions and automatic cleanup skip it. */
+  kept?: boolean;
+  /** When the user last typed into, chatted with or answered the plan; unset = no recorded contact. */
+  lastUserContact?: UserContact | null;
+  /** Contact is recorded since the plan began, so no contact means never (else unknown). */
+  contactRecorded?: boolean;
 }
 
 /** Workspace roots define which runs are sibling plans. Legacy empty roots stay isolated. */

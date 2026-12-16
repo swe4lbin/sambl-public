@@ -21,13 +21,21 @@
 //!   `no-app`: "Error: Repo is too large to teleport. Please set up GitHub
 //!   on https://claude.ai/code" (the Claude GitHub App is missing), exit 1;
 //!   `error <text>`: "Error: <text>", exit 1; `quiet`: nothing, exit 0;
-//!   `hang`: nothing, until killed.
+//!   `hang [<text>]`: `<text>` (yellow, by SGR escapes) when given, then
+//!   nothing, until killed.
 //!
 //! `claude -p "<msg>" --cloud <session> [--output-format json]` (a
 //! follow-up) works without a terminal: it appends the session and message
 //! to `sambl-fake-cloud-inbox.txt` in the origin (when the folder has one)
 //! and prints `{"ok":true,"session_id":...,"url":...}`, or with `archived`
-//! in `sambl-fake-cloud.txt` `{"ok":false,...}` and exit 1.
+//! in `sambl-fake-cloud.txt` `{"ok":false,...}` and exit 1, or with `limit`
+//! there `{"ok":false,...}` with Claude Code's session-limit text, exit 1
+//! (starts go on as usual).
+//!
+//! Every start and follow-up also appends `start` or `follow-up`, the
+//! branch or session, and the `CLAUDE_CONFIG_DIR` it got (`-` for none),
+//! tab-separated, to `sambl-fake-cloud-config-dirs.txt` in the origin: the
+//! Claude account it ran as.
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -105,6 +113,15 @@ fn print_lines(lines: &[&str]) {
     let _ = out.flush();
 }
 
+/// Log which Claude config folder a start or follow-up ran with.
+fn log_config_dir(origin: &Path, what: &str, of: &str) {
+    let dir = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_else(|_| "-".into());
+    append(
+        &origin.join("sambl-fake-cloud-config-dirs.txt"),
+        &format!("{what}\t{of}\t{dir}"),
+    );
+}
+
 /// Variables a cloud launcher must not pass on, by name.
 fn leaked_env() -> Vec<String> {
     let mut names: Vec<String> = std::env::vars_os()
@@ -144,6 +161,7 @@ fn start(cwd: &Path, task: &str) -> i32 {
     };
     let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
     let head = git(cwd, &["rev-parse", "HEAD"]).unwrap_or_default();
+    log_config_dir(&origin, "start", &branch);
     let leaked = leaked_env();
     append(
         &origin.join("sambl-fake-cloud-starts.txt"),
@@ -181,6 +199,9 @@ fn start(cwd: &Path, task: &str) -> i32 {
         "quiet" => 0,
         // Until killed, or long after any test gave up on it.
         "hang" => {
+            if !rest.is_empty() {
+                print_lines(&[&format!("\x1b[33m{rest}\x1b[0m")]);
+            }
             std::thread::sleep(std::time::Duration::from_secs(600));
             0
         }
@@ -209,9 +230,18 @@ fn start(cwd: &Path, task: &str) -> i32 {
 
 fn follow_up(cwd: &Path, session: &str, message: &str, format: Option<String>) -> i32 {
     let origin = fake_origin(cwd).ok();
-    let archived = origin
-        .as_deref()
-        .is_some_and(|origin| mode(origin).0 == "archived");
+    let word = origin.as_deref().map(|origin| mode(origin).0);
+    let archived = word.as_deref() == Some("archived");
+    if let Some(origin) = &origin {
+        log_config_dir(origin, "follow-up", session);
+    }
+    if word.as_deref() == Some("limit") {
+        let id = session.replace(['"', '\\'], "");
+        println!(
+            r#"{{"ok":false,"session_id":"{id}","error":"You've hit your session limit · resets 4pm (Etc/UTC)"}}"#
+        );
+        return 1;
+    }
     if let Some(origin) = &origin {
         if !archived {
             append(

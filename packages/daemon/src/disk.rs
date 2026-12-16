@@ -661,6 +661,22 @@ impl Daemon {
             })
     }
 
+    /// The settings of `workspace_id`, defaults applied.
+    pub(crate) fn settings_of_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Result<WorkspaceSettings, DaemonError> {
+        Ok(self
+            .journal
+            .workspace_settings()?
+            .into_iter()
+            .find(|settings| settings.workspace_id == workspace_id)
+            .unwrap_or_else(|| WorkspaceSettings {
+                workspace_id: workspace_id.to_string(),
+                ..Default::default()
+            }))
+    }
+
     fn configured_root(settings: &WorkspaceSettings) -> Option<PathBuf> {
         settings
             .worktree_root
@@ -1435,6 +1451,8 @@ impl Daemon {
             checking: check_dirs(&checks),
             cache_trim_bytes: settings.cache_trim_bytes(),
             cache_idle: Duration::from_secs(u64::from(settings.cache_trim_idle_hours()) * 3600),
+            warm: self.warm_sweep(&settings),
+            checks_running: checks.iter().any(|check| !check.status.finished()),
             short_of_space: false,
             scratch: self.scratch_sweep(false),
         })
@@ -1505,6 +1523,9 @@ impl Daemon {
                     .any(|plan| within(Path::new(&plan.worktree), path))
         });
         let busy = busy || checked_in(&check_dirs(&checks), path);
+        // Any running check may have commands using the warm build's cache.
+        let busy = busy
+            || (checks.iter().any(|check| !check.status.finished()) && self.touches_warm_dir(path));
         // A dispatch is looking at it to recycle it, or another sweep or a
         // prune is removing it (or a folder in or around it).
         if busy || self.reserved_for_recycling(path) || self.removal_overlaps(path) {
@@ -2106,6 +2127,10 @@ pub struct Sweep {
     /// How long a checkout of a plan with work left must see no Git
     /// activity to count as idle.
     cache_idle: Duration,
+    /// The warm Rust build's cache folder and cap (`warm_build`).
+    warm: crate::warm_build::WarmSweep,
+    /// A check is running: the warm build's cache stays.
+    checks_running: bool,
     /// Free space ran short: trim every checkout not in use, idle or not.
     pub(crate) short_of_space: bool,
     /// The scratch janitor's round.
@@ -2127,6 +2152,7 @@ impl Sweep {
             tracing::warn!(%error, "archived plan cleanup failed");
         }
         let trimmed = self.trim_caches(claims);
+        self.trim_warm_build(claims);
         self.report_unreferenced(&mut report);
         self.report_orphans(&mut report);
         // Scratch whose owner ended (crate::scratch).
@@ -2295,6 +2321,8 @@ impl Sweep {
                 })
         };
         let mut candidates: Vec<PathBuf> = Vec::new();
+        // A kept plan's caches go as any plan's: the pin keeps its worktree
+        // and branch, not caches that rebuild.
         for run in &self.runs {
             if verifying(run)
                 || self
@@ -2372,6 +2400,31 @@ impl Sweep {
         trimmed
     }
 
+    /// Delete the warm Rust build's cache folder (`warm_build`) when the
+    /// warm build is off, free space ran short, or it holds more than its
+    /// cap and a quarter (sccache keeps it under the cap itself; this is the
+    /// backstop). Never while a check runs: its commands may be using it.
+    /// The claim keeps a check that starts meanwhile off it. Logged.
+    fn trim_warm_build(&self, claims: &mut dyn RemovalClaims) {
+        let dir = &self.warm.dir;
+        if self.checks_running || !dir.is_dir() {
+            return;
+        }
+        let bytes = worktrees::tree_size_link_safe(dir);
+        let Some(why) = self.warm.trim_reason(bytes, self.short_of_space) else {
+            return;
+        };
+        match claimed(claims, dir, || worktrees::remove_folder_link_safe(dir)) {
+            Some(Ok(())) => {
+                tracing::info!(dir = %dir.display(), bytes, why, "warm build cache deleted")
+            }
+            Some(Err(error)) => {
+                tracing::warn!(dir = %dir.display(), %error, why, "warm build cache deletion deferred")
+            }
+            None => {}
+        }
+    }
+
     /// Checkouts under `sambl-worktrees/<other>/` and `sambl-plans/<other>/`
     /// (other journals: test daemons, an older data folder) that no
     /// repository knows any more: a `.git` file naming a Git dir that is
@@ -2438,9 +2491,9 @@ impl Sweep {
     /// Finish deferred plan-worktree removals: the plan worktree of a plan
     /// that landed and has nothing unlanded since, with no attempt in flight,
     /// is removed if clean. The plan branch stays; the next dispatch
-    /// re-attaches the worktree.
+    /// re-attaches the worktree. A kept plan (`Run::kept`) keeps it.
     fn sweep_landed_plan_worktrees(&self, claims: &mut dyn RemovalClaims) {
-        for run in &self.runs {
+        for run in self.runs.iter().filter(|run| !run.kept) {
             let busy = self
                 .attempts
                 .iter()
@@ -2803,10 +2856,12 @@ impl Sweep {
         events: &mut Vec<Event>,
         claims: &mut dyn RemovalClaims,
     ) -> Result<(), String> {
+        // A kept plan archived keeps its plan worktree and branch until
+        // its pin is taken off.
         for run in self
             .runs
             .iter()
-            .filter(|run| run.archived && !run.branches.is_empty())
+            .filter(|run| run.archived && !run.kept && !run.branches.is_empty())
         {
             if self
                 .attempts

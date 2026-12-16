@@ -277,7 +277,9 @@ impl Daemon {
                 if root.is_empty() {
                     return None;
                 }
-                Some(auto_memory_folder(self.claude_config.as_deref()?, &root))
+                // The default account's folder, whatever account the
+                // role's pane runs under: one memory for every account.
+                Some(auto_memory_folder(&self.default_claude_folder()?, &root))
             }
             path => Some(PathBuf::from(path)),
         }

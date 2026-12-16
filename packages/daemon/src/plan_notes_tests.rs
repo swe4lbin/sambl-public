@@ -66,6 +66,8 @@ fn stage_with_attempt(daemon: &mut Daemon, run_id: &RunId, spec: &str) -> (Stage
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
     let run = daemon.run_by_id(run_id).unwrap();
@@ -105,7 +107,7 @@ fn orchestrator_prompt(daemon: &Daemon, run_id: &RunId) -> String {
         &run.id,
         &run.title,
         &run.root,
-        run.settings,
+        run.settings.clone(),
         &daemon.plan_context(&snapshot, run),
     )
 }
@@ -290,18 +292,14 @@ fn notes_changes_are_refused_for_workers_secrets_sessions_and_oversize() {
     assert!(set_notes(&mut daemon, &run_id, " rule\n", None).is_empty());
 }
 
+/// About 60 s of ping: PowerShell's start alone costs about 2 s of CPU.
 #[cfg(windows)]
 fn long_lived() -> (&'static str, Vec<String>) {
     (
-        "powershell.exe",
-        [
-            "-NoLogo",
-            "-NoProfile",
-            "-Command",
-            "Start-Sleep -Seconds 60",
-        ]
-        .map(String::from)
-        .to_vec(),
+        "cmd",
+        ["/d", "/c", "ping -n 61 127.0.0.1 >nul"]
+            .map(String::from)
+            .to_vec(),
     )
 }
 
@@ -363,6 +361,8 @@ fn live_session(
                 allowed_tools: Vec::new(),
                 skip_permissions: None,
                 permission_mode: None,
+                claude_account: None,
+                claude_fork_from: None,
             },
             binary.into(),
             args,

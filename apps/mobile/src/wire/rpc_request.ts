@@ -64,7 +64,15 @@ export type Command =
        * The agent issuing the command; `None` = the user.
        */
       by?: AgentId | null;
+      /**
+       * The repo a multi-repo cloud stage starts in (`Stage::cloud_primary`); `None` = the first of its repos.
+       */
+      cloud_primary?: string | null;
       kind: "plan-add-stage";
+      /**
+       * Why the stage runs on this PC: needed for a local stage in a workspace that runs steps in the cloud by default.
+       */
+      local_reason?: string | null;
       parallel_group?: string | null;
       /**
        * Workspace repos the stage works in (multi-repo workspaces).
@@ -97,7 +105,15 @@ export type Command =
        * Back to the plan's effective default (with `test_level` unset).
        */
       clear_test_level?: boolean;
+      /**
+       * New `Stage::cloud_primary`; `None` leaves it, `""` clears it.
+       */
+      cloud_primary?: string | null;
       kind: "plan-edit-stage";
+      /**
+       * New `Stage::local_reason`; `None` leaves it, `""` clears it. Needed with `runs_on` local in a workspace that runs steps in the cloud by default.
+       */
+      local_reason?: string | null;
       parallel_group?: string | null;
       /**
        * Replaces the stage's repos; an empty list clears them.
@@ -163,6 +179,10 @@ export type Command =
   | {
       agent_id: AgentId;
       attempt_id: string;
+      /**
+       * A short handover for the next steps, separate from the summary (at most `MAX_HANDOVER_CHARS`; longer is refused).
+       */
+      handover?: string | null;
       kind: "worker-done";
       outcome: AttemptStatus;
       run_id: RunId;
@@ -176,8 +196,16 @@ export type Command =
        * The conversation's size in tokens at the turn's end (the transcript's newest main-chain usage: input, cache and output tokens); `None` when the hook could not read it. What a keep-awake role pane's `refresh_tokens` is measured against.
        */
       context_tokens?: number | null;
+      /**
+       * `event` "failure": the StopFailure's `error` (`authentication_failed`, `server_error`, ...).
+       */
+      error?: string | null;
       event?: string;
       kind: "agent-waiting";
+      /**
+       * `event` "limit": the usage limit the turn ended on.
+       */
+      limit?: UsageLimit | null;
       message?: string;
       run_id: RunId;
       [k: string]: unknown;
@@ -208,7 +236,9 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      by?: string | null;
       kind: "plan-remove-stage";
+      reason?: string | null;
       run_id: RunId;
       stage_id: StageId;
       [k: string]: unknown;
@@ -289,6 +319,12 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      account_id: string;
+      kind: "pane-move-account";
+      pane_id: PaneId;
+      [k: string]: unknown;
+    }
+  | {
       kind: "panes-wake-previous";
       [k: string]: unknown;
     }
@@ -357,6 +393,30 @@ export type Command =
     }
   | {
       archived: boolean;
+      kind: "runs-set-archived";
+      run_ids: RunId[];
+      [k: string]: unknown;
+    }
+  | {
+      kept: boolean;
+      kind: "run-set-kept";
+      run_id: RunId;
+      [k: string]: unknown;
+    }
+  | {
+      days?: number | null;
+      kind: "plan-archive-suggestions";
+      workspace_id?: string | null;
+      [k: string]: unknown;
+    }
+  | {
+      days?: number | null;
+      kind: "workspace-set-archive-suggest";
+      workspace_id: string;
+      [k: string]: unknown;
+    }
+  | {
+      archived: boolean;
       kind: "workspace-set-archived";
       workspace_id: string;
       [k: string]: unknown;
@@ -372,6 +432,14 @@ export type Command =
       kind: "run-set-notes";
       notes: string;
       run_id: RunId;
+      [k: string]: unknown;
+    }
+  | {
+      by?: string | null;
+      handover: string;
+      kind: "plan-set-handover";
+      run_id: RunId;
+      stage_id: StageId;
       [k: string]: unknown;
     }
   | {
@@ -614,6 +682,12 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      kind: "release-last";
+      repo?: string | null;
+      workspace_id: string;
+      [k: string]: unknown;
+    }
+  | {
       kind: "prod-log";
       workspace_id?: string | null;
       [k: string]: unknown;
@@ -783,6 +857,18 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      kind: "workspace-set-claude-usage-status-line";
+      on?: boolean | null;
+      workspace_id: string;
+      [k: string]: unknown;
+    }
+  | {
+      account?: string | null;
+      kind: "workspace-set-claude-account";
+      workspace_id: string;
+      [k: string]: unknown;
+    }
+  | {
       kind: "workspace-set-testing";
       testing?: TestingSettings;
       workspace_id: string;
@@ -806,14 +892,48 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      copy_settings?: boolean;
+      id?: string | null;
+      kind: "claude-account-add";
+      label?: string | null;
+      [k: string]: unknown;
+    }
+  | {
+      account_id: string;
+      cloud_ready?: boolean | null;
+      enabled?: boolean | null;
+      kind: "claude-account-edit";
+      label?: string | null;
+      [k: string]: unknown;
+    }
+  | {
+      account_id: string;
+      kind: "claude-account-remove";
+      [k: string]: unknown;
+    }
+  | {
+      account_id: string;
+      kind: "claude-account-setup";
+      run_id?: RunId | null;
+      [k: string]: unknown;
+    }
+  | {
       enabled?: boolean | null;
       kind: "workspace-set-cloud-workers";
       workspace_id: string;
       [k: string]: unknown;
     }
   | {
+      /**
+       * The workspace's allow list the brief showed (`CloudPushApproval::allow_paths`).
+       */
+      allow_paths?: string[];
       kind: "cloud-push-approve";
       origin: string;
+      /**
+       * A multi-repo workspace's brief: every origin it lists (`origin` among them), approved together (`CloudPushApproval::origins`).
+       */
+      origins?: string[];
       repo?: string;
       workspace_id: string;
       [k: string]: unknown;
@@ -830,14 +950,46 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      allow_paths?: string[];
+      kind: "workspace-set-cloud-allow-paths";
+      workspace_id: string;
+      [k: string]: unknown;
+    }
+  | {
+      kind: "plan-verify-locally";
+      reason: string;
+      run_id: RunId;
+      [k: string]: unknown;
+    }
+  | {
       kind: "stage-run-locally";
+      /**
+       * Why it runs here (`Stage::local_reason`); `None` = the user's "Run locally" in the app, recorded as such.
+       */
+      reason?: string | null;
       run_id: RunId;
       stage_id: StageId;
       [k: string]: unknown;
     }
   | {
+      default_cloud_primary?: string | null;
+      default_runs_on?: RunsOn | null;
+      kind: "workspace-set-cloud-defaults";
+      secret_checks_run?: string | null;
+      verify_in_cloud?: boolean | null;
+      workspace_id: string;
+      [k: string]: unknown;
+    }
+  | {
       attempt_id: string;
       kind: "cloud-start-retry";
+      [k: string]: unknown;
+    }
+  | {
+      confirm_no_session?: boolean;
+      kind: "cloud-retry-unconfirmed";
+      run_id: RunId;
+      stage_id: StageId;
       [k: string]: unknown;
     }
   | {
@@ -879,6 +1031,15 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      kind: "knowledge-search";
+      limit?: number | null;
+      run_id?: RunId | null;
+      section?: KnowledgeSection | null;
+      words: string[];
+      workspace_id: string;
+      [k: string]: unknown;
+    }
+  | {
       kind: "message-show";
       message_id: string;
       [k: string]: unknown;
@@ -908,14 +1069,21 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      allow_failed?: string | null;
+      by?: string | null;
       expect?: LandExpectation[];
       kind: "run-land";
       repos?: string[] | null;
       run_id: RunId;
+      skip_verify?: string | null;
       [k: string]: unknown;
     }
   | {
       agent_cli?: AgentCli | null;
+      /**
+       * Claude Code only: the Claude account (`ClaudeAccount::id`) the session's panes start under, kept as the session's `PlanSettings::claude_account`. `None` follows the workspace's.
+       */
+      claude_account?: string | null;
       /**
        * Claude Code only: launch the session's panes with `--dangerously-skip-permissions` (`Some(true)`) or without it, kept as the session's plan-level override. `None` follows the global setting.
        */
@@ -1105,6 +1273,10 @@ export type Command =
        */
       limits?: CommandLimits;
       /**
+       * Run every command, even those an earlier pass stands for (`sambl check run --no-reuse`).
+       */
+      no_reuse?: boolean;
+      /**
        * Where the commands run, when the workspace has a check host.
        */
       place?: CheckWhere;
@@ -1142,6 +1314,11 @@ export type Command =
       [k: string]: unknown;
     }
   | {
+      kind: "usage";
+      window?: string | null;
+      [k: string]: unknown;
+    }
+  | {
       /**
        * Agent id; `None` = the user.
        */
@@ -1152,6 +1329,10 @@ export type Command =
     }
   | {
       check_id: string;
+      /**
+       * A Verify plan check: run every command, none skipped for an unchanged repo, until a full run passes.
+       */
+      full?: boolean;
       kind: "check-rerun";
       [k: string]: unknown;
     }
@@ -1188,6 +1369,10 @@ export type ClaudePermissionMode = "default";
  * What the final verification of a plan runs.
  */
 export type FinalVerificationMode = "none" | "full-suites" | "full-suites-e2e";
+/**
+ * Whether a Verify plan run after a passing one skips the commands of repos whose tree is what that pass tested (incremental), or runs them all (full). The first verification of a plan is always full.
+ */
+export type FinalVerificationScope = "incremental" | "full";
 /**
  * When the final verification runs. After landing = land first, verify in the background, raise attention and propose a fix stage on failure.
  */
@@ -1383,6 +1568,24 @@ export interface RpcRequest {
   trace_id?: string | null;
   [k: string]: unknown;
 }
+/**
+ * A Claude usage limit an agent hit (its `StopFailure` hook with error `rate_limit`, docs/investigations/2026-12-usage-display.md).
+ */
+export interface UsageLimit {
+  /**
+   * When the daemon recorded the hit, epoch milliseconds (empty in `AgentWaiting`).
+   */
+  at?: string;
+  /**
+   * When the window resets, epoch milliseconds. `None` when unknown: the limit holds until the pane works again.
+   */
+  resets_at?: string | null;
+  /**
+   * Claude Code's window (`rateLimitType`): `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`, `seven_day_overage_included` or `overage`. Empty when unknown.
+   */
+  window?: string;
+  [k: string]: unknown;
+}
 export interface AgentProfile {
   /**
    * Claude Code permission rules this session's user allowed for good ("Always allow" on a permission brief), passed with `--allowedTools` on every resume. This session's own list: never written to the user's Claude settings. A fresh conversation starts empty.
@@ -1393,6 +1596,14 @@ export interface AgentProfile {
    * Executable to launch. Empty asks the daemon for the platform's default shell.
    */
   binary: string;
+  /**
+   * The Claude account this Claude Code session runs under (recorded by the daemon at every fresh launch; a resume keeps it). `None` = the default account, as for every pane of an older journal.
+   */
+  claude_account?: ClaudeAccountRef | null;
+  /**
+   * The transcript (absolute `.jsonl` path in another account's folder) this session was carried over from when the pane moved to `claude_account` (`PaneAccountMoved`). While the session has no transcript of its own yet, a resume forks this one again (`--session-id <native_session> --fork-session --resume <path>`); the old file is only read. A fresh launch clears it.
+   */
+  claude_fork_from?: string | null;
   name: string;
   /**
    * Optional durable native-agent session reference. Only a supported, validated provider/version may be passed to an official resume flag.
@@ -1410,6 +1621,17 @@ export interface AgentProfile {
    * Claude Code `--dangerously-skip-permissions` for an ad-hoc spawn. `None` follows the plan, then the global setting. The daemon records the resolved value on Claude panes so a resume keeps its launch flags.
    */
   skip_permissions?: boolean | null;
+  [k: string]: unknown;
+}
+/**
+ * The Claude account a pane's session (`AgentProfile::claude_account`) or a cloud attempt (`CloudAttempt::claude_account`) runs under, recorded at launch: the folder stays even if the registry entry is edited or removed, so the session's transcripts are found where they were written.
+ */
+export interface ClaudeAccountRef {
+  /**
+   * The exact `CLAUDE_CONFIG_DIR` string; `None` = the default account.
+   */
+  config_dir?: string | null;
+  id: string;
   [k: string]: unknown;
 }
 /**
@@ -1482,6 +1704,7 @@ export interface TestBudgets {
  */
 export interface FinalVerification {
   mode?: FinalVerificationMode | null;
+  scope?: FinalVerificationScope | null;
   when?: FinalVerificationWhen | null;
   [k: string]: unknown;
 }
@@ -1515,6 +1738,10 @@ export interface PlanSettings {
    */
   auto_accept_stages?: boolean | null;
   /**
+   * The Claude account (`ClaudeAccount::id`) this plan's fresh Claude Code sessions start under. `None` = inherit: the parent plan's, else `WorkspaceSettings::claude_account`, else `GlobalSettings::claude_default_account`, else the default account (docs/investigations/2026-12-multi-account.md, "Account choice").
+   */
+  claude_account?: string | null;
+  /**
    * Plan-level override of `GlobalSettings::claude_permission_mode`: the plan's Claude Code panes (orchestrator and workers) start with `--permission-mode <mode>` unless they skip permissions. `None` follows the global setting. The Autonomy slider's Ask first and Ask on changes stops write `default`.
    */
   claude_permission_mode?: ClaudePermissionMode | null;
@@ -1522,6 +1749,10 @@ export interface PlanSettings {
    * Plan-level override of `GlobalSettings::claude_skip_permissions`. `None` follows the global setting. Claude Code only.
    */
   claude_skip_permissions?: boolean | null;
+  /**
+   * "Stay on this account": the plan's work is never moved to another Claude account by itself, not even at a limit. Off by default.
+   */
+  claude_stay_on_account?: boolean;
   /**
    * Plan override of `GlobalSettings::dispatch_memory_reserve_mb` (0 = this plan's workers start whatever memory is free).
    */
@@ -1554,13 +1785,17 @@ export interface PlanSettings {
   [k: string]: unknown;
 }
 /**
- * Daemon-wide preferences; plans may override individual values. `SettingsSet` replaces the whole record, so clients send every field (but `check_host`, which only `SetCheckHost` changes).
+ * Daemon-wide preferences; plans may override individual values. `SettingsSet` replaces the whole record, so clients send every field (but `check_host`, which only `SetCheckHost` changes, and `claude_accounts`, which it keeps too).
  */
 export interface GlobalSettings {
   /**
    * Which agent panes wake on their own after a daemon restart or crash. Plans may override it.
    */
   after_restart?: AfterRestart & string;
+  /**
+   * Free commit, in MiB, above the daemon floor that heavy work (builds, test runners, node, every check and setup command) leaves to the agents: heavy work stops growing at `commit_floor_mb` plus this. `None` = [`DEFAULT_AGENT_COMMIT_RESERVE_MB`] plus [`AGENT_COMMIT_RESERVE_PER_PANE_MB`] per live pane, at most [`MAX_AUTO_AGENT_COMMIT_RESERVE_MB`] and a sixteenth of the commit limit; 0 = heavy work may use commit down to the daemon floor.
+   */
+  agent_commit_reserve_mb?: number | null;
   /**
    * Idle minutes after which a live agent pane of an archived plan (one woken on demand) sleeps again. 0 = never.
    */
@@ -1598,6 +1833,22 @@ export interface GlobalSettings {
    */
   check_host?: CheckHost | null;
   /**
+   * Memory, in MiB, a check command or setup command run on this PC is expected to need: it waits in its queue ("waiting: memory, ...") until the free commit above the heavy floor covers it. `None` = from history: the most the same command (same workspace) committed in its last 5 runs, times 1.25, at least 256 MiB and at most its memory cap; with no history [`DEFAULT_CHECK_MEMORY_ESTIMATE_MB`] ([`DEFAULT_FINAL_CHECK_MEMORY_ESTIMATE_MB`] for a final verification). 0 = checks and setup commands never wait for memory. Windows only (docs/daemon-ops.md, "Heavy jobs and memory-aware dispatch").
+   */
+  check_memory_estimate_mb?: number | null;
+  /**
+   * Minutes the first check of this PC's heavy-job queue may wait for memory while later checks that fit pass it (backfill: each needs a free slot and the heavy floor plus its own expected peak free). After that it holds a reserve: no new check passes it until it starts, and the ones running end as they would. `None` = [`DEFAULT_CHECK_RESERVE_MINUTES`]; 0 = no check ever passes one that waits for memory (first come, first served). Windows only (docs/daemon-ops.md, "Backfill and the reserve").
+   */
+  check_reserve_minutes?: number | null;
+  /**
+   * The Claude accounts Claude Code panes may run under, each its own config folder (docs/investigations/2026-12-multi-account.md, "Account registry"). Empty = the default account alone ([`Self::claude_account_registry`]). `SettingsSet` keeps it.
+   */
+  claude_accounts?: ClaudeAccount[];
+  /**
+   * The Claude account (`ClaudeAccount::id`) fresh Claude Code sessions start under when neither their plan nor their workspace picks one. `None` = the default account (`main`).
+   */
+  claude_default_account?: string | null;
+  /**
    * Minutes a Claude Code permission prompt waits for its brief's answer before it falls back to Claude Code's own prompt in the terminal. 0 = permission prompts make no brief. Changes affect sessions launched or resumed after them.
    */
   claude_permission_minutes?: number;
@@ -1610,12 +1861,28 @@ export interface GlobalSettings {
    */
   claude_skip_permissions?: boolean;
   /**
+   * Percent of an account's 5-hour window at which Claude Code work switches to another account with room (docs/investigations/ 2026-12-multi-account.md, "Switching"): new starts go elsewhere and its panes move with their conversations. `None` = [`DEFAULT_CLAUDE_SWITCH_AT_PCT`]. Separate from the usage-near-limit warning items.
+   */
+  claude_switch_at_five_hour_pct?: number | null;
+  /**
+   * The same for the weekly window. `None` = [`DEFAULT_CLAUDE_SWITCH_AT_PCT`].
+   */
+  claude_switch_at_seven_day_pct?: number | null;
+  /**
+   * Give Claude Code panes Sambl's usage statusLine (docs/daemon-ops.md, "Claude usage"): it writes the account's 5-hour and weekly limit % for `sambl usage`, with bash builtins only, and prints nothing. A pane whose user or project settings define their own `statusLine` never gets it. Workspaces may override it. Changes affect sessions launched or resumed after them.
+   */
+  claude_usage_status_line?: boolean;
+  /**
    * Stages that may run their worker as a Claude Code cloud session (docs/adr/009-cloud-workers.md). Off by default; workspaces may override `enabled` (`WorkspaceSettings::cloud_workers`).
    */
   cloud_workers?: CloudWorkers;
+  /**
+   * Free commit, in MiB, that agent CLIs, their shells and the `sambl` CLI never take: the memory budget leaves it to the daemon and the rest of the machine (the daemon floor). `None` = [`DEFAULT_COMMIT_FLOOR_MB`], at most a sixteenth of the commit limit; 0 = no floor, the budget is only its cap. Windows only (docs/daemon-ops.md, "Pane memory limit").
+   */
+  commit_floor_mb?: number | null;
   default_cli?: AgentCli & string;
   /**
-   * Memory kept free when a worker starts, in MiB: a stage stays queued ("memory, X free, Y needed") while the free commit, or the room left in `memory_budget_mb`, is below this plus a worker's estimate (`worker_memory_estimate_mb`), or the available RAM below half of this, and starts by itself once there is room. `None` = [`DEFAULT_DISPATCH_MEMORY_RESERVE_MB`]; 0 = start workers whatever memory is free. Plans may override it.
+   * Memory kept free when a worker starts, in MiB: a stage stays queued ("memory, X free, Y needed") while the free commit, or the room left in `memory_budget_mb`, is below this (at least the heavy floor, `commit_floor_mb` plus `agent_commit_reserve_mb`) plus a worker's estimate (`worker_memory_estimate_mb`), or the available RAM below half of that floor, and starts by itself once there is room. `None` = [`DEFAULT_DISPATCH_MEMORY_RESERVE_MB`]; 0 = start workers whatever memory is free. Plans may override it.
    */
   dispatch_memory_reserve_mb?: number | null;
   /**
@@ -1631,6 +1898,10 @@ export interface GlobalSettings {
    */
   memory_limit_mb?: number | null;
   /**
+   * Minutes heavy work (a check, a setup command or a worker's start) may wait for memory without a break before the daemon raises one `memory-wait` brief for the user: what waits, what uses memory, "Sleep idle panes now" or "Keep waiting". `None` = [`DEFAULT_MEMORY_WAIT_BRIEF_MINUTES`]; 0 = never brief, work just waits.
+   */
+  memory_wait_brief_minutes?: number | null;
+  /**
    * Desktop notifications the UI shows: agents' turn ends, briefs, and quiet hours (phone push reads the same record).
    */
   notifications?: NotificationSettings;
@@ -1639,9 +1910,25 @@ export interface GlobalSettings {
    */
   orchestrator_idle_sleep_minutes?: number;
   /**
+   * Free space, in MiB, the memory gates leave on the page file's volume when they count the commit a system-managed (or custom, below its maximum) page file can still add: checks, worker starts and the pane budget count that growth on top of the free commit now, never into the last this-much of the disk. `None` = [`DEFAULT_PAGEFILE_DISK_MARGIN_MB`]. Windows only (docs/daemon-ops.md, "Page file growth").
+   */
+  pagefile_disk_margin_mb?: number | null;
+  /**
    * Global layer of the testing chain; unset values follow [`BUILT_IN_TESTING`].
    */
   testing?: TestingSettings;
+  /**
+   * Leaked Windows kernel tokens (the `Toke` pool tag, read every 5 minutes of awake time) past which the daemon raises one "reboot soon" brief for the user, again only after another [`TOKEN_LEAK_WARN_STEP`] or once a restart of Windows freed them. `None` = [`DEFAULT_TOKEN_LEAK_WARN_TOKENS`]; 0 = never warn. Windows only (docs/daemon-ops.md, "Kernel token leak").
+   */
+  token_leak_warn_tokens?: number | null;
+  /**
+   * The warm Rust build's cache folder. `None` = `sambl-warm-build/<instance>` under the daemon's worktree root.
+   */
+  warm_build_dir?: string | null;
+  /**
+   * Warm Rust build of checks run on this PC: their commands get sccache as `RUSTC_WRAPPER` with one cache of at most this many MiB for every checkout, so a fresh checkout takes the compiled crates.io dependencies from it instead of compiling them again. Only while sccache is found (the daemon's PATH, then `~/.cargo/bin`) and the daemon has no `RUSTC_WRAPPER` of its own. `None` = [`DEFAULT_WARM_BUILD_MB`]; 0 = off (the cache folder goes once no check runs). docs/daemon-ops.md, "Warm Rust build".
+   */
+  warm_build_mb?: number | null;
   /**
    * Memory one starting worker is expected to need, in MiB, for `dispatch_memory_reserve_mb`. `None` = [`DEFAULT_WORKER_MEMORY_ESTIMATE_MB`], at most a worker's memory cap.
    */
@@ -1681,10 +1968,6 @@ export interface CheckHost {
    */
   fallback?: CheckHostFallback;
   /**
-   * The pinned host key, one known_hosts key ("ssh-ed25519 AAAA..."). `None` = not pinned yet: nothing runs remotely.
-   */
-  host_key?: string | null;
-  /**
    * Private key file; `None` = the key Sambl generated for this host (`CheckHostKey`). A path only, never key material.
    */
   identity_file?: string | null;
@@ -1723,6 +2006,37 @@ export interface PowerSettings {
    */
   power_on?: PowerOn & string;
   provider: PowerProvider;
+  [k: string]: unknown;
+}
+/**
+ * A Claude account Sambl may run Claude Code panes under: one Claude config folder with its own login. Sambl never reads the login itself.
+ */
+export interface ClaudeAccount {
+  /**
+   * Epoch milliseconds it was added; empty for the synthesised default.
+   */
+  added_at?: string;
+  /**
+   * Cloud sessions may start on it: the user ran `/web-setup` (or connected GitHub on claude.ai/code) on this account (docs/investigations/2026-12-multi-account.md, section 4). `None` = the default: ready for the default account (cloud sessions ran there before accounts), not for the others ([`Self::is_cloud_ready`]).
+   */
+  cloud_ready?: boolean | null;
+  /**
+   * The folder passed as `CLAUDE_CONFIG_DIR`, always this exact string. `None` = the default account: run without the variable.
+   */
+  config_dir?: string | null;
+  /**
+   * Added and not ready yet: the daemon enables it once its folder is onboarded and signed in, unless it is a duplicate of another account (`ClaudeAccountAdd`). Disabling it clears this.
+   */
+  enable_when_ready?: boolean;
+  enabled?: boolean;
+  /**
+   * Short stable slug (`main`, `work`), never reused.
+   */
+  id: string;
+  /**
+   * The user's name for it.
+   */
+  label?: string;
   [k: string]: unknown;
 }
 /**

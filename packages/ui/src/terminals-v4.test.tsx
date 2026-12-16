@@ -230,7 +230,7 @@ describe('daemon health popover', () => {
       conn: 'live', connReason: null, reconnecting: false, checks: [],
       previousPanes: { restarted_at: String(Date.now() - 27 * 60_000), awake: [], asleep: [] },
       memoryLimits: { total_ram: 16 * 2 ** 30, commit_limit: 24 * 2 ** 30, budget: 12 * 2 ** 30, pane_limit: 8 * 2 ** 30, worker_limit: 4 * 2 ** 30, default_budget: 0, default_pane_limit: 0, default_worker_limit: 0 },
-      globalSettings: { ...usePool.getState().globalSettings, check_host: { destination: 'sambl@51.15.1.2', base_dir: '/srv/sambl', enabled: true, host_key: 'ssh-ed25519 AAAA' } },
+      globalSettings: { ...usePool.getState().globalSettings, check_host: null },
     });
     act(() => root.render(<DaemonHealth />));
     const button = host.querySelector<HTMLButtonElement>('.sb-daemon')!;
@@ -245,7 +245,7 @@ describe('daemon health popover', () => {
     expect(row('uptime')).toMatch(/^27m · since \d/);
     expect(row('memory')).toBe('16.0 GiB RAM · 24.0 GiB commit');
     expect(row('caps')).toBe('8.0 GiB pane · 4.0 GiB worker · 12.0 GiB all');
-    expect(row('check-host')).toBe('sambl@51.15.1.2 · on · 0 running');
+    expect(row('check-host')).toBe('none · checks run on this PC');
     act(() => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
     expect(host.querySelector('.hpop')).toBeNull();
   });

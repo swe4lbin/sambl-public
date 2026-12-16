@@ -160,3 +160,10 @@
 .sfoot.conn-live::before { background: var(--run); }
 .sfoot.conn-demo::before, .sfoot.conn-offline.reconnecting::before { background: var(--want); }
 .sfoot.conn-offline::before, .sfoot.conn-boot::before { background: var(--bad); }
+
+/* Kept plans (run-set-kept): a small pin after the title, and the row's Keep toggle. */
+.pin-mark { flex: none; display: inline-grid; place-items: center; color: var(--faint); }
+.pin-mark .icon { width: 11px; height: 11px; }
+.plan-keep.on { color: var(--text-2); }
+/* The last user contact, muted ("talked 3d ago"); the kind is in its tooltip. */
+.contact-hint { flex: none; color: var(--faint); font-size: var(--text-xs); white-space: nowrap; }

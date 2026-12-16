@@ -1,10 +1,12 @@
 import { create } from 'zustand';
 import { PanePoolCore } from './pool-core';
 import { moveStage, removeStage, acceptStage, type Stage } from './pipeline-model';
-import type { MemoryLimits, PreviousPanes, RunsOn } from './wire/snapshot';
+import type { ClaudeAccountStatus, MemoryLimits, PreviousPanes, RunsOn, UsageSnapshot, UserContact } from './wire/snapshot';
+import { demoClaudeAccounts, type ClaudeAccountEdit, type NewClaudeAccount } from './claude-accounts-model';
+import type { UsageReport } from './wire/usage_report';
+import { DEMO_ACCOUNTS, demoUsage, demoUsageCase, demoUsageReport } from './demo-usage';
+import { clockTime } from './usage-model';
 import type { AgentCli, AttentionItem as WireAttention, Brief, BriefAnswer, Check as WireCheck, Agent as WireAgent, GlobalSettings, TestingSettings, PlanSlider, PlanSliderDefaults, KnowledgeEntry, KnowledgeProposal, KnowledgeReview, KnowledgeScope, KnowledgeSection, RiskyPath, TestCommands, OrchestrationMessage as WireMessage, Pane as WirePane, PaneSleep as WirePaneSleep, PaneTrustAccepted as WirePaneTrustAccepted, Run as WireRun, Stage as WireStage, StageAttempt as WireAttempt, Workspace as WireWorkspace, WorkspaceSettings as WireWorkspaceSettings, RepoBase, RepoSetup, SnapshotOmitted, CheckHost, WorkspaceCheckHost, WorkspaceCloudWorkers } from './wire/snapshot';
-import type { CheckHostProbe } from './wire/check_host_probe';
-import type { CheckHostKey } from './wire/check_host_key';
 import type { CheckHostPower } from './wire/check_host_power';
 import { daemonBase, fetchSnapshot, isDemo, openStream, postCmd } from './daemon';
 import { isRemoteUi, useDevice } from './remote';
@@ -27,6 +29,7 @@ import type { RepoRelease, Role } from './wire/snapshot';
 import type { RoleStateHistory } from './wire/role_state_history';
 import type { ProdShow } from './wire/prod_show';
 import type { ProdLog } from './wire/prod_log';
+import type { ArchiveSuggestion, ArchiveSuggestions } from './wire/archive_suggestions';
 import { KNOWLEDGE_BODY_MAX, KNOWLEDGE_TITLE_MAX, TEST_COMMANDS_TITLE, charCount, compactCommands, draftProblem, isPending, normalizeGlob } from './knowledge-model';
 import type { TestLevel } from './testing-model';
 import { applyStop } from './slider-model';
@@ -49,6 +52,8 @@ export interface SessionLaunchOptions {
   separate?: boolean;
   /** Claude Code only: launch with skip-permissions; left out, the daemon follows Settings. */
   skipPermissions?: boolean;
+  /** Claude Code only: the Claude account its panes start on; left out, the workspace's. */
+  claudeAccount?: string | null;
 }
 /** A session land or discard in flight. */
 export type SessionAction = 'land' | 'discard' | 'promote';
@@ -61,6 +66,8 @@ export type PaneLifecycle = 'live' | 'stopped' | 'sleeping' | 'unknown';
 /** The control a pause or resume came from; its error shows beside that control. */
 export type PauseSource = 'plan' | 'home' | 'sidebar' | 'palette';
 export interface PauseError { message: string; source: PauseSource; paused: boolean }
+/** One plan's result in a batch archive (`runs-set-archived`): refused says why. */
+export interface PlanArchiveResult { run_id: string; refused?: string | null }
 /** A `run-edit`: omitted fields stay unchanged; parent "" makes the plan top-level; waits [] clears them. */
 export interface PlanEdit { title?: string; parent?: string; waits?: { run_id: string; until: 'done' | 'landed' }[] }
 /** Fields a resolver changes while accepting a knowledge proposal ("edit & accept"); omitted fields keep the proposal's. */
@@ -107,6 +114,14 @@ export interface PaneTelemetry {
   trustAccepted?: WirePaneTrustAccepted;
   /** Claude Code launched with `--dangerously-skip-permissions`. */
   skipPermissions?: boolean;
+  /** The Claude account its session runs under (its restart profile), by id; unset on older panes = the default one. */
+  claudeAccount?: string;
+  /** The account a move of its conversation waits to go to (end of its turn, or its wake), by id (`Pane.account_move`). */
+  accountMove?: string;
+  /** Set when that move was the daemon's, because the pane's account is at its limit or switch threshold. */
+  accountMoveAuto?: boolean;
+  /** Why that move waits although the pane could move (its account is not set up or at its limit now). */
+  accountMoveWaits?: string;
   /** The agent CLI the pane launches, from its restart profile. */
   agentCli?: AgentCli;
   /** The PTY's size as the daemon last recorded it (launch or resize); viewers that never resize render at it. */
@@ -213,6 +228,10 @@ export interface PoolState {
   memoryLimits: MemoryLimits | null;
   /** The panes awake when the daemon last stopped (`previous_panes`); null before the first restart that recorded them, and from older daemons. */
   previousPanes: PreviousPanes | null;
+  /** Claude usage per account (the snapshot's slim `usage`); null before the first reading, and from older daemons. */
+  usage: UsageSnapshot | null;
+  /** The registered Claude accounts and their state (the snapshot's `claude_accounts`); empty from older daemons. */
+  claudeAccounts: ClaudeAccountStatus[];
   settingsOpen: boolean;
   /** Plan settings side panel in the Plan view, for the selected plan. */
   planSettingsOpen: boolean;
@@ -355,6 +374,12 @@ export interface PoolState {
   archivePlanError: string | null;
   /** Plans with an archive or restore in flight (several may be). */
   archivingPlanIds: string[];
+  /** Plans with a keep pin change in flight. */
+  keepPending: Record<string, boolean>;
+  /** A refused keep pin change: the plan and why. */
+  keepError: { runId: string; message: string } | null;
+  /** Plans worth archiving (`plan-archive-suggestions`); null until asked. Only a list: nothing archives without a click. */
+  archiveSuggestions: ArchiveSuggestion[] | null;
   /** Failed pause/resume per plan, with the control that asked. */
   pauseErrors: Record<string, PauseError>;
   /** Plans with a pause or resume in flight. */
@@ -376,6 +401,8 @@ ${repo}`. */
   workspaceBases: Record<string, RepoBase[]>;
   /** Workspace overrides of `auto_accept_claude_trust` (`workspace_settings`), keyed like `workspaceKey`; absent = follow Settings. */
   workspaceClaudeTrust: Record<string, boolean>;
+  /** Workspace choice of Claude account (`workspace_settings`), keyed like `workspaceKey`; absent = the global default. */
+  workspaceClaudeAccount: Record<string, string>;
   /** Worktree setup command per repo (`workspace_settings`), keyed like `workspaceKey`. */
   workspaceSetups: Record<string, RepoSetup[]>;
   /** The workspace layer of the testing chain (`workspace_settings`), keyed like `workspaceKey`; absent = unset. */
@@ -426,7 +453,7 @@ ${repo}`. */
   /** boot: demo seed behind `?demo=1`, else live connect with reconcile */
   connect: () => () => void;
   /** `force` takes a snapshot whose cursor is behind the last one: a reconnect to a restarted daemon. */
-  applySnapshot: (snap: { stages: WireStage[]; panes: WirePane[]; attention: WireAttention[]; briefs?: Brief[]; runs: WireRun[]; workspaces?: WireWorkspace[]; workspace_settings?: WireWorkspaceSettings[]; knowledge?: KnowledgeEntry[]; knowledge_proposals?: KnowledgeProposal[]; knowledge_reviews?: KnowledgeReview[]; checks?: WireCheck[]; attempts: WireAttempt[]; agents: WireAgent[]; messages: WireMessage[]; artifacts: { run_id: string }[]; cursor: number; settings?: GlobalSettings; omitted?: SnapshotOmitted | null; memory?: MemoryLimits | null; previous_panes?: PreviousPanes | null; roles?: Role[]; releases?: RepoRelease[] }, options?: { force?: boolean }) => void;
+  applySnapshot: (snap: { stages: WireStage[]; panes: WirePane[]; attention: WireAttention[]; briefs?: Brief[]; runs: WireRun[]; workspaces?: WireWorkspace[]; workspace_settings?: WireWorkspaceSettings[]; knowledge?: KnowledgeEntry[]; knowledge_proposals?: KnowledgeProposal[]; knowledge_reviews?: KnowledgeReview[]; checks?: WireCheck[]; attempts: WireAttempt[]; agents: WireAgent[]; messages: WireMessage[]; artifacts: { run_id: string }[]; cursor: number; settings?: GlobalSettings; omitted?: SnapshotOmitted | null; memory?: MemoryLimits | null; previous_panes?: PreviousPanes | null; usage?: UsageSnapshot | null; claude_accounts?: ClaudeAccountStatus[]; roles?: Role[]; releases?: RepoRelease[] }, options?: { force?: boolean }) => void;
   /** Load the full message history (and archived details) while the Messages tab is open. */
   loadFullHistory: () => void;
   /** The Messages tab closed: back to the recent snapshot. */
@@ -498,8 +525,17 @@ ${repo}`. */
   cloudStartRetry: (attemptId: string) => Promise<string | null>;
   /** Archive or restore a plan; others may be in flight meanwhile. */
   archivePlan: (planId?: string, archived?: boolean) => void;
-  /** Archive several plans, one after the other (the Overview's Tidy up); single archives go on meanwhile. */
-  archivePlans: (planIds: string[]) => Promise<void>;
+  /**
+   * Archive several plans in one batch request (`runs-set-archived`: the
+   * Overview's Tidy up, Archive all); single archives go on meanwhile.
+   * Resolves each plan's result (refused: why), or null when the request
+   * failed (archivePlanError says why).
+   */
+  archivePlans: (planIds: string[]) => Promise<PlanArchiveResult[] | null>;
+  /** Pin a plan to keep it, or take the pin off (`run-set-kept`). Resolves null once accepted, else the refusal (also in keepError). */
+  setPlanKept: (runId: string, kept: boolean) => Promise<string | null>;
+  /** Ask the daemon which plans are worth archiving (`plan-archive-suggestions`) into archiveSuggestions. */
+  loadArchiveSuggestions: () => Promise<void>;
   /** Pause a plan: nothing new starts. `stopWorkers` also stops its running workers (their steps go back to queued). */
   pausePlan: (runId: string, options?: { stopWorkers?: boolean; source?: PauseSource }) => void;
   resumePlan: (runId: string, options?: { source?: PauseSource }) => void;
@@ -595,6 +631,8 @@ ${repo}`. */
   setWorkspaceBaseBranch: (workspaceId: string, repo: string, branch: string, createLocal?: boolean) => Promise<string | null>;
   /** Workspace choice for answering Claude Code's folder trust prompt (`workspace-set-claude-trust`); null follows Settings. Resolves null once accepted, else the refusal. */
   setWorkspaceClaudeTrust: (workspaceId: string, autoAccept: boolean | null) => Promise<string | null>;
+  /** Workspace Claude account (`workspace-set-claude-account`); null follows the global default. Resolves null once accepted, else the refusal. */
+  setWorkspaceClaudeAccount: (workspaceId: string, account: string | null) => Promise<string | null>;
   /** Replace the workspace layer of the testing chain (`workspace-set-testing`); resolves to a refusal or null. */
   setWorkspaceTesting: (workspaceId: string, testing: TestingSettings) => Promise<string | null>;
   /** Where a new plan's sliders start in the workspace (`workspace-set-plan-slider-defaults`); resolves to a refusal or null. */
@@ -603,6 +641,12 @@ ${repo}`. */
   setWorkspaceSetupCommand: (workspaceId: string, repo: string, command: string, timeoutSecs: number | null) => Promise<string | null>;
   /** Set or (with null) remove the machine's remote check host (`set-check-host`). Resolves null once accepted, else the refusal. */
   setCheckHost: (host: CheckHost | null) => Promise<string | null>;
+  /** Register a Claude account (`claude-account-add`): its folder, the copy of Main's settings, a login brief. Resolves null once accepted, else the refusal. */
+  addClaudeAccount: (account: NewClaudeAccount) => Promise<string | null>;
+  /** Rename a Claude account or turn it on or off (`claude-account-edit`). Resolves null once accepted, else the refusal. */
+  editClaudeAccount: (accountId: string, edit: ClaudeAccountEdit) => Promise<string | null>;
+  /** Open a Claude account's setup terminal (`claude-account-setup`), in the selected plan. Resolves null once accepted, else the refusal. */
+  openClaudeAccountSetup: (accountId: string) => Promise<string | null>;
   /** Set or (with null) remove a workspace's override of the check host (`workspace-set-check-host`). Resolves null once accepted, else the refusal. */
   setWorkspaceCheckHost: (workspaceId: string, own: WorkspaceCheckHost | null) => Promise<string | null>;
   /** A workspace's cloud workers on, off or (null) following Settings (`workspace-set-cloud-workers`). Resolves null once accepted, else the refusal. */
@@ -611,10 +655,8 @@ ${repo}`. */
   setWorkspaceCloudDenyPaths: (workspaceId: string, denyPaths: string[]) => Promise<string | null>;
   /** Ask the push approval brief again after a "Not now" (`cloud-push-ask-again`). Resolves null once accepted, else the refusal. */
   cloudPushAskAgain: (workspaceId: string) => Promise<string | null>;
-  /** Probe the check host now (`check-host-test`); with a fingerprint, pin the key the host offers when it has that one. Rejects with the refusal. */
-  testCheckHost: (pinFingerprint?: string) => Promise<CheckHostProbe>;
-  /** The check host's login key (`check-host-key`); `generate` makes Sambl's own key when there is none. Rejects with the refusal. */
-  checkHostKey: (generate?: boolean) => Promise<CheckHostKey>;
+  /** Fetch the snapshot again now (after a command whose effect the stream may bring late). */
+  reloadSnapshot: () => void;
   /** The check host's power (`check-host-power`): its state, or power it on or off now. Rejects with the refusal. */
   checkHostPower: (action?: 'status' | 'on' | 'off') => Promise<CheckHostPower>;
   /** Open (or with null, close) an item's detail panel under the strip, leaving Home for its plan. */
@@ -684,8 +726,10 @@ ${repo}`. */
   sleepPane: (paneId: string) => void;
   /** Resume a sleeping pane's conversation (`pane-wake`); `fresh` starts a new one when there is none to resume. */
   wakePane: (paneId: string, fresh?: boolean) => void;
+  /** Move a Claude pane's conversation to another account (`pane-move-account`): now when idle, else at its turn end or wake; its own account calls a waiting move off. */
+  moveAccount: (paneId: string, accountId: string) => void;
   /** Sleep and wake commands in flight, by pane. */
-  panePending: Record<string, 'sleep' | 'wake'>;
+  panePending: Record<string, 'sleep' | 'wake' | 'move'>;
   /** Refused sleep and wake commands, by pane. */
   paneSleepErrors: Record<string, string>;
   /** tile ⤢ : fullscreen one terminal, sidebar stays */
@@ -808,7 +852,7 @@ function sameNames(a: Record<string, string>, b: Record<string, string>): boolea
 const DEMO_CHECK_HOST_WORKSPACE = 'root:c:/demo/repo-a';
 const DEMO_CHECK_HOST: CheckHost = {
   destination: 'sambl@51.15.1.2', base_dir: '/srv/sambl', slots: 2,
-  host_key: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl', enabled: true,
+  enabled: true,
   power: { provider: { kind: 'scaleway', zone: 'nl-ams-1', server_id: '11111111-2222-3333-4444-555555555555' }, power_on: 'auto', idle_minutes: 30 },
 };
 const DEMO_WORKSPACE_CHECK_HOST: WorkspaceCheckHost = { enabled: true, local_commands: ['node scripts/verify-*-e2e.mjs'] };
@@ -877,6 +921,27 @@ function demoAgo(seconds: number): string {
   return new Date(Date.now() - seconds * 1000).toISOString();
 }
 
+/** Demo: a user contact `seconds` ago. */
+function demoContact(seconds: number, kind: UserContact['kind'], backfilled = false): UserContact {
+  return { at: String(Date.now() - seconds * 1000), kind, ...(backfilled ? { backfilled: true } : {}) };
+}
+
+/** Demo: the daemon's archive suggestions: landed plans that are neither archived nor kept, oldest contact first. */
+function demoArchiveSuggestions(runs: readonly RunSummary[], now: number): ArchiveSuggestion[] {
+  const DAY = 86_400_000;
+  return runs
+    .filter((run) => !run.archived && !run.kept && run.branches?.some((branch) => branch.landed))
+    .map((run) => {
+      const landed = Math.max(...run.branches!.flatMap((branch) => branch.landed ? [Number(branch.landed.at)] : []));
+      return {
+        run_id: run.id, title: run.title, root: run.root ?? '', workspace_id: workspaceKey(run.root, run.id), after_days: 7,
+        landed_at: String(landed), released: { state: 'released' as const, at: String(Math.min(now, landed + DAY / 2)) },
+        last_user_contact: run.lastUserContact ?? null, contact_recorded: run.contactRecorded ?? false,
+      };
+    })
+    .sort((a, b) => Number(a.last_user_contact?.at ?? 0) - Number(b.last_user_contact?.at ?? 0));
+}
+
 function demoStagesFor(runId: string): Stage[] {
   return (DEMO_STAGES_BY_RUN[runId] ?? []).map((stage) => ({ ...stage }));
 }
@@ -937,6 +1002,10 @@ const DEMO_SESSION_PREVIEW: LandingPreview = {
 let demoSessionN = 8;
 
 let stageN = 0;
+/** The local reason a step chosen to run here in the app records: a
+ * workspace that runs steps in the cloud by default asks for one. */
+const APP_LOCAL_REASON = 'chosen in the app';
+
 function insertStage(stages: Stage[], kind: string, to: number, title?: string, spec?: string, parallelGroup?: string, runsOn?: RunsOn): Stage[] {
   const s: Stage = {
     id: 'st-new' + ++stageN,
@@ -958,6 +1027,7 @@ function mapStage(s: WireStage): Stage {
     ...(s.test_level_set_by ? { testLevelSetBy: s.test_level_set_by } : {}),
     ...(s.auto_added ? { autoAdded: true } : {}),
     ...(s.runs_on ? { runsOn: s.runs_on } : {}),
+    ...(s.local_reason ? { localReason: s.local_reason } : {}),
   };
 }
 
@@ -1249,9 +1319,15 @@ export const usePool = create<PoolState>((set, get, api) => {
   };
   /** Fire a plan intent at the daemon; the stream reconcile is the truth. */
   /** A pane sleep or wake: pending until the daemon answers, refusals kept by pane. Demo mode flips the pane locally. */
-  const paneCommand = (paneId: string, action: 'sleep' | 'wake', params: unknown) => {
+  const paneCommand = (paneId: string, action: 'sleep' | 'wake' | 'move', params: unknown) => {
     const state = get();
     if (state.panePending[paneId]) return;
+    if (state.conn === 'demo' && action === 'move') {
+      const meta = state.paneMeta[paneId];
+      const accountId = (params as { account_id: string }).account_id;
+      set({ paneMeta: { ...state.paneMeta, [paneId]: { ...meta, kind: meta?.kind ?? 'agent', lifecycle: meta?.lifecycle ?? 'live', claudeAccount: accountId, accountMove: undefined } } });
+      return;
+    }
     if (state.conn === 'demo') {
       const meta = state.paneMeta[paneId];
       set({ paneMeta: { ...state.paneMeta, [paneId]: {
@@ -1593,7 +1669,7 @@ export const usePool = create<PoolState>((set, get, api) => {
     const goBack = () => { if (stillStarting()) set(back); };
     const before = new Set(state.sessions.map((session) => session.id));
     const base = daemonBase();
-    const command = sessionCreateCommand({ root, agentCli, mode, panes, skipPermissions: options.skipPermissions });
+    const command = sessionCreateCommand({ root, agentCli, mode, panes, skipPermissions: options.skipPermissions, claudeAccount: options.claudeAccount });
     const creates = Array.from({ length: sessionCount }, () => postCmd(base, command));
     Promise.all(creates)
       .then(() => refreshSnapshot(base))
@@ -1799,6 +1875,8 @@ export const usePool = create<PoolState>((set, get, api) => {
   globalSettingsError: null,
   memoryLimits: null,
   previousPanes: null,
+  usage: null,
+  claudeAccounts: [],
   settingsOpen: false,
   planSettingsOpen: false,
   stageStatusErrors: {},
@@ -1814,6 +1892,9 @@ export const usePool = create<PoolState>((set, get, api) => {
   paneOutputAt: {},
   archivePlanError: null,
   archivingPlanIds: [],
+  keepPending: {},
+  keepError: null,
+  archiveSuggestions: null,
   pauseErrors: {},
   pausePending: {},
   inflight: {},
@@ -1824,6 +1905,7 @@ export const usePool = create<PoolState>((set, get, api) => {
   baseBranchErrors: {},
   workspaceBases: {},
   workspaceClaudeTrust: {},
+  workspaceClaudeAccount: {},
   workspaceSetups: {},
   workspaceTesting: {},
   workspaceSliderDefaults: {},
@@ -2094,6 +2176,10 @@ export const usePool = create<PoolState>((set, get, api) => {
         sessionId: active?.id ?? previous?.sessionId,
         // Recorded on Claude pane profiles; older panes without it keep what the launch knew.
         skipPermissions: p.restart?.profile.skip_permissions ?? previous?.skipPermissions,
+        claudeAccount: p.restart ? p.restart.profile.claude_account?.id : previous?.claudeAccount,
+        accountMove: p.account_move?.to.id,
+        accountMoveAuto: p.account_move?.auto || undefined,
+        accountMoveWaits: p.account_move?.waits ?? undefined,
         agentCli: p.restart ? agentCliFromBinary(p.restart.profile.binary) : previous?.agentCli,
         size: p.restart ? sameSize(previous?.size, p.restart.cols, p.restart.rows) : previous?.size,
         cwd: p.restart?.cwd || previous?.cwd,
@@ -2219,12 +2305,18 @@ export const usePool = create<PoolState>((set, get, api) => {
         sliderSuggestions: r.slider_suggestions ?? [],
         forkedFrom: r.forked_from ?? null,
         ...(r.ownership && Object.values(r.ownership).some(Boolean) ? { ownership: r.ownership } : {}),
+        // Older daemons send none: not kept, no recorded contact (unknown).
+        ...(r.kept ? { kept: true } : {}),
+        ...(r.last_user_contact ? { lastUserContact: r.last_user_contact } : {}),
+        ...(r.contact_recorded ? { contactRecorded: true } : {}),
         attention: attentionFor(r.id),
         artifacts: artifactsFor(r.id),
       }))),
       globalSettings: reuse(previous.globalSettings, { ...DEFAULT_GLOBAL_SETTINGS, ...snap.settings }),
       memoryLimits: reuse(previous.memoryLimits, snap.memory ?? null),
       previousPanes: reuse(previous.previousPanes, snap.previous_panes ?? null),
+      usage: reuse(previous.usage, snap.usage ?? null),
+      claudeAccounts: share(previous.claudeAccounts, snap.claude_accounts ?? []),
       workspaceBases: reuse(previous.workspaceBases, Object.fromEntries((snap.workspace_settings ?? []).map((settings) => [settings.workspace_id, settings.base_branches ?? []]))),
       // Older daemons send neither; the snapshot lists pending proposals only.
       knowledge: share(previous.knowledge, snap.knowledge ?? []),
@@ -2237,6 +2329,7 @@ export const usePool = create<PoolState>((set, get, api) => {
       roles: share(previous.roles, snap.roles ?? []),
       releases: share(previous.releases, snap.releases ?? []),
       workspaceClaudeTrust: reuse(previous.workspaceClaudeTrust, Object.fromEntries((snap.workspace_settings ?? []).flatMap((settings) => typeof settings.auto_accept_claude_trust === 'boolean' ? [[settings.workspace_id, settings.auto_accept_claude_trust]] : []))),
+      workspaceClaudeAccount: reuse(previous.workspaceClaudeAccount, Object.fromEntries((snap.workspace_settings ?? []).flatMap((settings) => settings.claude_account ? [[settings.workspace_id, settings.claude_account]] : []))),
       workspaceSetups: reuse(previous.workspaceSetups, Object.fromEntries((snap.workspace_settings ?? []).map((settings) => [settings.workspace_id, settings.setup_commands ?? []]))),
       workspaceTesting: reuse(previous.workspaceTesting, Object.fromEntries((snap.workspace_settings ?? []).flatMap((settings) => settings.testing ? [[settings.workspace_id, settings.testing]] : []))),
       // Older daemons send none.
@@ -2328,6 +2421,10 @@ export const usePool = create<PoolState>((set, get, api) => {
         { id: 'memory-limit-att-demo-summary', kind: 'memory-limit', runId: 'run-215', attemptId: 'att-demo-summary', agentId: 'agent-demo-cart',
           label: 'ng test in Cart summary hit the 8 GB memory limit after 9m 47s and was stopped; the worker was told to run a narrower command.' },
         { id: 'messages-waiting-pane-2', kind: 'messages-waiting', label: '2 messages wait for the sleeping orchestrator of Tailwind v4 upgrade (archived): wake the pane, or discard them.' },
+        // Claude usage (demo-usage.ts): the second account near its 5-hour limit, and a worker that hit it.
+        { id: 'usage-near-limit-claude-work', kind: 'usage-near-limit', label: `Claude usage near its limit: session 93% · resets ${clockTime(Date.now() + 47 * 60_000)} (${DEMO_ACCOUNTS[1]})` },
+        { id: 'usage-limit-pane-6', kind: 'usage-limit', runId: 'run-215', agentId: 'agent-demo-cart', paneId: 'pane-6',
+          label: `Claude usage limit hit (session limit) · resets ${clockTime(Date.now() + 47 * 60_000)}` },
         { id: 'daemon-restarted-demo', kind: 'daemon-restarted', exitCode: 1, logPath: 'C:\\Users\\you\\AppData\\Roaming\\sambl\\logs\\sambld.log', label: 'Sambl restarted after the PC slept; 6 panes were open and sleep now, conversations kept.' },
       ],
       briefs: [...demoBriefs(demoAgo), ...demoRoleBriefs(demoAgo)],
@@ -2340,6 +2437,9 @@ export const usePool = create<PoolState>((set, get, api) => {
       orchestratorPaneId: 'pane-1',
       // The restart item's "Wake previous panes (6)": the demo's six plan panes were open before the (demo) restart 27 minutes ago.
       previousPanes: { restarted_at: String(Date.now() - 27 * 60_000), awake: DEMO_PANES.map((p) => p.id), asleep: DEMO_PANES.map((p) => p.id) },
+      // Claude usage: two accounts, the second near its 5-hour limit (`&usage=` picks another case, demo-usage.ts).
+      usage: demoUsage(Date.now(), demoUsageCase()),
+      claudeAccounts: demoClaudeAccounts(),
       orchestratorSpawnPending: false,
       paneOutputAt: { 'pane-1': Date.now(), 'pane-2': Date.now() - 2_000, 'pane-6': Date.now() - 8_000, 'pane-session-7': Date.now() - 4_000 },
       paneMeta: {
@@ -2355,20 +2455,20 @@ export const usePool = create<PoolState>((set, get, api) => {
         'pane-session-8': { kind: 'terminal', historicalKinds: ['terminal'], lifecycle: 'stopped' },
       },
       runs: [
-        { id: 'run-214', title: 'WF Migration · retry', attention: 1, artifacts: 2, root: 'C:\\demo\\repo-a', settings: DEFAULT_PLAN_SETTINGS },
-        { id: 'run-213', title: 'Endpoint sweep', attention: 1, artifacts: 0, root: 'C:\\demo\\repo-a', settings: DEFAULT_PLAN_SETTINGS },
-        { id: 'run-215', title: 'Checkout redesign', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-a', settings: DEFAULT_PLAN_SETTINGS,
+        { id: 'run-214', title: 'WF Migration · retry', attention: 1, artifacts: 2, root: 'C:\\demo\\repo-a', settings: DEFAULT_PLAN_SETTINGS, lastUserContact: demoContact(25 * 60, 'pane_input'), contactRecorded: true },
+        { id: 'run-213', title: 'Endpoint sweep', attention: 1, artifacts: 0, root: 'C:\\demo\\repo-a', settings: DEFAULT_PLAN_SETTINGS, lastUserContact: demoContact(3 * 3600, 'chat'), contactRecorded: true },
+        { id: 'run-215', title: 'Checkout redesign', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-a', settings: DEFAULT_PLAN_SETTINGS, kept: true, lastUserContact: demoContact(2 * 86400, 'brief_answer'), contactRecorded: true,
           sliderSuggestions: [{ slider: 'testing', to: 'careful', by: 'agent-demo-cart-orch', created_at: demoAgo(2 * 60), reason: 'Step "Cart summary" changes `src/billing/totals.ts`, which the workspace marks as a risky path (at least Affected).' }] },
-        { id: 'run-216', title: 'Checkout redesign · Stripe Elements', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-a', settings: DEFAULT_PLAN_SETTINGS,
+        { id: 'run-216', title: 'Checkout redesign · Stripe Elements', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-a', settings: DEFAULT_PLAN_SETTINGS, contactRecorded: true,
           paused: true, pausedAt: demoAgo(20 * 60),
           forkedFrom: { run_id: 'run-215', title: 'Checkout redesign', at: String(Date.now() - 20 * 60_000), done_stages: ['Audit checkout flow', 'Extract price helpers', 'Draft cart layout'] } },
-        { id: 'run-212', title: 'Fix loop', attention: 0, artifacts: 1, root: 'C:\\demo\\repo-b', settings: DEFAULT_PLAN_SETTINGS },
-        { id: 'run-217', title: 'Search index rewrite', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-b', settings: DEFAULT_PLAN_SETTINGS },
-        { id: 'run-218', title: 'Billing CSV export', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-b', settings: DEFAULT_PLAN_SETTINGS,
+        { id: 'run-212', title: 'Fix loop', attention: 0, artifacts: 1, root: 'C:\\demo\\repo-b', settings: DEFAULT_PLAN_SETTINGS, lastUserContact: demoContact(9 * 86400, 'chat', true) },
+        { id: 'run-217', title: 'Search index rewrite', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-b', settings: DEFAULT_PLAN_SETTINGS, lastUserContact: demoContact(86400, 'pane_input'), contactRecorded: true },
+        { id: 'run-218', title: 'Billing CSV export', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-b', settings: DEFAULT_PLAN_SETTINGS, lastUserContact: demoContact(12 * 86400, 'brief_answer', true),
           branches: [{ repo: '', plan_branch: 'sambl/plan/run-218', base_branch: 'main', forked_from: '9c1e2f0a', worktree: 'C:\\demo\\worktrees\\run-218',
             landed: { at: String(Date.now() - 19 * 3_600_000), from: '9c1e2f0a', to: '4b7d3e21' } }] },
         { id: 'run-211', title: 'Tailwind v4 upgrade', attention: 0, artifacts: 0, root: 'C:\\demo\\repo-b', archived: true, settings: DEFAULT_PLAN_SETTINGS },
-        { id: 'run-220', title: 'Acme Admin', attention: 0, artifacts: 0, root: 'C:\\demo\\acme', settings: DEFAULT_PLAN_SETTINGS },
+        { id: 'run-220', title: 'Acme Admin', attention: 0, artifacts: 0, root: 'C:\\demo\\acme', settings: DEFAULT_PLAN_SETTINGS, kept: true, lastUserContact: demoContact(4 * 86400, 'chat'), contactRecorded: true },
         { id: 'run-221', title: 'Admin API', attention: 0, artifacts: 0, root: 'C:\\demo\\acme', parent: 'run-220', settings: DEFAULT_PLAN_SETTINGS },
         { id: 'run-222', title: 'Admin UI', attention: 0, artifacts: 0, root: 'C:\\demo\\acme', parent: 'run-220', waits: [{ run_id: 'run-221', until: 'done' }], settings: DEFAULT_PLAN_SETTINGS },
         { id: 'run-223', title: 'Admin docs', attention: 0, artifacts: 0, root: 'C:\\demo\\acme', parent: 'run-220', settings: DEFAULT_PLAN_SETTINGS },
@@ -2508,29 +2608,79 @@ export const usePool = create<PoolState>((set, get, api) => {
   },
   archivePlans: async (planIds) => {
     if (get().conn === 'demo') {
-      set((s) => ({ runs: s.runs.map((run) => planIds.includes(run.id) ? { ...run, archived: true } : run) }));
-      return;
+      set((s) => ({
+        runs: s.runs.map((run) => planIds.includes(run.id) ? { ...run, archived: true } : run),
+        archiveSuggestions: s.archiveSuggestions?.filter((suggestion) => !planIds.includes(suggestion.run_id)) ?? null,
+      }));
+      return planIds.map((run_id) => ({ run_id }));
     }
     if (get().conn !== 'live') {
       set({ archivePlanError: 'Connect to the daemon to archive or restore plans' });
-      return;
+      return null;
     }
-    // Every chosen plan shows as archiving until its turn is done.
+    // Every chosen plan shows as archiving until the batch is done.
     const ids = planIds.filter((id) => !get().archivingPlanIds.includes(id));
-    if (!ids.length) return;
-    const done = (finished: string[]) => set((s) => ({ archivingPlanIds: s.archivingPlanIds.filter((id) => !finished.includes(id)) }));
+    if (!ids.length) return [];
     set((s) => ({ archivePlanError: null, archivingPlanIds: [...s.archivingPlanIds, ...ids] }));
-    let next = 0;
     try {
-      for (; next < ids.length; next++) {
-        await postCmd(daemonBase(), { kind: 'run-set-archived', run_id: ids[next], archived: true });
-        done([ids[next]]);
-      }
+      const reply = await postCmd(daemonBase(), { kind: 'runs-set-archived', run_ids: ids, archived: true }) as { result?: { plans?: PlanArchiveResult[] } } | undefined;
+      // Each plan asked for is in the answer; one missing from it counts as archived (the request was accepted).
+      const plans = reply?.result?.plans ?? [];
+      return ids.map((id) => plans.find((plan) => plan.run_id === id) ?? { run_id: id });
     } catch (error) {
       set({ archivePlanError: error instanceof Error ? error.message : String(error) });
+      return null;
     } finally {
-      done(ids.slice(next));
+      set((s) => ({ archivingPlanIds: s.archivingPlanIds.filter((id) => !ids.includes(id)) }));
+      // The results do not wait for the rows to update.
+      void refreshSnapshot(daemonBase()).catch(() => {});
+    }
+  },
+  setPlanKept: async (runId, kept) => {
+    if (get().conn === 'demo') {
+      set((s) => ({
+        runs: s.runs.map((run) => run.id === runId ? { ...run, kept } : run),
+        archiveSuggestions: kept ? s.archiveSuggestions?.filter((suggestion) => suggestion.run_id !== runId) ?? null : s.archiveSuggestions,
+      }));
+      return null;
+    }
+    if (get().conn !== 'live') {
+      const message = 'Connect to the daemon to keep plans';
+      set({ keepError: { runId, message } });
+      return message;
+    }
+    if (get().keepPending[runId]) return null;
+    set((s) => ({ keepError: s.keepError?.runId === runId ? null : s.keepError, keepPending: { ...s.keepPending, [runId]: true } }));
+    try {
+      await postCmd(daemonBase(), { kind: 'run-set-kept', run_id: runId, kept });
+      // A kept plan is no longer suggested.
+      if (kept) set((s) => ({ archiveSuggestions: s.archiveSuggestions?.filter((suggestion) => suggestion.run_id !== runId) ?? null }));
       await refreshSnapshot(daemonBase()).catch(() => {});
+      return null;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      set({ keepError: { runId, message } });
+      return message;
+    } finally {
+      set((s) => {
+        const { [runId]: _done, ...keepPending } = s.keepPending;
+        return { keepPending };
+      });
+    }
+  },
+  loadArchiveSuggestions: async () => {
+    const state = get();
+    if (state.conn === 'demo') {
+      set({ archiveSuggestions: demoArchiveSuggestions(state.runs, Date.now()) });
+      return;
+    }
+    if (state.conn !== 'live') return;
+    try {
+      const reply = await postCmd(daemonBase(), { kind: 'plan-archive-suggestions' }) as { result?: ArchiveSuggestions } | undefined;
+      set({ archiveSuggestions: reply?.result?.suggestions ?? [] });
+    } catch {
+      // An older daemon does not know the request: no suggestions.
+      set({ archiveSuggestions: [] });
     }
   },
   pausePlan: (runId, options = {}) => setPaused(runId, true, !!options.stopWorkers, options.source ?? 'plan'),
@@ -3007,6 +3157,23 @@ ${repo}`;
       })
       .catch((error) => (error instanceof Error ? error.message : String(error)));
   },
+  setWorkspaceClaudeAccount: (workspaceId, account) => {
+    if (get().conn === 'demo') {
+      set((s) => {
+        const { [workspaceId]: _was, ...rest } = s.workspaceClaudeAccount;
+        return { workspaceClaudeAccount: account ? { ...rest, [workspaceId]: account } : rest };
+      });
+      return Promise.resolve(null);
+    }
+    if (get().conn !== 'live') return Promise.resolve('Connect to the daemon to change workspace settings.');
+    const base = daemonBase();
+    return postCmd(base, { kind: 'workspace-set-claude-account', workspace_id: workspaceId, account })
+      .then(() => {
+        refreshSnapshot(base).catch(() => {});
+        return null;
+      })
+      .catch((error) => (error instanceof Error ? error.message : String(error)));
+  },
   setWorkspaceClaudeTrust: (workspaceId, autoAccept) => {
     if (get().conn !== 'live') return Promise.resolve('Connect to the daemon to change workspace settings.');
     const base = daemonBase();
@@ -3049,6 +3216,45 @@ ${repo}`;
     if (get().conn !== 'live') return Promise.resolve('Connect to the daemon to change workspace settings.');
     const base = daemonBase();
     return postCmd(base, { kind: 'workspace-set-setup-command', workspace_id: workspaceId, repo, command, timeout_secs: timeoutSecs })
+      .then(() => {
+        refreshSnapshot(base).catch(() => {});
+        return null;
+      })
+      .catch((error) => (error instanceof Error ? error.message : String(error)));
+  },
+  addClaudeAccount: (account) => {
+    if (get().conn === 'demo') {
+      set((s) => ({ claudeAccounts: [...s.claudeAccounts, ...demoClaudeAccounts(account)] }));
+      return Promise.resolve(null);
+    }
+    if (get().conn !== 'live') return Promise.resolve('Connect to the daemon to change settings.');
+    const base = daemonBase();
+    return postCmd(base, { kind: 'claude-account-add', id: account.id || null, label: account.label || null, copy_settings: account.copySettings })
+      .then(() => {
+        refreshSnapshot(base).catch(() => {});
+        return null;
+      })
+      .catch((error) => (error instanceof Error ? error.message : String(error)));
+  },
+  editClaudeAccount: (accountId, edit) => {
+    if (get().conn === 'demo') {
+      set((s) => ({ claudeAccounts: s.claudeAccounts.map((a) => (a.id === accountId ? { ...a, ...(edit.label ? { label: edit.label } : {}), ...(edit.enabled !== undefined ? { enabled: edit.enabled, state: a.state === 'ready' || a.state === 'disabled' ? (edit.enabled ? 'ready' : 'disabled') : a.state } : {}), ...(edit.cloudReady !== undefined ? { cloud_ready: edit.cloudReady } : {}) } : a)) }));
+      return Promise.resolve(null);
+    }
+    if (get().conn !== 'live') return Promise.resolve('Connect to the daemon to change settings.');
+    const base = daemonBase();
+    return postCmd(base, { kind: 'claude-account-edit', account_id: accountId, label: edit.label ?? null, enabled: edit.enabled ?? null, ...(edit.cloudReady !== undefined ? { cloud_ready: edit.cloudReady } : {}) })
+      .then(() => {
+        refreshSnapshot(base).catch(() => {});
+        return null;
+      })
+      .catch((error) => (error instanceof Error ? error.message : String(error)));
+  },
+  openClaudeAccountSetup: (accountId) => {
+    if (get().conn === 'demo') return Promise.resolve(null);
+    if (get().conn !== 'live') return Promise.resolve('Connect to the daemon to open the setup terminal.');
+    const base = daemonBase();
+    return postCmd(base, { kind: 'claude-account-setup', account_id: accountId, run_id: get().runId ?? null })
       .then(() => {
         refreshSnapshot(base).catch(() => {});
         return null;
@@ -3126,22 +3332,9 @@ ${repo}`;
       })
       .catch((error) => (error instanceof Error ? error.message : String(error)));
   },
-  testCheckHost: async (pinFingerprint) => {
-    if (get().conn !== 'live') throw new Error('Connect to the daemon to test the check host.');
-    const base = daemonBase();
-    const response = await postCmd(base, { kind: 'check-host-test', ...(pinFingerprint ? { pin_fingerprint: pinFingerprint } : {}) });
-    const probe = (response as { result?: CheckHostProbe } | null)?.result;
-    if (!probe || typeof probe.ok !== 'boolean') throw new Error('The daemon sent no probe');
-    // A pin changes the settings.
-    if (probe.pinned) refreshSnapshot(base).catch(() => {});
-    return probe;
-  },
-  checkHostKey: async (generate) => {
-    if (get().conn !== 'live') throw new Error('Connect to the daemon to read the login key.');
-    const response = await postCmd(daemonBase(), { kind: 'check-host-key', ...(generate ? { generate: true } : {}) });
-    const key = (response as { result?: CheckHostKey } | null)?.result;
-    if (!key || typeof key.identity_file !== 'string') throw new Error('The daemon sent no key');
-    return key;
+  reloadSnapshot: () => {
+    if (get().conn !== 'live') return;
+    refreshSnapshot(daemonBase()).catch(() => {});
   },
   checkHostPower: async (action = 'status') => {
     if (get().conn === 'demo') return demoCheckHostPower(get().globalSettings.check_host, action);
@@ -3249,7 +3442,7 @@ ${repo}`;
   stageAdd: (kind, title, spec, parallelGroup, runsOn) => {
     const state = get();
     const runId = state.runId;
-    if (runId) addStage({ kind: 'plan-add-stage', run_id: runId, stage_kind: kind, title: title ?? `New ${kind}`, spec: spec ?? '', after: null, parallel_group: parallelGroup || null, ...(runsOn ? { runs_on: runsOn } : {}) });
+    if (runId) addStage({ kind: 'plan-add-stage', run_id: runId, stage_kind: kind, title: title ?? `New ${kind}`, spec: spec ?? '', after: null, parallel_group: parallelGroup || null, ...(runsOn ? { runs_on: runsOn } : {}), ...(runsOn === 'local' ? { local_reason: APP_LOCAL_REASON } : {}) });
     if (state.conn === 'demo') set((s) => ({ stages: insertStage(s.stages, kind, s.stages.length, title, spec, parallelGroup, runsOn) }));
   },
   stageInsert: (kind, to) => {
@@ -3301,6 +3494,7 @@ ${repo}`;
         parallel_group: fields.parallelGroup === undefined ? null : fields.parallelGroup.trim(),
         // Unchanged, it stays out: a step without a choice keeps none.
         ...(fields.runsOn && fields.runsOn !== (stage.runsOn ?? 'local') ? { runs_on: fields.runsOn } : {}),
+        ...(fields.runsOn === 'local' && stage.runsOn === 'cloud' ? { local_reason: APP_LOCAL_REASON } : {}),
       }, { replace: true });
     }
     if (state.conn === 'demo') {
@@ -3362,7 +3556,7 @@ ${repo}`;
     }
     if (state.conn !== 'live') return;
     const base = daemonBase();
-    postCmd(base, { kind: 'plan-edit-stage', run_id: runId, stage_id: id, runs_on: runsOn })
+    postCmd(base, { kind: 'plan-edit-stage', run_id: runId, stage_id: id, runs_on: runsOn, ...(runsOn === 'local' ? { local_reason: APP_LOCAL_REASON } : {}) })
       .then(() => refreshSnapshot(base).catch(() => {}))
       .catch((error) => set((current) => ({
         stageStatusErrors: {
@@ -3400,6 +3594,7 @@ ${repo}`;
   },
   sleepPane: (paneId) => paneCommand(paneId, 'sleep', { kind: 'pane-sleep', pane_id: paneId }),
   wakePane: (paneId, fresh = false) => paneCommand(paneId, 'wake', { kind: 'pane-wake', pane_id: paneId, fresh }),
+  moveAccount: (paneId, accountId) => paneCommand(paneId, 'move', { kind: 'pane-move-account', pane_id: paneId, account_id: accountId }),
   closePane: (paneId) => {
     const state = get();
     if (paneId === state.orchestratorPaneId || state.paneClosing[paneId]) return;
@@ -3777,4 +3972,15 @@ export function useGroupStatus(runId: string): GroupStatusSummary | null {
   const stages = usePool((s) => s.stages);
   const runStages = usePool((s) => s.runStages);
   return groupStatusOf({ runId: selected, stages, runStages }, runs, runId);
+}
+
+/**
+ * The usage breakdown in `window` (`5h`, `7d`, `plan`): the daemon's `usage`
+ * answer (read-only), or the demo's.
+ */
+export async function loadUsageReport(window: string): Promise<UsageReport> {
+  if (usePool.getState().conn === 'demo') return demoUsageReport(Date.now(), window, demoUsageCase());
+  const response = (await postCmd(daemonBase(), { kind: 'usage', window })) as { result?: UsageReport; error?: { message?: string } } | null;
+  if (!response?.result) throw new Error(response?.error?.message ?? 'no usage answer from the daemon');
+  return response.result;
 }

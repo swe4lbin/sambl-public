@@ -39,7 +39,8 @@ export function StepComposer({ id, onClose, onKindDrag, hint }: {
         e.preventDefault();
         if (!title.trim()) return;
         const args = [kind, title.trim(), spec.trim(), parallelGroup.trim() || undefined] as const;
-        if (cloudOn && runsOn === 'cloud') stageAdd(...args, 'cloud');
+        // Local is sent too: a workspace may run new steps in the cloud by default.
+        if (cloudOn) stageAdd(...args, runsOn);
         else stageAdd(...args);
         setTitle('');
         setSpec('');

@@ -120,8 +120,26 @@ pub const TEST_COMMAND_PLACEHOLDERS: [(&str, &str); 3] = [
 
 /// Most commands in one list of a [`TestCommands`].
 pub const TEST_COMMANDS_LIST_MAX: usize = 12;
-/// Longest single command, in characters.
-pub const TEST_COMMAND_MAX: usize = 300;
+/// Longest single command, in characters: the same as a `sambl check run
+/// --commands` command. Not a shell limit: a local check runs it through
+/// cmd.exe (8191 characters), a check host gets it on stdin. Until
+/// 2026-12-05 it was 300, only to keep briefs short; briefs and prompts now
+/// cut a long command for display instead (`shown_command`).
+pub const TEST_COMMAND_MAX: usize = 2000;
+/// Longest command a brief or prompt shows whole; what runs is never cut.
+pub const TEST_COMMAND_SHOWN: usize = 300;
+
+/// `command` as a brief or prompt shows it: whole up to
+/// [`TEST_COMMAND_SHOWN`] characters, else its start and "…"; with its
+/// length in characters when it was cut.
+pub fn shown_command(command: &str) -> (String, Option<usize>) {
+    let length = command.chars().count();
+    if length <= TEST_COMMAND_SHOWN {
+        return (command.to_string(), None);
+    }
+    let start: String = command.chars().take(TEST_COMMAND_SHOWN - 1).collect();
+    (format!("{}…", start.trim_end()), Some(length))
+}
 
 impl TestCommands {
     pub fn is_empty(&self) -> bool {
@@ -184,9 +202,10 @@ impl TestCommands {
                 if command.contains('\n') || command.contains('\r') {
                     return Err(format!("{name} test commands are one line each"));
                 }
-                if command.chars().count() > TEST_COMMAND_MAX {
+                let length = command.chars().count();
+                if length > TEST_COMMAND_MAX {
                     return Err(format!(
-                        "a {name} test command is longer than {TEST_COMMAND_MAX} characters"
+                        "{name} has a test command of {length} characters; the limit is {TEST_COMMAND_MAX} (as for sambl check run --commands): move the long part into a script in the repo"
                     ));
                 }
                 split_command_limits(command)
@@ -287,10 +306,98 @@ pub const COMMAND_LIMITS_PREFIX: &str = "[sambl";
 /// whole minutes, 0 = off) is taken off; a command without one is returned
 /// as it is, with no limits of its own. An annotation that is unclosed,
 /// empty, names an unknown limit, repeats one or gives no whole number of
-/// minutes is an error, never a limit silently ignored.
+/// minutes is an error, never a limit silently ignored. Its input paths
+/// (`inputs=`, [`split_command_annotation`]) are checked and dropped.
 pub fn split_command_limits(command: &str) -> Result<(CommandLimits, &str), String> {
+    split_command_annotation(command).map(|(limits, _, bare)| (limits, bare))
+}
+
+/// [`split_command_limits`], with the input paths the annotation declares:
+/// `inputs=<path>,<path>,...` (repo-relative, forward slashes: `dir/` a
+/// folder, `file`, a pattern with `*`, `?` or `**`, or `area:<name>` from
+/// the repo's `scripts/check-areas.json`). A check keys its reuse of the
+/// command on the Git ids of those paths instead of the whole tree
+/// (`CheckCommand::inputs`). Empty = none declared.
+pub fn split_command_annotation(
+    command: &str,
+) -> Result<(CommandLimits, Vec<String>, &str), String> {
+    parse_command_annotation(command)
+        .map(|(annotation, bare)| (annotation.limits, annotation.inputs, bare))
+}
+
+/// What a leading `[sambl ...]` annotation of a test command declares.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandAnnotation {
+    pub limits: CommandLimits,
+    /// `inputs=` ([`split_command_annotation`]).
+    pub inputs: Vec<String>,
+    /// `light`: a short command of little memory (a formatter, a linter, a
+    /// leak scan) that runs without the heavy-job slot when every command
+    /// of its check that runs is light (`CheckCommand::light`).
+    pub light: bool,
+    /// What it needs to run in a cloud session's Linux VM ([`CloudNeeds`]);
+    /// local checks ignore it.
+    pub cloud: CloudNeeds,
+}
+
+/// What a test command needs in a cloud session's Linux VM, declared in
+/// its annotation (`[sambl services=postgres images=postgres:15-alpine
+/// repos=web history long] <command>`): services to bring up, Docker
+/// images to pre-pull, other repos side by side, full Git history, a long
+/// run (in the background, polled), the secrets it reads (never moved:
+/// it stays deferred) or that it runs on Windows only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CloudNeeds {
+    /// `services=`: services by name (`docker`, `postgres`, `postgis`,
+    /// `redis`, `chrome`, ...).
+    pub services: Vec<String>,
+    /// `images=`: Docker images it runs (pre-pulled: tests may use
+    /// `--pull=never`).
+    pub images: Vec<String>,
+    /// `repos=`: other repos of the workspace it needs side by side.
+    pub repos: Vec<String>,
+    /// `credentials=`: env vars holding real secrets it needs.
+    pub secrets: Vec<String>,
+    /// `history`: it reads Git history (a shallow clone is unshallowed).
+    pub history: bool,
+    /// `long`: it runs longer than a foreground command may.
+    pub long: bool,
+    /// `windows`: it runs on Windows only.
+    pub windows: bool,
+}
+
+impl CloudNeeds {
+    pub fn is_empty(&self) -> bool {
+        *self == CloudNeeds::default()
+    }
+}
+
+/// The names of a `services=`, `images=`, `repos=` or `credentials=` value:
+/// comma-separated, no spaces, each made of `allowed` characters.
+fn cloud_names(
+    key: &str,
+    value: &str,
+    allowed: impl Fn(char) -> bool,
+) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in value.split(',') {
+        if item.is_empty() || !item.chars().all(&allowed) {
+            return Err(format!(
+                "bad {key} '{item}': {key}=<name>,<name>,... without spaces"
+            ));
+        }
+        if !out.iter().any(|known| known == item) {
+            out.push(item.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// The whole annotation of a test command and the bare command after it
+/// ([`split_command_annotation`], plus the `light` flag).
+pub fn parse_command_annotation(command: &str) -> Result<(CommandAnnotation, &str), String> {
     const USAGE: &str =
-        "use [sambl no-output=<minutes> command-limit=<minutes>] <command> (0 = off)";
+        "use [sambl light no-output=<minutes> command-limit=<minutes> inputs=<path>,area:<name>,... services=<name>,... images=<image>,... repos=<repo>,... credentials=<VAR>,... history long windows] <command> (each part optional, 0 = off)";
     let trimmed = command.trim_start();
     let opens = trimmed
         .get(..COMMAND_LIMITS_PREFIX.len())
@@ -301,16 +408,67 @@ pub fn split_command_limits(command: &str) -> Result<(CommandLimits, &str), Stri
         0
     }..];
     if !opens || !(after.starts_with(']') || after.starts_with(char::is_whitespace)) {
-        return Ok((CommandLimits::default(), command.trim()));
+        return Ok((CommandAnnotation::default(), command.trim()));
     }
     let Some(close) = after.find(']') else {
         return Err(format!("the limits annotation has no closing ]; {USAGE}"));
     };
     let mut limits = CommandLimits::default();
+    let mut inputs: Option<Vec<String>> = None;
+    let mut light = false;
+    let mut cloud = CloudNeeds::default();
+    let mut lists_given: Vec<String> = Vec::new();
     for pair in after[..close].split_whitespace() {
+        let flag = match pair.to_ascii_lowercase().as_str() {
+            "light" => Some(&mut light),
+            "history" => Some(&mut cloud.history),
+            "long" => Some(&mut cloud.long),
+            "windows" => Some(&mut cloud.windows),
+            _ => None,
+        };
+        if let Some(flag) = flag {
+            if *flag {
+                return Err(format!("{pair} is given twice"));
+            }
+            *flag = true;
+            continue;
+        }
         let Some((key, value)) = pair.split_once('=') else {
             return Err(format!("bad limit '{pair}'; {USAGE}"));
         };
+        if key.eq_ignore_ascii_case("inputs") {
+            if inputs.is_some() {
+                return Err(format!("{key} is given twice"));
+            }
+            inputs = Some(check_inputs(value)?);
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+        let list = match lower.as_str() {
+            "services" => Some((&mut cloud.services, cloud_names(&lower, value, name)?)),
+            "images" => Some((
+                &mut cloud.images,
+                cloud_names(&lower, value, |c| name(c) || matches!(c, '/' | ':' | '@'))?,
+            )),
+            "repos" => Some((
+                &mut cloud.repos,
+                cloud_names(&lower, value, |c| name(c) || c == '/')?,
+            )),
+            "credentials" => Some((
+                &mut cloud.secrets,
+                cloud_names(&lower, value, |c| c.is_ascii_alphanumeric() || c == '_')?,
+            )),
+            _ => None,
+        };
+        if let Some((slot, names)) = list {
+            if lists_given.contains(&lower) {
+                return Err(format!("{key} is given twice"));
+            }
+            lists_given.push(lower);
+            *slot = names;
+            continue;
+        }
         let slot = match key.to_ascii_lowercase().as_str() {
             "no-output" => &mut limits.no_output_minutes,
             "command-limit" => &mut limits.command_limit_minutes,
@@ -324,15 +482,64 @@ pub fn split_command_limits(command: &str) -> Result<(CommandLimits, &str), Stri
             .map_err(|_| format!("bad {key} '{value}': whole minutes, 0 = off"))?;
         *slot = Some(minutes);
     }
-    if limits.is_unset() {
-        return Err(format!("the limits annotation sets no limit; {USAGE}"));
+    if limits.is_unset() && inputs.is_none() && !light && cloud.is_empty() {
+        return Err(format!(
+            "the limits annotation sets no limit, no inputs, no cloud need and not light; {USAGE}"
+        ));
     }
     limits.validate()?;
     let bare = after[close + 1..].trim();
     if bare.is_empty() {
         return Err("no command after the limits annotation".into());
     }
-    Ok((limits, bare))
+    Ok((
+        CommandAnnotation {
+            limits,
+            inputs: inputs.unwrap_or_default(),
+            light,
+            cloud,
+        },
+        bare,
+    ))
+}
+
+/// The input paths of an `inputs=` value, checked: repo-relative with
+/// forward slashes, no `..`, no drive or leading slash, or `area:<name>`.
+fn check_inputs(value: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in value.split(',') {
+        let bad = |why: &str| Err(format!("bad input '{item}': {why}"));
+        if item.is_empty() {
+            return bad("empty (inputs=<path>,<path>,... without spaces)");
+        }
+        if let Some(name) = item.strip_prefix("area:") {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return bad("an area name is letters, digits, - and _");
+            }
+        } else {
+            if item.contains('\\') {
+                return bad("use forward slashes");
+            }
+            if item.starts_with('/') || item.contains(':') {
+                return bad("relative to the repo (no drive, no leading /)");
+            }
+            let segments: Vec<&str> = item.trim_end_matches('/').split('/').collect();
+            if segments
+                .iter()
+                .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+            {
+                return bad("no empty, . or .. parts");
+            }
+        }
+        if !out.iter().any(|known| known == item) {
+            out.push(item.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// What the final verification of a plan runs.
@@ -394,6 +601,35 @@ impl FinalVerificationWhen {
     }
 }
 
+/// Whether a Verify plan run after a passing one skips the commands of
+/// repos whose tree is what that pass tested (incremental), or runs them
+/// all (full). The first verification of a plan is always full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum FinalVerificationScope {
+    Incremental,
+    Full,
+}
+
+impl FinalVerificationScope {
+    pub const ALL: [FinalVerificationScope; 2] = [
+        FinalVerificationScope::Incremental,
+        FinalVerificationScope::Full,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FinalVerificationScope::Incremental => "incremental",
+            FinalVerificationScope::Full => "full",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim().to_ascii_lowercase().replace('_', "-");
+        Self::ALL.into_iter().find(|scope| scope.as_str() == text)
+    }
+}
+
 /// Final verification of one settings layer; each part follows the layer
 /// above while unset.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -402,6 +638,8 @@ pub struct FinalVerification {
     pub mode: Option<FinalVerificationMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<FinalVerificationWhen>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<FinalVerificationScope>,
 }
 
 impl FinalVerification {
@@ -527,6 +765,7 @@ pub const BUILT_IN_TESTING: TestingSettings = TestingSettings {
     final_verification: FinalVerification {
         mode: Some(FinalVerificationMode::FullSuitesE2e),
         when: Some(FinalVerificationWhen::BeforeLanding),
+        scope: Some(FinalVerificationScope::Incremental),
     },
     real_agent_checks: Some(RealAgentChecks::FinalOnly),
     budgets: TestBudgets {
@@ -677,6 +916,7 @@ impl PlanPreset {
                 final_verification: FinalVerification {
                     mode: Some(FinalVerificationMode::FullSuites),
                     when: Some(FinalVerificationWhen::AfterLanding),
+                    ..Default::default()
                 },
                 real_agent_checks: Some(RealAgentChecks::Never),
                 budgets: TestBudgets {
@@ -691,6 +931,7 @@ impl PlanPreset {
                 final_verification: FinalVerification {
                     mode: Some(FinalVerificationMode::FullSuitesE2e),
                     when: Some(FinalVerificationWhen::BeforeLanding),
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -701,6 +942,7 @@ impl PlanPreset {
                 final_verification: FinalVerification {
                     mode: Some(FinalVerificationMode::FullSuitesE2e),
                     when: Some(FinalVerificationWhen::BeforeLanding),
+                    ..Default::default()
                 },
                 real_agent_checks: Some(RealAgentChecks::EveryStage),
                 ..Default::default()
@@ -787,6 +1029,9 @@ pub struct EffectiveTesting {
     pub max_test_level: Sourced<TestLevel>,
     pub final_verification_mode: Sourced<FinalVerificationMode>,
     pub final_verification_when: Sourced<FinalVerificationWhen>,
+    /// Older daemons leave it out: the built-in default.
+    #[serde(default = "built_in_final_verification_scope")]
+    pub final_verification_scope: Sourced<FinalVerificationScope>,
     pub real_agent_checks: Sourced<RealAgentChecks>,
     pub budgets: EffectiveTestBudgets,
     /// Older daemons leave it out: the built-in default.
@@ -804,6 +1049,16 @@ pub struct EffectiveTesting {
 fn built_in(get: impl Fn(&TestingSettings) -> Option<u32>) -> Sourced<u32> {
     Sourced {
         value: get(&BUILT_IN_TESTING).expect("built-in testing sets every value"),
+        source: TestingSource::BuiltIn,
+    }
+}
+
+fn built_in_final_verification_scope() -> Sourced<FinalVerificationScope> {
+    Sourced {
+        value: BUILT_IN_TESTING
+            .final_verification
+            .scope
+            .expect("built-in testing sets every value"),
         source: TestingSource::BuiltIn,
     }
 }
@@ -867,6 +1122,7 @@ pub fn resolve_testing(layers: &[(TestingSource, &TestingSettings)]) -> Effectiv
         max_test_level: max,
         final_verification_mode: pick(layers, |layer| layer.final_verification.mode),
         final_verification_when: pick(layers, |layer| layer.final_verification.when),
+        final_verification_scope: pick(layers, |layer| layer.final_verification.scope),
         real_agent_checks: pick(layers, |layer| layer.real_agent_checks),
         budgets: EffectiveTestBudgets {
             hotfix: pick(layers, |layer| layer.budgets.hotfix),
@@ -1199,6 +1455,7 @@ mod tests {
                 final_verification: FinalVerification {
                     when: Some(FinalVerificationWhen::AfterLanding),
                     mode: None,
+                    scope: None,
                 },
                 ..Default::default()
             },
@@ -1360,6 +1617,7 @@ mod tests {
             final_verification: FinalVerification {
                 mode: Some(FinalVerificationMode::FullSuitesE2e),
                 when: Some(FinalVerificationWhen::AfterLanding),
+                ..Default::default()
             },
             real_agent_checks: Some(RealAgentChecks::EveryStage),
             budgets: TestBudgets {
@@ -1539,6 +1797,17 @@ mod tests {
             "no-output is given twice"
         );
         assert!(error("[sambl] x").starts_with("the limits annotation sets no limit"));
+        assert!(error("[sambl inputs=] x").starts_with("bad input ''"));
+        assert!(error("[sambl inputs=a,,b] x").starts_with("bad input ''"));
+        assert!(error("[sambl inputs=../x] x").starts_with("bad input '../x'"));
+        assert!(error("[sambl inputs=C:/x] x").starts_with("bad input 'C:/x'"));
+        assert!(error("[sambl inputs=/x] x").starts_with("bad input '/x'"));
+        assert!(error("[sambl inputs=a\\b] x").starts_with("bad input 'a\\b'"));
+        assert!(error("[sambl inputs=area:u|i] x").starts_with("bad input 'area:u|i'"));
+        assert_eq!(
+            error("[sambl inputs=a inputs=b] x"),
+            "inputs is given twice"
+        );
         assert_eq!(
             error("[sambl no-output=5]  "),
             "no command after the limits annotation"
@@ -1561,6 +1830,121 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(entry.normalized().unwrap(), entry);
+    }
+
+    #[test]
+    fn a_command_is_marked_light_by_a_bare_light_in_its_annotation() {
+        assert_eq!(
+            parse_command_annotation("[sambl light] cargo fmt --all -- --check"),
+            Ok((
+                CommandAnnotation {
+                    light: true,
+                    ..CommandAnnotation::default()
+                },
+                "cargo fmt --all -- --check"
+            ))
+        );
+        // With inputs and limits, in any order and case; the other forms
+        // drop it.
+        let (marks, bare) =
+            parse_command_annotation("[sambl inputs=area:export LIGHT no-output=5] node x.mjs")
+                .unwrap();
+        assert_eq!(bare, "node x.mjs");
+        assert!(marks.light);
+        assert_eq!(marks.inputs, ["area:export"]);
+        assert_eq!(marks.limits.no_output_minutes, Some(5));
+        assert_eq!(
+            split_command_annotation("[sambl light inputs=a/] y"),
+            Ok((CommandLimits::default(), vec!["a/".to_string()], "y"))
+        );
+        assert_eq!(
+            split_command_limits("[sambl light] y"),
+            Ok((CommandLimits::default(), "y"))
+        );
+        // Unmarked and plain commands are not light.
+        assert!(!parse_command_annotation("cargo fmt").unwrap().0.light);
+        assert!(
+            !parse_command_annotation("[sambl no-output=5] x")
+                .unwrap()
+                .0
+                .light
+        );
+        let error = |command: &str| parse_command_annotation(command).unwrap_err();
+        assert_eq!(error("[sambl light light] x"), "light is given twice");
+        assert!(error("[sambl light=yes] x").starts_with("unknown limit 'light'"));
+        assert!(error("[sambl lite] x").starts_with("bad limit 'lite'"));
+        assert_eq!(
+            error("[sambl light]"),
+            "no command after the limits annotation"
+        );
+        let entry = TestCommands {
+            change_only: vec!["[sambl light] cargo fmt --all -- --check".into()],
+            ..Default::default()
+        };
+        assert_eq!(entry.normalized().unwrap(), entry);
+    }
+
+    #[test]
+    fn an_annotation_declares_what_a_command_needs_in_the_cloud() {
+        let (marks, bare) = parse_command_annotation(
+            "[sambl services=postgres,postgis images=postgres:15-alpine,ghcr.io/o/i@sha256:ab repos=web,tools/dev credentials=PAY_TEST_KEY history long no-output=30] npm run test:db",
+        )
+        .unwrap();
+        assert_eq!(bare, "npm run test:db");
+        assert_eq!(marks.limits.no_output_minutes, Some(30));
+        assert_eq!(
+            marks.cloud,
+            CloudNeeds {
+                services: vec!["postgres".into(), "postgis".into()],
+                images: vec!["postgres:15-alpine".into(), "ghcr.io/o/i@sha256:ab".into()],
+                repos: vec!["web".into(), "tools/dev".into()],
+                secrets: vec!["PAY_TEST_KEY".into()],
+                history: true,
+                long: true,
+                windows: false,
+            }
+        );
+        // A cloud need alone is an annotation; local runs keep the bare command.
+        assert_eq!(
+            split_command_limits("[sambl windows] build.cmd"),
+            Ok((CommandLimits::default(), "build.cmd"))
+        );
+        let error = |command: &str| parse_command_annotation(command).unwrap_err();
+        assert_eq!(error("[sambl long long] x"), "long is given twice");
+        assert_eq!(error("[sambl repos=a repos=b] x"), "repos is given twice");
+        assert!(error("[sambl credentials=A-B] x").starts_with("bad credentials 'A-B'"));
+        assert!(error("[sambl images=] x").starts_with("bad images ''"));
+    }
+
+    #[test]
+    fn test_commands_take_up_to_2000_characters_and_briefs_cut_them() {
+        let long = format!("npx vitest run {}", "x".repeat(TEST_COMMAND_MAX - 15));
+        assert_eq!(long.chars().count(), TEST_COMMAND_MAX);
+        let entry = TestCommands {
+            affected: vec![long.clone()],
+            ..Default::default()
+        };
+        assert_eq!(entry.normalized().unwrap(), entry);
+        let entry = TestCommands {
+            affected: vec![format!("{long}y")],
+            ..Default::default()
+        };
+        assert_eq!(
+            entry.normalized().unwrap_err(),
+            "affected has a test command of 2001 characters; the limit is 2000 (as for sambl check run --commands): move the long part into a script in the repo"
+        );
+        // Shown whole up to 300 characters, else cut with its length.
+        let short = "cargo test -p sambl-wire";
+        assert_eq!(shown_command(short), (short.to_string(), None));
+        let (shown, cut) = shown_command(&long);
+        assert_eq!(cut, Some(TEST_COMMAND_MAX));
+        assert_eq!(shown.chars().count(), TEST_COMMAND_SHOWN);
+        assert!(
+            shown.starts_with("npx vitest run xxx") && shown.ends_with("x…"),
+            "{shown}"
+        );
+        let exact = "y".repeat(TEST_COMMAND_SHOWN);
+        assert_eq!(shown_command(&exact), (exact.clone(), None));
     }
 
     #[test]

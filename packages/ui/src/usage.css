@@ -1,0 +1,48 @@
+/* ==========================================================================
+   Claude usage (UsageMeter.tsx): the sidebar meter and its breakdown.
+   Neutral grey bars; amber (--want) only near a limit, red (--bad) at a hit.
+   The API-price estimate stays a faint second column.
+   ========================================================================== */
+
+.usage-host { flex: none; padding: 2px 6px 4px; border-top: 1px solid var(--line); }
+.usage-meter { display: flex; flex-direction: column; gap: 6px; width: 100%; padding: 5px 6px; border-radius: var(--r-s); color: var(--dim); font: var(--text-xs) var(--sans); text-align: left; transition: background-color var(--fast); }
+.usage-meter:hover { background: var(--hov-2); }
+.usage-meter:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+
+.um-acct { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.um-name { overflow: hidden; color: var(--sec); text-overflow: ellipsis; white-space: nowrap; }
+.um-win { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.um-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.um-track { display: block; height: 2px; overflow: hidden; border-radius: 1px; background: var(--track); }
+.um-fill { display: block; height: 100%; background: var(--fill-mid); }
+.um-win[data-state='near'] .um-text { color: var(--want); }
+.um-win[data-state='near'] .um-fill { background: var(--want); }
+.um-win[data-state='hit'] .um-text { color: var(--bad); }
+.um-win[data-state='hit'] .um-fill { background: var(--bad); }
+.um-win[data-state='unknown'] .um-text, .um-win[data-state='reset'] .um-text { color: var(--faint); }
+.um-asof { font-size: var(--text-xs); }
+
+.usage-pop { position: fixed; z-index: 45; left: calc(var(--side-w, 244px) + 8px); bottom: 12px; display: flex; flex-direction: column; gap: 8px; width: 460px; max-width: calc(100vw - var(--side-w, 244px) - 24px); max-height: calc(100vh - 80px); padding: 8px 10px 10px; overflow-y: auto; color: var(--text-2); font: var(--text-sm) var(--sans); cursor: default; }
+.up-head { display: flex; align-items: center; gap: 7px; height: 24px; border-bottom: 1px solid var(--line); color: var(--text); font-size: 12.5px; }
+.up-head b { font-weight: 500; }
+.usage-pop .seg { flex: none; min-width: 0; }
+.usage-pop .seg button { height: 22px; }
+.up-meter .um-acct { gap: 4px; }
+.up-meter .um-text { font-size: var(--text-sm); }
+.up-cols { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 0 2px; font-size: var(--text-xs); }
+.up-usd-h { text-align: right; }
+.up-plans, .up-panes { margin: 0; padding: 0; list-style: none; }
+.up-row { display: grid; grid-template-columns: 12px minmax(0, 1fr) 90px 36px 64px; align-items: center; gap: 8px; width: 100%; min-height: var(--row-sm); padding: 0 2px; border-radius: var(--r-s); color: var(--text-2); text-align: left; }
+button.up-row:hover { background: var(--hov-2); }
+button.up-row:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.up-caret { color: var(--faint); font-size: 9px; }
+.up-t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.up-pane .up-t { padding-left: 8px; color: var(--dim); }
+.up-bar { display: block; height: 3px; overflow: hidden; border-radius: 1px; background: var(--track); }
+.up-bar > span { display: block; height: 100%; background: var(--fill-mid); }
+.up-pct { text-align: right; }
+.up-usd { text-align: right; font-size: var(--text-xs); }
+.up-other { color: var(--dim); }
+.up-other[data-row='cloud'] .up-pct { grid-column: 4; }
+.up-note { margin: 0; padding: 4px 2px; }
+.up-foot { margin: 0; padding: 0 2px; font-size: var(--text-xs); }

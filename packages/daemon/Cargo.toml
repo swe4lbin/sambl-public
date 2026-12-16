@@ -37,6 +37,7 @@ web-push-native = "0.5"
 ureq = "3"
 base64ct = { version = "1", features = ["alloc"] }
 flate2 = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

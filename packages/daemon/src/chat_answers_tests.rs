@@ -71,6 +71,8 @@ fn turn_end(f: &mut Fixture, run: &RunId, agent: &AgentId, message: &str) {
             event: "stop".into(),
             message: message.into(),
             context_tokens: None,
+            limit: None,
+            error: None,
         })
         .unwrap();
 }

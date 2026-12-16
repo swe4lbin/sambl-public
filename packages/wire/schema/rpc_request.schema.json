@@ -68,6 +68,24 @@
           "description": "Executable to launch. Empty asks the daemon for the platform's default shell.",
           "type": "string"
         },
+        "claude_account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ClaudeAccountRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The Claude account this Claude Code session runs under (recorded by the daemon at every fresh launch; a resume keeps it). `None` = the default account, as for every pane of an older journal."
+        },
+        "claude_fork_from": {
+          "description": "The transcript (absolute `.jsonl` path in another account's folder) this session was carried over from when the pane moved to `claude_account` (`PaneAccountMoved`). While the session has no transcript of its own yet, a resume forks this one again (`--session-id <native_session> --fork-session --resume <path>`); the old file is only read. A fresh launch clears it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -590,13 +608,6 @@
           ],
           "description": "What a check placed on the host does while the host cannot be used: run here (`Local`, the default) or wait for it (`Wait`)."
         },
-        "host_key": {
-          "description": "The pinned host key, one known_hosts key (\"ssh-ed25519 AAAA...\"). `None` = not pinned yet: nothing runs remotely.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "identity_file": {
           "description": "Private key file; `None` = the key Sambl generated for this host (`CheckHostKey`). A path only, never key material.",
           "type": [
@@ -704,6 +715,70 @@
           "type": "string"
         }
       ]
+    },
+    "ClaudeAccount": {
+      "description": "A Claude account Sambl may run Claude Code panes under: one Claude config folder with its own login. Sambl never reads the login itself.",
+      "properties": {
+        "added_at": {
+          "default": "",
+          "description": "Epoch milliseconds it was added; empty for the synthesised default.",
+          "type": "string"
+        },
+        "cloud_ready": {
+          "description": "Cloud sessions may start on it: the user ran `/web-setup` (or connected GitHub on claude.ai/code) on this account (docs/investigations/2026-12-multi-account.md, section 4). `None` = the default: ready for the default account (cloud sessions ran there before accounts), not for the others ([`Self::is_cloud_ready`]).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "config_dir": {
+          "description": "The folder passed as `CLAUDE_CONFIG_DIR`, always this exact string. `None` = the default account: run without the variable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enable_when_ready": {
+          "description": "Added and not ready yet: the daemon enables it once its folder is onboarded and signed in, unless it is a duplicate of another account (`ClaudeAccountAdd`). Disabling it clears this.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "id": {
+          "description": "Short stable slug (`main`, `work`), never reused.",
+          "type": "string"
+        },
+        "label": {
+          "default": "",
+          "description": "The user's name for it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "ClaudeAccountRef": {
+      "description": "The Claude account a pane's session (`AgentProfile::claude_account`) or a cloud attempt (`CloudAttempt::claude_account`) runs under, recorded at launch: the folder stays even if the registry entry is edited or removed, so the session's transcripts are found where they were written.",
+      "properties": {
+        "config_dir": {
+          "description": "The exact `CLAUDE_CONFIG_DIR` string; `None` = the default account.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
     },
     "ClaudePermissionMode": {
       "description": "A Claude Code permission mode Sambl pins with `--permission-mode` (`PlanSettings::claude_permission_mode`). Unset = no flag: the pane starts in the user's own Claude Code default, which can be \"auto\".",
@@ -973,11 +1048,25 @@
               ],
               "description": "The agent issuing the command; `None` = the user."
             },
+            "cloud_primary": {
+              "description": "The repo a multi-repo cloud stage starts in (`Stage::cloud_primary`); `None` = the first of its repos.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "enum": [
                 "plan-add-stage"
               ],
               "type": "string"
+            },
+            "local_reason": {
+              "description": "Why the stage runs on this PC: needed for a local stage in a workspace that runs steps in the cloud by default.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "parallel_group": {
               "default": null,
@@ -1063,11 +1152,25 @@
               "description": "Back to the plan's effective default (with `test_level` unset).",
               "type": "boolean"
             },
+            "cloud_primary": {
+              "description": "New `Stage::cloud_primary`; `None` leaves it, `\"\"` clears it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "enum": [
                 "plan-edit-stage"
               ],
               "type": "string"
+            },
+            "local_reason": {
+              "description": "New `Stage::local_reason`; `None` leaves it, `\"\"` clears it. Needed with `runs_on` local in a workspace that runs steps in the cloud by default.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "parallel_group": {
               "default": null,
@@ -1303,6 +1406,13 @@
             "attempt_id": {
               "type": "string"
             },
+            "handover": {
+              "description": "A short handover for the next steps, separate from the summary (at most `MAX_HANDOVER_CHARS`; longer is refused).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "enum": [
                 "worker-done"
@@ -1330,7 +1440,7 @@
           "type": "object"
         },
         {
-          "description": "An agent's CLI finished its turn and waits for the user (`sambl agent waiting`, called by the Stop and idle Notification hooks of Sambl-launched Claude Code sessions). `event` is \"stop\" or \"idle\"; `message` is its last assistant message. Raises the agent's `waiting` attention item when its scope allows.",
+          "description": "An agent's CLI finished its turn and waits for the user (`sambl agent waiting`, called by the Stop and idle Notification hooks of Sambl-launched Claude Code sessions). `event` is \"stop\" or \"idle\"; `message` is its last assistant message. Raises the agent's `waiting` attention item when its scope allows. The StopFailure hook sends \"failure\" (an API error ended the turn: a turn end without a reply) or \"limit\" (a usage limit, `limit`: the pane's `usage-limit` item).",
           "properties": {
             "agent_id": {
               "$ref": "#/definitions/AgentId"
@@ -1351,6 +1461,13 @@
                 "null"
               ]
             },
+            "error": {
+              "description": "`event` \"failure\": the StopFailure's `error` (`authentication_failed`, `server_error`, ...).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "event": {
               "default": "",
               "type": "string"
@@ -1360,6 +1477,17 @@
                 "agent-waiting"
               ],
               "type": "string"
+            },
+            "limit": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/UsageLimit"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`event` \"limit\": the usage limit the turn ended on."
             },
             "message": {
               "default": "",
@@ -1478,12 +1606,25 @@
           "type": "object"
         },
         {
+          "description": "Remove a stage that has not started or finished. Removing Sambl's Verify plan stage (it has not passed while it can be removed) skips the plan's final verification, as `RunLand::skip_verify` would: it needs `reason`, and only the user does it; from an agent (`by`, stamped from its CLI's agent header) it is refused and an approval brief asks the user.",
           "properties": {
+            "by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "enum": [
                 "plan-remove-stage"
               ],
               "type": "string"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "run_id": {
               "$ref": "#/definitions/RunId"
@@ -1801,6 +1942,29 @@
           "type": "object"
         },
         {
+          "description": "Move a Claude pane's conversation to another account: relaunch it there as a new session forked from its transcript, which stays in the old account's folder. An idle pane moves now, a busy one when its turn ends, a sleeping one at its wake (`Pane.account_move`). Refused for an account that is not set up and signed in, a role pane and a pane with no conversation yet; its own account calls off a waiting move.",
+          "properties": {
+            "account_id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "pane-move-account"
+              ],
+              "type": "string"
+            },
+            "pane_id": {
+              "$ref": "#/definitions/PaneId"
+            }
+          },
+          "required": [
+            "account_id",
+            "kind",
+            "pane_id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Wake, once, the panes that were awake when the daemon last stopped and still sleep from that restart (`Snapshot::previous_panes`), whatever `after_restart` says. Panes of archived and paused plans stay asleep. Wakes are paced like every queued wake.",
           "properties": {
             "kind": {
@@ -2087,6 +2251,112 @@
           "type": "object"
         },
         {
+          "description": "`RunSetArchived` for several plans at once (`sambl plan archive --run a,b,c`): each is archived (or restored) on its own, the work they share (stopping panes, releasing held merges, settling knowledge, the sweep) is done once. A plan that cannot be is refused alone; the result lists each ([`PlanArchiveResult`]).",
+          "properties": {
+            "archived": {
+              "type": "boolean"
+            },
+            "kind": {
+              "enum": [
+                "runs-set-archived"
+              ],
+              "type": "string"
+            },
+            "run_ids": {
+              "items": {
+                "$ref": "#/definitions/RunId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "archived",
+            "kind",
+            "run_ids"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Pin a plan (`kept`) or take the pin off (`sambl plan keep --run <id> [--off]`, `Run::kept`). A kept plan is never listed by `PlanArchiveSuggestions`, and the daemon's own cleanup skips it.",
+          "properties": {
+            "kept": {
+              "type": "boolean"
+            },
+            "kind": {
+              "enum": [
+                "run-set-kept"
+              ],
+              "type": "string"
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            }
+          },
+          "required": [
+            "kept",
+            "kind",
+            "run_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Read-only: plans worth archiving ([`ArchiveSuggestions`]) of `workspace_id` (every workspace when unset): not archived, done, landed, released where the workspace has a release train, not kept, and no user contact for `days` days (default: each workspace's `WorkspaceSettings::archive_suggest_after_days`). Never archives.",
+          "properties": {
+            "days": {
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "plan-archive-suggestions"
+              ],
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`WorkspaceSettings::archive_suggest_after_days`; `None` resets it to [`DEFAULT_ARCHIVE_SUGGEST_AFTER_DAYS`]. Emits `WorkspaceSettingsChanged`.",
+          "properties": {
+            "days": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "workspace-set-archive-suggest"
+              ],
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "archived": {
               "type": "boolean"
@@ -2156,6 +2426,39 @@
             "kind",
             "notes",
             "run_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Replace the handover of a stage's latest finished attempt (`StageAttempt::handover`; `handover` empty clears it), so the plan's orchestrator can trim or correct it before the next stage starts. Workers are refused. Emits `AttemptHandoverSet`.",
+          "properties": {
+            "by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "handover": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "plan-set-handover"
+              ],
+              "type": "string"
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            },
+            "stage_id": {
+              "$ref": "#/definitions/StageId"
+            }
+          },
+          "required": [
+            "handover",
+            "kind",
+            "run_id",
+            "stage_id"
           ],
           "type": "object"
         },
@@ -3168,6 +3471,31 @@
           "type": "object"
         },
         {
+          "description": "Read-only: the last release that went through of each repo of `workspace_id` (or `repo` only), `Vec<ReleaseRecord>` by repo.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "release-last"
+              ],
+              "type": "string"
+            },
+            "repo": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Read-only: production runs and pushes (`ProdLog`), of `workspace_id` or every workspace.",
           "properties": {
             "kind": {
@@ -3899,6 +4227,58 @@
           "type": "object"
         },
         {
+          "description": "Whether Claude Code panes of this workspace get Sambl's usage statusLine; `None` follows `GlobalSettings::claude_usage_status_line`.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "workspace-set-claude-usage-status-line"
+              ],
+              "type": "string"
+            },
+            "on": {
+              "default": null,
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The Claude account (`ClaudeAccount::id`) this workspace's fresh Claude Code sessions and its roles start under; `None` follows `GlobalSettings::claude_default_account`. Refused for an account that is not registered and enabled. Emits `WorkspaceSettingsChanged`.",
+          "properties": {
+            "account": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "workspace-set-claude-account"
+              ],
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Replace the workspace layer of the testing chain; unset values follow the global settings. Refused unless `testing.validate()` passes. Emits `WorkspaceSettingsChanged`.",
           "properties": {
             "kind": {
@@ -4012,6 +4392,128 @@
           "type": "object"
         },
         {
+          "description": "Register a new Claude account (docs/investigations/ 2026-12-multi-account.md, section 5): creates the folder `<home>\\.claude-<id>` (an existing one is taken as it is), copies the default account's non-secret user files into a new empty one when `copy_settings` (settings.json without `env` and auth helpers, CLAUDE.md, skills, agents, commands, output styles, keybindings), and registers it disabled until its folder is onboarded and signed in. Raises the login brief for the user. `id` defaults to the label made a slug, else `account-<n>`. Emits `GlobalSettingsChanged`.",
+          "properties": {
+            "copy_settings": {
+              "default": true,
+              "type": "boolean"
+            },
+            "id": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "claude-account-add"
+              ],
+              "type": "string"
+            },
+            "label": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Rename a Claude account, turn it on or off, or mark it cloud ready (`None` leaves a value as it is). Enabling a duplicate is refused; enabling one that is not set up enables it once it is. The default account stays enabled. `cloud_ready`: the user ran `/web-setup` on it, so cloud sessions may start on it ([`ClaudeAccount::cloud_ready`]). Emits `GlobalSettingsChanged`.",
+          "properties": {
+            "account_id": {
+              "type": "string"
+            },
+            "cloud_ready": {
+              "default": null,
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "enabled": {
+              "default": null,
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "kind": {
+              "enum": [
+                "claude-account-edit"
+              ],
+              "type": "string"
+            },
+            "label": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "account_id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Unregister a Claude account. Its folder, with its login and transcripts, stays where it is; panes recorded on it keep it. The default account cannot be removed. Emits `GlobalSettingsChanged`.",
+          "properties": {
+            "account_id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "claude-account-remove"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "account_id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Open the account's setup terminal: a plain shell pane in `run_id` (default: the plan the account briefs go to) with `CLAUDE_CONFIG_DIR` set to its folder (none for the default account) and no `SAMBL_*` variables, where the user runs `claude` to onboard and sign in. No agent ever types into it. Its pane is [`claude_setup_pane_id`]; one still running is left as it is.",
+          "properties": {
+            "account_id": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "claude-account-setup"
+              ],
+              "type": "string"
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "account_id",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Turn cloud workers on or off for a workspace; `None` follows the machine's `GlobalSettings::cloud_workers`. Its push approval stays. Emits `WorkspaceSettingsChanged`.",
           "properties": {
             "enabled": {
@@ -4040,6 +4542,13 @@
         {
           "description": "The user's yes to pushing `sambl/cloud/*` branches of `repo` to `origin` (no credentials): the Allow action of the push approval brief. Refused when sent directly; only the user's answer to that brief runs it. Emits `WorkspaceSettingsChanged`.",
           "properties": {
+            "allow_paths": {
+              "description": "The workspace's allow list the brief showed (`CloudPushApproval::allow_paths`).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "kind": {
               "enum": [
                 "cloud-push-approve"
@@ -4048,6 +4557,13 @@
             },
             "origin": {
               "type": "string"
+            },
+            "origins": {
+              "description": "A multi-repo workspace's brief: every origin it lists (`origin` among them), approved together (`CloudPushApproval::origins`).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "repo": {
               "default": "",
@@ -4110,6 +4626,55 @@
           "type": "object"
         },
         {
+          "description": "Replace the workspace's reviewed allow list (`WorkspaceCloudWorkers::allow_paths`): files under it pass the cloud preflight's secret-file rule. A change makes the push approval brief ask again. Emits `WorkspaceSettingsChanged`.",
+          "properties": {
+            "allow_paths": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "enum": [
+                "workspace-set-cloud-allow-paths"
+              ],
+              "type": "string"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Run a plan's final verification on this PC or the check host instead of as a cloud session (a workspace with `WorkspaceCloudWorkers::verify_in_cloud`): its Verify plan stage runs locally (as `StageRunLocally`, a running verify session stopped too), or its held after-landing check starts here. `reason` is required and recorded.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "plan-verify-locally"
+              ],
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            }
+          },
+          "required": [
+            "kind",
+            "reason",
+            "run_id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Run a cloud step locally: its `runs_on` becomes local, a cloud attempt that waits (held, over the cap, a usage limit) is cancelled and its cloud items cleared, and a step that failed is queued again.",
           "properties": {
             "kind": {
@@ -4117,6 +4682,13 @@
                 "stage-run-locally"
               ],
               "type": "string"
+            },
+            "reason": {
+              "description": "Why it runs here (`Stage::local_reason`); `None` = the user's \"Run locally\" in the app, recorded as such.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "run_id": {
               "$ref": "#/definitions/RunId"
@@ -4129,6 +4701,53 @@
             "kind",
             "run_id",
             "stage_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Where new steps of a workspace run when their `plan add` names none, and the primary repo of new multi-repo cloud steps (`WorkspaceCloudWorkers::default_runs_on`, `default_cloud_primary`). `None` leaves a value, `\"\"` clears the primary. Emits `WorkspaceSettingsChanged`. `verify_in_cloud`: whether Verify plan (and the after-landing check) runs as a cloud session (`WorkspaceCloudWorkers::verify_in_cloud`); `None` leaves it. `secret_checks_run`: where secret-needing checks run instead (`WorkspaceCloudWorkers::secret_checks_run`); `None` leaves it, `\"\"` clears it.",
+          "properties": {
+            "default_cloud_primary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "default_runs_on": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RunsOn"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "enum": [
+                "workspace-set-cloud-defaults"
+              ],
+              "type": "string"
+            },
+            "secret_checks_run": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verify_in_cloud": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "workspace_id"
           ],
           "type": "object"
         },
@@ -4148,6 +4767,33 @@
           "required": [
             "attempt_id",
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Start a cloud step's session again after its start named none (the launcher timed out or ended quietly, or the daemon restarted while it ran): the user looked on claude.ai/code and found no session of it (`confirm_no_session`). Refused while its start or status branch names a session, or while a start is in progress.",
+          "properties": {
+            "confirm_no_session": {
+              "default": false,
+              "type": "boolean"
+            },
+            "kind": {
+              "enum": [
+                "cloud-retry-unconfirmed"
+              ],
+              "type": "string"
+            },
+            "run_id": {
+              "$ref": "#/definitions/RunId"
+            },
+            "stage_id": {
+              "$ref": "#/definitions/StageId"
+            }
+          },
+          "required": [
+            "kind",
+            "run_id",
+            "stage_id"
           ],
           "type": "object"
         },
@@ -4319,6 +4965,60 @@
           "type": "object"
         },
         {
+          "description": "Read-only: a workspace's active entries `run_id` sees (none: the user's or a role's view, without plan-scoped entries and entries pending landing) that share a word with `words` in title, body or paths, best first: `{hits: [{id, section, title, first_line, score}], matched}`. `limit` defaults to 10. No events.",
+          "properties": {
+            "kind": {
+              "enum": [
+                "knowledge-search"
+              ],
+              "type": "string"
+            },
+            "limit": {
+              "format": "uint",
+              "minimum": 0.0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "section": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/KnowledgeSection"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "words": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "workspace_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "words",
+            "workspace_id"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Read-only: one message in full (`OrchestrationMessage`); an error for an unknown ID. No events.",
           "properties": {
             "kind": {
@@ -4442,8 +5142,20 @@
           "type": "object"
         },
         {
-          "description": "Land the plan into its base branch, locally and without pushing: merge the base into the plan branch in the plan worktree, then fast-forward the base to the plan tip. `expect` carries the SHAs the preview showed; landing is refused when they changed, while the plan has in-flight attempts, or for any other preview blocking reason. A conflict changes nothing and raises attention.\n\nIn a multi-repo plan every repo is validated first and no base moves if any fails. Repos then land one by one; one that fails midway leaves the plan partially landed, and landing again retries only the rest. `repos` lands a subset; `None` = every repo with commits to land.",
+          "description": "Land the plan into its base branch, locally and without pushing: merge the base into the plan branch in the plan worktree, then fast-forward the base to the plan tip. `expect` carries the SHAs the preview showed; landing is refused when they changed, while the plan has in-flight attempts, or for any other preview blocking reason. A conflict changes nothing and raises attention.\n\nIn a multi-repo plan every repo is validated first and no base moves if any fails. Repos then land one by one; one that fails midway leaves the plan partially landed, and landing again retries only the rest. `repos` lands a subset; `None` = every repo with commits to land.\n\nLanding is also refused while Sambl's Verify plan stage has not passed and while a stage is failed; `skip_verify` and `allow_failed` land past them, each with its reason, recorded on the landing (`PlanLanding::overrides`). Only the user skips Verify: from an agent (`by`, stamped from its CLI's agent header) it is refused and a brief asks the user.",
           "properties": {
+            "allow_failed": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "expect": {
               "default": [],
               "items": {
@@ -4469,6 +5181,12 @@
             },
             "run_id": {
               "$ref": "#/definitions/RunId"
+            },
+            "skip_verify": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -4490,6 +5208,13 @@
                 }
               ],
               "default": null
+            },
+            "claude_account": {
+              "description": "Claude Code only: the Claude account (`ClaudeAccount::id`) the session's panes start under, kept as the session's `PlanSettings::claude_account`. `None` follows the workspace's.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "claude_skip_permissions": {
               "description": "Claude Code only: launch the session's panes with `--dangerously-skip-permissions` (`Some(true)`) or without it, kept as the session's plan-level override. `None` follows the global setting.",
@@ -5245,6 +5970,10 @@
               ],
               "description": "Own limits of each of `commands` (a command's own `[sambl ...]` annotation beats them); refused without `commands`."
             },
+            "no_reuse": {
+              "description": "Run every command, even those an earlier pass stands for (`sambl check run --no-reuse`).",
+              "type": "boolean"
+            },
             "place": {
               "allOf": [
                 {
@@ -5393,6 +6122,27 @@
           "type": "object"
         },
         {
+          "description": "Claude usage (`sambl usage`): the account's limit readings and the token spend per plan and pane in `window` (`five_hour`, the default; `seven_day`; `plan` = everything kept). Read-only; the answer is a [`UsageReport`].",
+          "properties": {
+            "kind": {
+              "enum": [
+                "usage"
+              ],
+              "type": "string"
+            },
+            "window": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Stop a running check (its process tree is killed; `cancelled`).",
           "properties": {
             "by": {
@@ -5419,10 +6169,14 @@
           "type": "object"
         },
         {
-          "description": "Run a finished check again the way it first ran: a Verify plan stage's checks through a retry of the stage (merge included), an after-landing check on the landed base. A worker's own check runs again with `sambl check run`.",
+          "description": "Run a finished check again the way it first ran: a Verify plan stage's checks through a retry of the stage (merge included; with `full`, no repo skipped as unchanged), an after-landing check on the landed base. A worker's own check runs again with `sambl check run`.",
           "properties": {
             "check_id": {
               "type": "string"
+            },
+            "full": {
+              "description": "A Verify plan check: run every command, none skipped for an unchanged repo, until a full run passes.",
+              "type": "boolean"
             },
             "kind": {
               "enum": [
@@ -5507,6 +6261,16 @@
             }
           ]
         },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FinalVerificationScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "when": {
           "anyOf": [
             {
@@ -5526,6 +6290,14 @@
         "none",
         "full-suites",
         "full-suites-e2e"
+      ],
+      "type": "string"
+    },
+    "FinalVerificationScope": {
+      "description": "Whether a Verify plan run after a passing one skips the commands of repos whose tree is what that pass tested (incremental), or runs them all (full). The first verification of a plan is always full.",
+      "enum": [
+        "incremental",
+        "full"
       ],
       "type": "string"
     },
@@ -5582,7 +6354,7 @@
       ]
     },
     "GlobalSettings": {
-      "description": "Daemon-wide preferences; plans may override individual values. `SettingsSet` replaces the whole record, so clients send every field (but `check_host`, which only `SetCheckHost` changes).",
+      "description": "Daemon-wide preferences; plans may override individual values. `SettingsSet` replaces the whole record, so clients send every field (but `check_host`, which only `SetCheckHost` changes, and `claude_accounts`, which it keeps too).",
       "properties": {
         "after_restart": {
           "allOf": [
@@ -5592,6 +6364,15 @@
           ],
           "default": "workers",
           "description": "Which agent panes wake on their own after a daemon restart or crash. Plans may override it."
+        },
+        "agent_commit_reserve_mb": {
+          "description": "Free commit, in MiB, above the daemon floor that heavy work (builds, test runners, node, every check and setup command) leaves to the agents: heavy work stops growing at `commit_floor_mb` plus this. `None` = [`DEFAULT_AGENT_COMMIT_RESERVE_MB`] plus [`AGENT_COMMIT_RESERVE_PER_PANE_MB`] per live pane, at most [`MAX_AUTO_AGENT_COMMIT_RESERVE_MB`] and a sixteenth of the commit limit; 0 = heavy work may use commit down to the daemon floor.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "archived_idle_sleep_minutes": {
           "default": 15,
@@ -5660,6 +6441,38 @@
           ],
           "description": "The Linux box that runs the check commands of every workspace over SSH (`SetCheckHost`, docs/adr/007-remote-check-host.md). `None` = every check runs on this PC. A workspace can turn it off or add to it (`WorkspaceSettings::check_host`). `SettingsSet` keeps it."
         },
+        "check_memory_estimate_mb": {
+          "description": "Memory, in MiB, a check command or setup command run on this PC is expected to need: it waits in its queue (\"waiting: memory, ...\") until the free commit above the heavy floor covers it. `None` = from history: the most the same command (same workspace) committed in its last 5 runs, times 1.25, at least 256 MiB and at most its memory cap; with no history [`DEFAULT_CHECK_MEMORY_ESTIMATE_MB`] ([`DEFAULT_FINAL_CHECK_MEMORY_ESTIMATE_MB`] for a final verification). 0 = checks and setup commands never wait for memory. Windows only (docs/daemon-ops.md, \"Heavy jobs and memory-aware dispatch\").",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "check_reserve_minutes": {
+          "description": "Minutes the first check of this PC's heavy-job queue may wait for memory while later checks that fit pass it (backfill: each needs a free slot and the heavy floor plus its own expected peak free). After that it holds a reserve: no new check passes it until it starts, and the ones running end as they would. `None` = [`DEFAULT_CHECK_RESERVE_MINUTES`]; 0 = no check ever passes one that waits for memory (first come, first served). Windows only (docs/daemon-ops.md, \"Backfill and the reserve\").",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "claude_accounts": {
+          "description": "The Claude accounts Claude Code panes may run under, each its own config folder (docs/investigations/2026-12-multi-account.md, \"Account registry\"). Empty = the default account alone ([`Self::claude_account_registry`]). `SettingsSet` keeps it.",
+          "items": {
+            "$ref": "#/definitions/ClaudeAccount"
+          },
+          "type": "array"
+        },
+        "claude_default_account": {
+          "description": "The Claude account (`ClaudeAccount::id`) fresh Claude Code sessions start under when neither their plan nor their workspace picks one. `None` = the default account (`main`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "claude_permission_minutes": {
           "default": 10,
           "description": "Minutes a Claude Code permission prompt waits for its brief's answer before it falls back to Claude Code's own prompt in the terminal. 0 = permission prompts make no brief. Changes affect sessions launched or resumed after them.",
@@ -5683,6 +6496,29 @@
           "description": "Launch Claude Code sessions with `--dangerously-skip-permissions`. Never applies to omp. Changes affect only new sessions.",
           "type": "boolean"
         },
+        "claude_switch_at_five_hour_pct": {
+          "description": "Percent of an account's 5-hour window at which Claude Code work switches to another account with room (docs/investigations/ 2026-12-multi-account.md, \"Switching\"): new starts go elsewhere and its panes move with their conversations. `None` = [`DEFAULT_CLAUDE_SWITCH_AT_PCT`]. Separate from the usage-near-limit warning items.",
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "claude_switch_at_seven_day_pct": {
+          "description": "The same for the weekly window. `None` = [`DEFAULT_CLAUDE_SWITCH_AT_PCT`].",
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "claude_usage_status_line": {
+          "default": true,
+          "description": "Give Claude Code panes Sambl's usage statusLine (docs/daemon-ops.md, \"Claude usage\"): it writes the account's 5-hour and weekly limit % for `sambl usage`, with bash builtins only, and prints nothing. A pane whose user or project settings define their own `statusLine` never gets it. Workspaces may override it. Changes affect sessions launched or resumed after them.",
+          "type": "boolean"
+        },
         "cloud_workers": {
           "allOf": [
             {
@@ -5696,6 +6532,15 @@
           },
           "description": "Stages that may run their worker as a Claude Code cloud session (docs/adr/009-cloud-workers.md). Off by default; workspaces may override `enabled` (`WorkspaceSettings::cloud_workers`)."
         },
+        "commit_floor_mb": {
+          "description": "Free commit, in MiB, that agent CLIs, their shells and the `sambl` CLI never take: the memory budget leaves it to the daemon and the rest of the machine (the daemon floor). `None` = [`DEFAULT_COMMIT_FLOOR_MB`], at most a sixteenth of the commit limit; 0 = no floor, the budget is only its cap. Windows only (docs/daemon-ops.md, \"Pane memory limit\").",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "default_cli": {
           "allOf": [
             {
@@ -5705,7 +6550,7 @@
           "default": "omp"
         },
         "dispatch_memory_reserve_mb": {
-          "description": "Memory kept free when a worker starts, in MiB: a stage stays queued (\"memory, X free, Y needed\") while the free commit, or the room left in `memory_budget_mb`, is below this plus a worker's estimate (`worker_memory_estimate_mb`), or the available RAM below half of this, and starts by itself once there is room. `None` = [`DEFAULT_DISPATCH_MEMORY_RESERVE_MB`]; 0 = start workers whatever memory is free. Plans may override it.",
+          "description": "Memory kept free when a worker starts, in MiB: a stage stays queued (\"memory, X free, Y needed\") while the free commit, or the room left in `memory_budget_mb`, is below this (at least the heavy floor, `commit_floor_mb` plus `agent_commit_reserve_mb`) plus a worker's estimate (`worker_memory_estimate_mb`), or the available RAM below half of that floor, and starts by itself once there is room. `None` = [`DEFAULT_DISPATCH_MEMORY_RESERVE_MB`]; 0 = start workers whatever memory is free. Plans may override it.",
           "format": "uint64",
           "minimum": 0.0,
           "type": [
@@ -5738,6 +6583,15 @@
             "null"
           ]
         },
+        "memory_wait_brief_minutes": {
+          "description": "Minutes heavy work (a check, a setup command or a worker's start) may wait for memory without a break before the daemon raises one `memory-wait` brief for the user: what waits, what uses memory, \"Sleep idle panes now\" or \"Keep waiting\". `None` = [`DEFAULT_MEMORY_WAIT_BRIEF_MINUTES`]; 0 = never brief, work just waits.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "notifications": {
           "allOf": [
             {
@@ -5759,6 +6613,15 @@
           "minimum": 0.0,
           "type": "integer"
         },
+        "pagefile_disk_margin_mb": {
+          "description": "Free space, in MiB, the memory gates leave on the page file's volume when they count the commit a system-managed (or custom, below its maximum) page file can still add: checks, worker starts and the pane budget count that growth on top of the free commit now, never into the last this-much of the disk. `None` = [`DEFAULT_PAGEFILE_DISK_MARGIN_MB`]. Windows only (docs/daemon-ops.md, \"Page file growth\").",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "testing": {
           "allOf": [
             {
@@ -5766,6 +6629,31 @@
             }
           ],
           "description": "Global layer of the testing chain; unset values follow [`BUILT_IN_TESTING`]."
+        },
+        "token_leak_warn_tokens": {
+          "description": "Leaked Windows kernel tokens (the `Toke` pool tag, read every 5 minutes of awake time) past which the daemon raises one \"reboot soon\" brief for the user, again only after another [`TOKEN_LEAK_WARN_STEP`] or once a restart of Windows freed them. `None` = [`DEFAULT_TOKEN_LEAK_WARN_TOKENS`]; 0 = never warn. Windows only (docs/daemon-ops.md, \"Kernel token leak\").",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "warm_build_dir": {
+          "description": "The warm Rust build's cache folder. `None` = `sambl-warm-build/<instance>` under the daemon's worktree root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warm_build_mb": {
+          "description": "Warm Rust build of checks run on this PC: their commands get sccache as `RUSTC_WRAPPER` with one cache of at most this many MiB for every checkout, so a fresh checkout takes the compiled crates.io dependencies from it instead of compiling them again. Only while sccache is found (the daemon's PATH, then `~/.cargo/bin`) and the daemon has no `RUSTC_WRAPPER` of its own. `None` = [`DEFAULT_WARM_BUILD_MB`]; 0 = off (the cache folder goes once no check runs). docs/daemon-ops.md, \"Warm Rust build\".",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "worker_memory_estimate_mb": {
           "description": "Memory one starting worker is expected to need, in MiB, for `dispatch_memory_reserve_mb`. `None` = [`DEFAULT_WORKER_MEMORY_ESTIMATE_MB`], at most a worker's memory cap.",
@@ -6194,6 +7082,13 @@
             "null"
           ]
         },
+        "claude_account": {
+          "description": "The Claude account (`ClaudeAccount::id`) this plan's fresh Claude Code sessions start under. `None` = inherit: the parent plan's, else `WorkspaceSettings::claude_account`, else `GlobalSettings::claude_default_account`, else the default account (docs/investigations/2026-12-multi-account.md, \"Account choice\").",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "claude_permission_mode": {
           "anyOf": [
             {
@@ -6211,6 +7106,10 @@
             "boolean",
             "null"
           ]
+        },
+        "claude_stay_on_account": {
+          "description": "\"Stay on this account\": the plan's work is never moved to another Claude account by itself, not even at a limit. Off by default.",
+          "type": "boolean"
         },
         "dispatch_memory_reserve_mb": {
           "description": "Plan override of `GlobalSettings::dispatch_memory_reserve_mb` (0 = this plan's workers start whatever memory is free).",
@@ -6982,6 +7881,27 @@
             }
           ],
           "description": "Level a stage runs at unless the orchestrator picks another one within `min_test_level..=max_test_level`."
+        }
+      },
+      "type": "object"
+    },
+    "UsageLimit": {
+      "description": "A Claude usage limit an agent hit (its `StopFailure` hook with error `rate_limit`, docs/investigations/2026-12-usage-display.md).",
+      "properties": {
+        "at": {
+          "description": "When the daemon recorded the hit, epoch milliseconds (empty in `AgentWaiting`).",
+          "type": "string"
+        },
+        "resets_at": {
+          "description": "When the window resets, epoch milliseconds. `None` when unknown: the limit holds until the pane works again.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window": {
+          "description": "Claude Code's window (`rateLimitType`): `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`, `seven_day_overage_included` or `overage`. Empty when unknown.",
+          "type": "string"
         }
       },
       "type": "object"

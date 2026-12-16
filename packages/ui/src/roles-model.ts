@@ -414,12 +414,15 @@ export function releaseView(release: RepoRelease): ReleaseView {
   const triggers = release.push_triggers ?? [];
   const { summary, unchecked } = checksOf(release);
   const ahead = release.ahead ?? 0;
-  const pending = ahead > 0;
+  // Its tip has the tree of its last release: nothing to release.
+  const unchanged = !!release.unchanged_since_release;
+  const pending = ahead > 0 && !unchanged;
   const blocked = release.error ? release.error
     : !release.has_origin ? 'No remote named origin'
-      : !pending ? 'Nothing to push'
-        : (release.behind ?? 0) > 0 ? `${release.base_branch} is ${release.behind} behind origin: bring those in first`
-          : null;
+      : unchanged ? 'Unchanged since its last release: nothing to release'
+        : !pending ? 'Nothing to push'
+          : (release.behind ?? 0) > 0 ? `${release.base_branch} is ${release.behind} behind origin: bring those in first`
+            : null;
   return {
     release,
     label: release.repo || 'the repo',

@@ -26,7 +26,8 @@ const brief = (extra: Partial<Brief> = {}): Brief => ({
   blocks: [{ type: 'choice', options: [{ id: 'keep', label: 'Keep it' }, { id: 'drop', label: 'Drop it' }] }],
   ...extra,
 });
-const second = brief({ id: 'brief-2', title: 'Rename the flag?', created_at: String(Date.now() - 30_000) });
+// Asked before brief-1, so it lists after it (newest first).
+const second = brief({ id: 'brief-2', title: 'Rename the flag?', created_at: String(Date.now() - 90_000) });
 
 let host: HTMLDivElement;
 let root: Root;

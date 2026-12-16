@@ -6,6 +6,12 @@ use super::{fail, has_flag, rpc_result, take_flag, testing, Common};
 
 /// The new notes the flags ask for: `Ok(None)` = read-only.
 pub(crate) fn requested_notes(rest: &[String]) -> Result<Option<String>, String> {
+    requested_text(rest, "plan notes")
+}
+
+/// The new text `--set`, `--file` or `--clear` (empty) of `verb` ask for:
+/// `Ok(None)` = read-only.
+pub(crate) fn requested_text(rest: &[String], verb: &str) -> Result<Option<String>, String> {
     let set = take_flag(rest, "--set", false);
     let file = take_flag(rest, "--file", false);
     let clear = has_flag(rest, "--clear");
@@ -14,10 +20,10 @@ pub(crate) fn requested_notes(rest: &[String]) -> Result<Option<String>, String>
         .filter(|given| **given)
         .count();
     if given > 1 {
-        return Err("plan notes takes one of --set, --file or --clear".into());
+        return Err(format!("{verb} takes one of --set, --file or --clear"));
     }
     if (has_flag(rest, "--set") && set.is_none()) || (has_flag(rest, "--file") && file.is_none()) {
-        return Err("plan notes needs '--set <text>' or '--file <path>'".into());
+        return Err(format!("{verb} needs '--set <text>' or '--file <path>'"));
     }
     if let Some(path) = file {
         return std::fs::read_to_string(&path)

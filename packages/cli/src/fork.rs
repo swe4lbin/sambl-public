@@ -6,7 +6,7 @@ use super::{fail, has_flag, rpc_result, take_flag, testing, Common};
 pub(crate) const FORK_USAGE: &str =
     "sambl plan fork --run <source run ID> [--title <t>] [--done-only] [--json] [common]";
 
-/// What `sambl plan fork --help` prints.
+/// What `sambl plan fork --help` prints after its usage line.
 pub(crate) const FORK_HELP: &str = "\
 Copy a plan in its current state into a new plan, so the two go on separately. The source plan does not change.
 
@@ -54,10 +54,6 @@ pub(crate) fn forked_run(
 }
 
 pub(crate) fn cmd_plan_fork(common: &Common, rest: &[String]) -> ! {
-    if has_flag(rest, "--help") || has_flag(rest, "-h") {
-        println!("usage: {FORK_USAGE}\n\n{FORK_HELP}");
-        std::process::exit(0);
-    }
     let params = fork_params(rest).unwrap_or_else(|error| fail(&error));
     let source = params["run_id"].as_str().unwrap_or_default().to_string();
     let before = super::lean_snapshot(common, false);

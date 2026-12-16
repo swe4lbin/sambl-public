@@ -33,9 +33,12 @@ impl Scratch {
     }
     fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
         let mut cmd = sambl_test_fakes::command(env!("CARGO_BIN_EXE_sambl"));
-        cmd.args(args)
-            .args(["--project", &self.project()])
-            .env("SAMBL_DATA_DIR", self.root.join("data"))
+        cmd.args(args);
+        // stop and ui-url find the daemon by its URL alone: no --project.
+        if !matches!(args, ["daemon", "stop" | "ui-url"]) {
+            cmd.args(["--project", &self.project()]);
+        }
+        cmd.env("SAMBL_DATA_DIR", self.root.join("data"))
             .env(
                 "SAMBL_DAEMON_URL",
                 format!("http://127.0.0.1:{}", self.port),
@@ -427,8 +430,8 @@ fn stop_refuses_inside_a_pane() {
 
 /// `sambl daemon autostart` writes, shows and removes its sign-in entry,
 /// here under a scratch key (`sambl_test_fakes::isolate` never lets a test
-/// reach the real `Run` key either).
-#[cfg(windows)]
+/// reach the real `Run` key either). Private build only (build.rs).
+#[cfg(all(windows, sambl_autostart))]
 #[test]
 fn autostart_on_status_off_round_trip() {
     let scratch = Scratch::new("autostart");

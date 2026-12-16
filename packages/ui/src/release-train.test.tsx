@@ -73,6 +73,23 @@ describe('the release train', () => {
     expect(repo.querySelector('.rt-last')?.textContent).toMatch(/Last pushed main 5b4c3d2\.\.2d9d6a5 3d ago, approved by you/);
   });
 
+  it('shows the last release, and a repo unchanged since it has nothing to release', () => {
+    seed(demoReleases(ago));
+    const line = host.querySelector('.rt-released')!;
+    expect(line.textContent).toMatch(/Last release 2d9d6a5 to main 3d ago \(brief-release-9\), tree 7f1e2d3\. Checks reuse chk-demo-verify-210 while it is unchanged/);
+    expect(line.hasAttribute('data-unchanged')).toBe(false);
+    expect(propose().disabled).toBe(false);
+
+    const [release] = demoReleases(ago);
+    seed([{ ...release, unchanged_since_release: true }]);
+    expect(host.querySelector('.rt-ahead')?.textContent).toBe('unchanged since its last release');
+    expect(host.querySelector('.rt-released')?.getAttribute('data-unchanged')).toBe('true');
+    expect(host.querySelector('.rt-released')?.textContent).toContain(': unchanged since, nothing to release');
+    expect(propose().disabled).toBe(true);
+    expect(propose().title).toBe('Unchanged since its last release: nothing to release');
+    expect(host.querySelector('.rt-empty')?.textContent).toBe('Nothing landed waits for a push.');
+  });
+
   it('marks a failed after-landing check', () => {
     const [release] = demoReleases(ago);
     seed([{ ...release, checks: [{ check_id: 'c', run_id: 'run-218', status: 'fail', failing_command: 'npm test' }] }]);

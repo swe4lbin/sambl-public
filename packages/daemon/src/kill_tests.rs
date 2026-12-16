@@ -22,6 +22,8 @@ fn spawn_fake(d: &mut Daemon, args: &[&str]) -> AgentId {
             native_session: None,
             skip_permissions: None,
             permission_mode: None,
+            claude_account: None,
+            claude_fork_from: None,
         },
     })
     .unwrap();

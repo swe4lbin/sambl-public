@@ -103,9 +103,14 @@ pub(crate) struct InputBox {
 }
 
 /// Lines a dialog footer starts or ends with: under an input box, they
-/// mean the box is not where keys go.
+/// mean the box is not where keys go. Any case: Claude Code 2.1.348 draws
+/// "enter to confirm · esc to cancel".
 fn is_footer(text: &str) -> bool {
-    text.starts_with(FOOTER_START) || FOOTER_KEYS.iter().any(|keys| text.contains(keys))
+    let text = text.to_lowercase();
+    text.starts_with(&FOOTER_START.to_lowercase())
+        || FOOTER_KEYS
+            .iter()
+            .any(|keys| text.contains(&keys.to_lowercase()))
 }
 
 /// Only status lines below `row`: a few, none of them a dialog footer.
@@ -423,10 +428,12 @@ pub(crate) fn parse_dialog(screen: &str) -> Option<Vec<String>> {
     let filled: Vec<usize> = (0..lines.len())
         .filter(|row| !unframed(lines[*row]).is_empty() && !is_rule(lines[*row]))
         .collect();
-    let footer = filled.iter().rev().take(FOOTER_TAIL).copied().find(|row| {
-        let text = unframed(lines[*row]);
-        text.starts_with(FOOTER_START) || FOOTER_KEYS.iter().any(|keys| text.contains(keys))
-    })?;
+    let footer = filled
+        .iter()
+        .rev()
+        .take(FOOTER_TAIL)
+        .copied()
+        .find(|row| is_footer(unframed(lines[*row])))?;
     // Claude Code frames its input box with rules: a footer above one is
     // conversation text.
     if lines[footer + 1..].iter().any(|line| is_rule(line)) {
@@ -541,6 +548,13 @@ fn framed_selection(screen: &str) -> bool {
         })
 }
 
+/// Claude Code's first-run or signed-out screens: the login method
+/// picker, and the theme picker that starts onboarding.
+pub(crate) fn login_screen(screen: &str) -> bool {
+    screen.contains("Select login method")
+        || screen.contains("Choose the text style that looks best with your terminal")
+}
+
 /// The daemon's screen watches of live agent panes.
 #[derive(Debug, Default)]
 pub(crate) struct DialogState {
@@ -579,6 +593,11 @@ struct DialogWatch {
     covered: bool,
     /// Claude Code's status line says a turn runs ([`turn_running`]).
     busy: bool,
+    /// Claude Code shows its login screen or theme picker
+    /// ([`login_screen`]): its account needs setup.
+    login: bool,
+    /// That was noted for the pane's account (once per showing).
+    login_noted: bool,
     /// The lines the attention item shows, while it is up.
     raised: Option<Vec<String>>,
     /// The pane's size, read once from the panes table and kept in step by
@@ -611,6 +630,7 @@ pub(crate) struct Looked {
     input: Option<InputBox>,
     covered: bool,
     busy: bool,
+    login: bool,
 }
 
 impl Look {
@@ -631,8 +651,10 @@ impl Look {
             .flatten();
         let input = input_box_styled(&shown, || term.typed_rows(), cli);
         let busy = cli == AgentCli::Claude && turn_running(&shown);
+        let login = cli == AgentCli::Claude && login_screen(&shown);
         Looked {
             busy,
+            login,
             agent: self.agent,
             covered: lines.is_some() || covers_input(&shown),
             term,
@@ -782,6 +804,8 @@ impl Daemon {
                     trust: false,
                     covered: false,
                     busy: false,
+                    login: false,
+                    login_noted: false,
                     raised: None,
                     size,
                 },
@@ -850,6 +874,10 @@ impl Daemon {
         watch.input = looked.input;
         watch.trust = looked.trust;
         watch.busy = looked.busy;
+        watch.login = looked.login;
+        if !looked.login {
+            watch.login_noted = false;
+        }
     }
 
     /// Looks the pump takes at every live agent's screen, drawn outside the
@@ -927,6 +955,18 @@ impl Daemon {
             let Some((pane_id, _)) = watch.pane.clone() else {
                 continue;
             };
+            // Signed out, or never set up: its account needs setup
+            // (`claude_setup`).
+            if watch.login && !watch.login_noted {
+                if let Some(watch) = self.dialogs.watches.get_mut(&agent.0) {
+                    watch.login_noted = true;
+                }
+                tracing::warn!(pane = %pane_id.0, agent = %agent.0, "Claude Code shows its login screen");
+                seqs.extend(self.note_claude_login_screen(&pane_id)?);
+            }
+            let Some(watch) = self.dialogs.watches.get(&agent.0) else {
+                continue;
+            };
             if watch.lines == watch.raised {
                 continue;
             }
@@ -988,6 +1028,14 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lowercase_footer_is_a_footer() {
+        // Claude Code 2.1.348 (2026-12-15).
+        assert!(is_footer("enter to confirm \u{00B7} esc to cancel"));
+        assert!(is_footer("Enter to confirm \u{00B7} Esc to cancel"));
+        assert!(!is_footer("? for shortcuts"));
+    }
 
     /// The dialog Claude Code 2.1.283 opened after its first answer (final
     /// verification of run-29635), under the conversation.

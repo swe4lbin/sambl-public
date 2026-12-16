@@ -106,6 +106,7 @@ impl SetupJob {
             log_path: Some(self.log_path.to_string_lossy().into_owned()),
             output_tail: None,
             lockfile_key: self.lockfile_key.clone(),
+            peak_commit: None,
         }
     }
 }
@@ -119,6 +120,9 @@ pub(crate) struct SetupRun {
     pub(crate) tail: String,
     /// Its exit code, when it exited by itself.
     pub(crate) exit_code: Option<i32>,
+    /// Peak commit of its tree (its own memory job's), for the command's
+    /// next estimate.
+    pub(crate) peak: Option<u64>,
 }
 
 /// Run `job` until it exits, times out or `stop` is set. Blocking.
@@ -131,6 +135,12 @@ pub(crate) fn run(job: &SetupJob, stop: &AtomicBool) -> SetupRun {
         result,
         tail: tail(&job.log_path),
         exit_code,
+        peak: job
+            .memory
+            .as_deref()
+            .and_then(|memory| memory.memory().ok())
+            .map(|memory| memory.peak_job)
+            .filter(|peak| *peak > 0),
     }
 }
 
@@ -242,7 +252,9 @@ fn capped_out(memory: &sambl_natives::memory::MemoryJob) -> Option<u64> {
     (used.limit > 0 && used.peak_job.saturating_add(64 << 20) >= used.limit).then_some(used.limit)
 }
 
-/// `command` run by the platform shell, without a console window.
+/// `command` run by the platform shell, without a console window. On
+/// Windows its `git` is the real one, not Git's launcher
+/// (`sambl_natives::git::child_path`).
 pub(crate) fn shell(command: &str) -> std::process::Command {
     #[cfg(windows)]
     {
@@ -251,7 +263,11 @@ pub(crate) fn shell(command: &str) -> std::process::Command {
         // `/S` drops the outer quotes and runs the rest exactly as typed.
         shell
             .args(["/D", "/S", "/C"])
-            .raw_arg(format!("\"{command}\""));
+            .raw_arg(format!("\"{command}\""))
+            .env(
+                "PATH",
+                sambl_natives::git::child_path(&std::env::var_os("PATH").unwrap_or_default()),
+            );
         shell
     }
     #[cfg(not(windows))]
@@ -558,8 +574,10 @@ impl Daemon {
         let limit = self.pane_memory_limit(plan.as_ref(), true)?;
         for job in &mut jobs {
             job.budget = self.memory_budget()?;
-            job.memory = self.memory.job(limit).map(Arc::new);
+            job.memory = self.memory.setup_job(limit);
         }
+        // Heavy jobs: each gets its share of the commit above the floor.
+        self.resize_heavy_jobs();
         for job in &jobs {
             seqs.push(self.journal.append(&Event::AttemptSetupUpdated {
                 attempt_id: attempt_id.clone(),
@@ -598,6 +616,7 @@ impl Daemon {
                             result: Err("the setup command's thread panicked".into()),
                             tail: String::new(),
                             exit_code: None,
+                            peak: None,
                         });
                 // The attempt fails anyway: its other commands stop.
                 if run.result.is_err() {
@@ -632,6 +651,8 @@ impl Daemon {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
         );
         let mut seqs = Vec::new();
+        // Their heavy jobs are gone: their shares go to the others.
+        let ended = !finished.is_empty();
         for Finished { job, run } in finished {
             let mut record = job.record(match run.result {
                 Ok(()) => SetupStatus::Done,
@@ -640,6 +661,16 @@ impl Daemon {
             record.duration_ms = Some(run.duration.as_millis() as u64);
             record.error = run.result.as_ref().err().cloned();
             record.output_tail = (!run.tail.is_empty()).then(|| run.tail.clone());
+            record.peak_commit = run.peak;
+            if let Some(peak) = run.peak {
+                if let Some(run_id) = self
+                    .journal
+                    .attempt(&job.attempt_id)?
+                    .map(|attempt| attempt.run_id)
+                {
+                    self.record_command_peak(&run_id, &job.command, peak);
+                }
+            }
             match &run.result {
                 Ok(()) => {
                     tracing::info!(attempt = %job.attempt_id, repo = %job.repo, ms = run.duration.as_millis() as u64, "setup command done")
@@ -693,6 +724,9 @@ impl Daemon {
                     pending.failure,
                 )?);
             }
+        }
+        if ended {
+            self.resize_heavy_jobs();
         }
         Ok(seqs)
     }
@@ -790,11 +824,14 @@ impl Daemon {
                 // Like a worker's start: not while it would not fit in
                 // memory. The CLI asks again until it does.
                 let key = format!("setup {attempt_id} {rel}");
+                let cap = self.pane_memory_limit(self.run_by_id(&attempt.run_id).as_ref(), true)?;
+                let estimate = self.command_estimate(&attempt.run_id, &job.command, false, cap)?;
                 if let Some(wait) = self.start_memory_hold(
                     &key,
                     &attempt.run_id,
                     Some(attempt_id),
                     "a setup command",
+                    estimate,
                 )? {
                     return Err(DaemonError::Rejected(format!(
                         "{WAITING_FOR_SETUP} of {rel} (`{}`) to start, {wait}; `sambl worker repo add {rel}` succeeds once it is done",

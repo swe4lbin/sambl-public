@@ -14,6 +14,7 @@ import { PlanTestingFields } from './TestingSettings';
 import { PlanNotesField } from './PlanNotes';
 import { BusyLabel, useInflight } from './Busy';
 import { runKey } from './inflight';
+import { accountLabel, accountsShown, inheritLabel, pickableAccounts, planAccountChain, resolveAccount } from './claude-accounts-model';
 
 type Option<T> = { value: T; label: string; summary: string };
 
@@ -40,7 +41,7 @@ const FINISHED: Option<boolean>[] = [
   { value: true, label: 'Keep', summary: 'Keep finished' },
 ];
 
-type Key = 'agent_cli' | 'claude_skip_permissions' | 'claude_permission_mode' | 'auto_accept_stages' | 'auto_accept_knowledge' | 'granularity' | 'worker_assignment' | 'start_policy' | 'worktree_policy' | 'keep_completed_workers' | 'orchestrator_idle_sleep_minutes' | 'archived_idle_sleep_minutes' | 'after_restart' | 'memory_limit_mb' | 'dispatch_memory_reserve_mb' | 'worker_stall_minutes';
+type Key = 'agent_cli' | 'claude_skip_permissions' | 'claude_permission_mode' | 'auto_accept_stages' | 'auto_accept_knowledge' | 'granularity' | 'worker_assignment' | 'start_policy' | 'worktree_policy' | 'keep_completed_workers' | 'orchestrator_idle_sleep_minutes' | 'archived_idle_sleep_minutes' | 'after_restart' | 'memory_limit_mb' | 'dispatch_memory_reserve_mb' | 'worker_stall_minutes' | 'claude_account' | 'claude_stay_on_account';
 type Values = {
   agent_cli: AgentCli | null;
   claude_skip_permissions: boolean | null;
@@ -64,6 +65,9 @@ type Values = {
   dispatch_memory_reserve_mb: number | null;
   /** 0 = off, `null` follows Settings. */
   worker_stall_minutes: number | null;
+  /** A Claude account's id; `null` inherits (parent plan, workspace, Settings). */
+  claude_account: string | null;
+  claude_stay_on_account: boolean;
 };
 
 /** Settings with the daemon's defaults filled in, so values compare exactly. */
@@ -85,6 +89,8 @@ function valuesOf(settings: PlanSettings): Values {
     memory_limit_mb: settings.memory_limit_mb ?? null,
     dispatch_memory_reserve_mb: settings.dispatch_memory_reserve_mb ?? null,
     worker_stall_minutes: settings.worker_stall_minutes ?? null,
+    claude_account: settings.claude_account ?? null,
+    claude_stay_on_account: settings.claude_stay_on_account ?? false,
   };
 }
 
@@ -95,6 +101,8 @@ function valuesOf(settings: PlanSettings): Values {
 function settingsToSend(settings: PlanSettings, values: Values, patch: Partial<PlanSettings>): PlanSettings {
   const next: PlanSettings = { ...settings, ...values, ...patch };
   if (next.claude_permission_mode == null) delete next.claude_permission_mode;
+  if (next.claude_account == null) delete next.claude_account;
+  if (!next.claude_stay_on_account) delete next.claude_stay_on_account;
   return next;
 }
 
@@ -406,6 +414,51 @@ function FamilyFields({ run, uid, live, lastField, setLastField }: { run: RunSum
   </>;
 }
 
+type FieldProps = { id: string; saved: boolean; error?: string; saving: boolean; slowHint?: string };
+
+/**
+ * "Claude account": Inherit (what the parent plan, workspace or Settings
+ * pick, named) or one of the enabled, ready accounts; and "Stay on this
+ * account". Shown while more than one account is enabled or the plan
+ * already picks one; new Claude sessions of the plan start on it.
+ */
+function ClaudeAccountFields({ run, field, value, stay, claude, disabled, onAccount, onStay }: {
+  run: RunSummary; field: (key: Key) => FieldProps; value: string | null; stay: boolean; claude: boolean; disabled: boolean;
+  onAccount: (value: string | null) => void; onStay: (value: boolean) => void;
+}) {
+  const accounts = usePool((s) => s.claudeAccounts);
+  const runs = usePool((s) => s.runs);
+  const workspace = usePool((s) => s.workspaceClaudeAccount[workspaceKey(run.root, run.id)]);
+  const global = usePool((s) => s.globalSettings.claude_default_account);
+  if (!accountsShown(accounts) && !value && !stay) return null;
+  // What Inherit gives: the chain without the plan's own pick.
+  const inherited = resolveAccount(accounts, [null, ...planAccountChain(runs, run.id).slice(1)], workspace, global);
+  const offered = pickableAccounts(accounts);
+  const kept = value && !offered.some((account) => account.id === value) ? value : null;
+  const id = field('claude_account').id;
+  const stayField = field('claude_stay_on_account');
+  return <>
+    <Field {...field('claude_account')} label="Claude account" help={claude
+      ? 'New Claude Code sessions of this plan (orchestrator and workers) start on it; running and sleeping ones keep theirs. Subplans inherit it unless they pick their own.'
+      : 'Used once this plan runs Claude Code. Subplans inherit it unless they pick their own.'}>
+      <select id={id} className="ps-select" aria-labelledby={`${id}-label`} aria-describedby={`${id}-help`} value={value ?? 'inherit'} disabled={disabled}
+        onChange={(event) => onAccount(event.target.value === 'inherit' ? null : event.target.value)}>
+        <option value="inherit">{inheritLabel(inherited)}</option>
+        {offered.map((account) => <option key={account.id} value={account.id}>{account.label || account.id}</option>)}
+        {kept && <option value={kept}>{accountLabel(accounts, kept)} (not available)</option>}
+      </select>
+    </Field>
+    <Field {...stayField} label="Stay on this account" help="On: Sambl never moves this plan's work to another Claude account by itself, not even at a limit; it waits for the reset instead.">
+      <Segmented labelId={`${stayField.id}-label`} options={STAY} value={stay} disabled={disabled} onChange={onStay} />
+    </Field>
+  </>;
+}
+
+const STAY: Option<boolean>[] = [
+  { value: false, label: 'Off', summary: 'May move' },
+  { value: true, label: 'On', summary: 'Stays' },
+];
+
 /**
  * Plan settings panel. OrchView renders it inside the plan panel, so it opens
  * over the plan and never over the orchestrator terminal. Changes apply
@@ -507,6 +560,9 @@ export function PlanSettingsPanel({ run, onClose }: { run: RunSummary; onClose: 
         <PermissionModeField {...field('claude_permission_mode')} value={shown.claude_permission_mode} globalValue={globalPermissionMode}
           claude={(shown.agent_cli ?? globalCli) === 'claude'} skip={shown.claude_skip_permissions ?? globalSkip} live={live}
           onChange={(value) => change('claude_permission_mode', value)} />
+        <ClaudeAccountFields run={run} field={field} value={shown.claude_account} stay={shown.claude_stay_on_account}
+          claude={(shown.agent_cli ?? globalCli) === 'claude'} disabled={!live && !demo}
+          onAccount={(value) => change('claude_account', value)} onStay={(value) => change('claude_stay_on_account', value)} />
         <AutoAcceptField {...field('auto_accept_stages')} label="Auto-accept proposed stages" value={shown.auto_accept_stages} globalValue={globalAutoStages}
           what="Proposed steps are accepted at once; Step start still decides when they start." disabled={!live && !demo} onChange={(value) => change('auto_accept_stages', value)} />
         <AutoAcceptField {...field('auto_accept_knowledge')} label="Auto-accept knowledge" value={shown.auto_accept_knowledge} globalValue={globalAutoKnowledge}

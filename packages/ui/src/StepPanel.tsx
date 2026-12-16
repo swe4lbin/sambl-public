@@ -167,6 +167,7 @@ export function StepFacts({ stage, paneId, pendingWord, onOpenChecks, onEditLeve
         <dt>Testing</dt>
         <dd><TestLevelChip stage={stage} plan={planLevels} editable={!!onEditLevel} onEdit={onEditLevel ?? (() => undefined)} /></dd>
         {stage.runsOn && <><dt>Runs on</dt><dd><RunsOnChip stage={stage} /></dd></>}
+        {stage.localReason && <><dt>Local because</dt><dd className="sp-local-reason">{stage.localReason}</dd></>}
         {branch && <><dt>Branch</dt><dd className="sp-branch" title={branch}><span className="sp-ellipsis">{branch}</span></dd></>}
       </dl>
       {last && (

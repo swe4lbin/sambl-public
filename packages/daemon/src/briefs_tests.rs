@@ -35,6 +35,8 @@ fn running_attempt(daemon: &mut Daemon, run: &RunId, agent: &AgentId, attempt: &
                 risk_accepted: None,
                 auto_added: false,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             },
             after: None,
         })
@@ -44,7 +46,10 @@ fn running_attempt(daemon: &mut Daemon, run: &RunId, agent: &AgentId, attempt: &
         .append(&Event::AttemptCreated {
             attempt: StageAttempt {
                 briefed_knowledge: Vec::new(),
+                start_commits: Vec::new(),
                 cloud: None,
+                handover: None,
+                brief_sections: None,
                 id: attempt.into(),
                 run_id: run.clone(),
                 stage_id: StageId(format!("stage-{attempt}")),
@@ -572,6 +577,8 @@ fn the_proposed_stages_brief_accepts_the_picked_stages_and_removes_the_rest() {
                 test_level_reason: None,
                 by: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
     }
@@ -754,12 +761,16 @@ fn permission_briefs_answer_the_hook_and_always_extends_the_session_allowlist() 
                         skip_permissions: Some(false),
                         permission_mode: None,
                         allowed_tools: Vec::new(),
+                        claude_account: None,
+                        claude_fork_from: None,
                     },
                     cols: 80,
                     rows: 24,
                 }),
                 sleeping: None,
                 trust_accepted: None,
+                usage_limit: None,
+                account_move: None,
             },
         })
         .unwrap();
@@ -1077,6 +1088,8 @@ fn a_dismissed_proposed_stages_brief_comes_back_only_when_the_set_changes() {
                 test_level_reason: None,
                 by: None,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             })
             .unwrap();
     };
@@ -1466,6 +1479,8 @@ fn tick_briefs_with_many_briefs_stays_within_its_budget() {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
     let template = raise(

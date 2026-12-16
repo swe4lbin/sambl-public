@@ -9,6 +9,7 @@ import { useVisiblePaneCount } from './WorkFilterBar';
 import { SleepButton, SleepingPane } from './SleepingPane';
 import { PaneBriefBanner } from './PaneBriefBanner';
 import { TrustedChip } from './TrustedChip';
+import { AccountChip, MoveAccountAction, paneAccountId } from './AccountChip';
 import { ErrorBoundary } from './ErrorBoundary';
 import { startingSessionStep } from './sessions-model';
 import { agentGlyph, movePane, paneTileState, paneWhere, type PaneMove } from './terminals-model';
@@ -255,6 +256,9 @@ const PaneTile = memo(function PaneTile({ pane: p, view, now, focused, orchestra
             </span>
           )}
         </span>
+        <AccountChip accountId={paneAccountId(meta)} />
+        {/* A standing role takes its workspace's account at its next refresh. */}
+        {!p.id.startsWith('pane-role-') && <MoveAccountAction paneId={p.id} title={p.title} meta={meta} />}
         {meta?.trustAccepted && <TrustedChip trust={meta.trustAccepted} />}
         {meta?.skipPermissions && <span className="pane-skip" title="Claude Code runs every tool without asking, including file edits and shell commands.">skip perms</span>}
         <span className={'state ' + activity.toLowerCase()} data-tile-state={state.mark}>

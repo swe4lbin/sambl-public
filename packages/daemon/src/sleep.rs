@@ -13,6 +13,16 @@
 //! `messages-waiting` attention item says so. A pane resumed from a restart sleep
 //! is first told what happened (`restart_notice`); a running worker that
 //! cannot be resumed starts fresh in the same attempt and checkout.
+//!
+//! An agent that exits by itself while its pane is awake (it crashed, was
+//! refused memory, or quit) leaves the pane asleep as exited
+//! ([`SleepReason::Exited`]), so it wakes like any sleeping pane instead of
+//! sitting dead forever (docs/investigations/oom-2026-12-04.md, stage 4).
+//! A queued wake that fails, or whose agent dies before it is ready, is
+//! tried again after [`wake_retry_delay`]; queued wakes wait for memory
+//! (`memory::wake_allowed`). An orchestrator launched because the old one
+//! could not be woken replaces the run's older orchestrator panes
+//! (`PaneReplaced`): they are closed, so no restart revives them beside it.
 
 use crate::deliver::{Confirm, Held, Outgoing, Submit, Typed};
 use crate::restart_notice::{OwedNotice, RestartInfo, INTERRUPTED_BRIEF};
@@ -35,6 +45,48 @@ const QUEUED_MESSAGE_EXPIRY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Least time between two sweeps for queued messages nobody will read.
 const EXPIRY_SWEEP_MS: u64 = 60_000;
+
+const MINUTE_MS: u64 = 60_000;
+
+/// Exit code of a process Windows could not give the commit to start
+/// (`STATUS_COMMITMENT_LIMIT`): claude.exe failed so 4 times on 2026-12-04.
+pub(crate) const STATUS_COMMITMENT_LIMIT: u32 = 0xC000_012D;
+
+/// Wait (ms) before the next try of a queued wake that failed `failures`
+/// times in a row: 1, 2, 5, then 10 minutes; `None` once it failed
+/// [`PANE_WAKE_TRIES`] times (Sambl gives up and raises an item). A start
+/// refused for commit uses up no try (`failures` stays) and waits for
+/// memory too.
+pub(crate) fn wake_retry_delay(failures: u32) -> Option<u64> {
+    if failures >= PANE_WAKE_TRIES {
+        return None;
+    }
+    let minutes = match failures {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 5,
+        _ => 10,
+    };
+    Some(minutes * MINUTE_MS)
+}
+
+/// Whether a wake's error says Windows refused its agent the commit to
+/// start ("spawn claude exited 3221225773").
+fn commit_refused(error: &str) -> bool {
+    error.contains(&format!("exited {STATUS_COMMITMENT_LIMIT}"))
+}
+
+/// A failed queued wake waiting for its next try ([`wake_retry_delay`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WakeRetry {
+    /// Failed tries in a row that counted.
+    pub failures: u32,
+    /// When the wait started and when it ends (daemon clock ms).
+    pub set: u64,
+    pub due: u64,
+    /// The last failure, for the item raised when Sambl gives up.
+    pub error: String,
+}
 
 /// What became of a message's recipient (`Daemon::queued_recipient`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,6 +366,11 @@ pub(crate) struct SleepState {
     pub resumed_workers: HashMap<String, String>,
     /// Role wakes, the loop guard's counts and refused state saves.
     pub roles: crate::role_panes::RoleRuntime,
+    /// Agents whose wake ended before they were ready, seen by `pump_wakes`
+    /// before `poll_exits` reaped them: their exit is a failed start.
+    pub start_failed: HashSet<String>,
+    /// Failed queued wakes waiting for their next try, by pane.
+    pub wake_retries: HashMap<String, WakeRetry>,
 }
 
 pub(crate) fn is_orchestrator(pane: &Pane) -> bool {
@@ -885,7 +942,9 @@ impl Daemon {
             return Ok(Vec::new());
         }
         let wall = Self::now_millis();
-        let attempts = self.journal.attempts()?;
+        // Ids and agents only: decoding every attempt asked for a 4 MiB
+        // block each minute on a long-used journal.
+        let attempts = self.journal.attempt_agents()?;
         let mut stale: Vec<(String, PaneId, &'static str)> = Vec::new();
         for (id, pane_id) in self.pending()?.clone() {
             if self.pane_agent(&pane_id)?.is_some() {
@@ -895,13 +954,10 @@ impl Daemon {
             // One for a worker is settled by `settle_undeliverable`: moved to
             // its stage's newer worker, or archived once its stage is over
             // (a retry may still take it). Only a week's wait ends it here.
-            let worker = attempts.iter().any(|attempt| {
-                pane_id.0 == format!("pane-{}", attempt.id)
+            let worker = attempts.iter().any(|(attempt, agent)| {
+                pane_id.0 == format!("pane-{attempt}")
                     || message.as_ref().is_some_and(|message| {
-                        attempt
-                            .agent_id
-                            .as_ref()
-                            .is_some_and(|agent| agent.0 == message.to)
+                        agent.as_ref().is_some_and(|agent| *agent == message.to)
                     })
             });
             if let Some(message) = message.as_ref().filter(|_| worker) {
@@ -1197,6 +1253,15 @@ impl Daemon {
         if fresh {
             return Ok(Self::fresh_launch(profile));
         }
+        // A move to another account waiting for this wake resumes there
+        // (`account_move`).
+        let profile = match self.wake_move(pane, &profile) {
+            Ok(moved) => moved.unwrap_or(profile),
+            Err(reason) => {
+                tracing::warn!(pane = %pane.id.0, %reason, "account move cannot happen; waking on the old account");
+                profile
+            }
+        };
         match self.recovery_argv(&pane.id, &restart.cwd, &profile, &mut HashSet::new()) {
             Ok(Some(argv)) => Ok(Launch {
                 binary: profile.binary.clone(),
@@ -1382,6 +1447,7 @@ impl Daemon {
         // Its queued messages go in now.
         let mut seqs = vec![seq];
         seqs.extend(self.clear_attention(&messages_waiting_attention_id(pane_id))?);
+        seqs.extend(self.clear_attention(&pane_wake_failed_attention_id(pane_id))?);
         if let Some(agent_id) = self.pane_agent(pane_id)? {
             self.sleep.waking.insert(
                 pane_id.0.clone(),
@@ -1413,15 +1479,28 @@ impl Daemon {
             if self.pane_agent(pane_id)?.is_some() {
                 return Ok(Vec::new());
             }
-            return Err(DaemonError::Rejected(format!(
-                "pane {} is not asleep",
-                pane_id.0
-            )));
+            // Its agent is gone (one that died before Exited sleeps were
+            // recorded): it sleeps as exited, then wakes like any.
+            let Some(mut seqs) = self.sleep_dead_pane(pane_id)? else {
+                return Err(DaemonError::Rejected(format!(
+                    "pane {} is not asleep",
+                    pane_id.0
+                )));
+            };
+            seqs.extend(self.wake_pane(pane_id, fresh)?);
+            return Ok(seqs);
         }
         self.sleep.queue.retain(|queued| queued.pane_id != *pane_id);
         if let Some(attempt) = self.active_worker_pane(&pane)? {
             return self.wake_worker(&attempt, pane_id);
         }
+        // A move waiting for this wake goes where there is room now
+        // (`account_switch`).
+        let (pane, mut settled) = if fresh {
+            (pane, Vec::new())
+        } else {
+            self.settle_wake_move(&pane)?
+        };
         let launch = match self.wake_launch(&pane, fresh) {
             Ok(launch) => launch,
             Err(reason) => {
@@ -1441,6 +1520,7 @@ impl Daemon {
                 pane_id.0
             )));
         };
+        let launched = launch.profile.clone();
         if let Err(error) = self.spawn_session(
             pane.run_id.clone(),
             pane.id.clone(),
@@ -1462,7 +1542,9 @@ impl Daemon {
             )));
         }
         tracing::info!(pane = %pane_id.0, fresh, resumed = launch.resuming, "pane woken");
-        let seqs = self.woken(pane_id, fresh)?;
+        let mut seqs = std::mem::take(&mut settled);
+        seqs.extend(self.woken(pane_id, fresh)?);
+        seqs.extend(self.after_wake_move(&pane, &restart.profile, &launched)?);
         if launch.resuming {
             self.owe_restart_notice(&pane, None)?;
         }
@@ -1515,6 +1597,9 @@ impl Daemon {
         let counted = Self::counted_attempts(&attempts, &attempt);
         let stage = self.stage_for_run(&attempt.run_id, &attempt.stage_id)?;
         let pane = self.pane(pane_id)?;
+        // A move waiting for this wake goes where there is room now
+        // (`account_switch`).
+        let (pane, settled) = self.settle_wake_move(&pane)?;
         let Some(restart) = pane.restart.clone() else {
             return self.fail_restarted_attempt(
                 &attempt,
@@ -1523,7 +1608,16 @@ impl Daemon {
                 "daemon restart could not relaunch worker".into(),
             );
         };
-        let profile = restart.profile;
+        let before = restart.profile;
+        // A move to another account waiting for this wake resumes there
+        // (`account_move`).
+        let profile = match self.wake_move(&pane, &before) {
+            Ok(moved) => moved.unwrap_or_else(|| before.clone()),
+            Err(reason) => {
+                tracing::warn!(pane = %pane.id.0, %reason, "account move cannot happen; waking the worker on the old account");
+                before.clone()
+            }
+        };
         match self.recovery_argv(&pane.id, &restart.cwd, &profile, &mut HashSet::new()) {
             Err(error) => {
                 tracing::warn!(pane = %pane.id.0, %error, "native session metadata is invalid or ambiguous; starting the worker fresh");
@@ -1543,13 +1637,15 @@ impl Daemon {
                 Some(attempt.id.clone()),
             ) {
                 Ok(seq) => {
-                    let mut seqs = vec![seq];
+                    let mut seqs = settled;
+                    seqs.push(seq);
                     seqs.extend(self.woken(&pane.id, false)?);
                     if let Some(agent) = self.pane_agent(&pane.id)? {
                         self.sleep
                             .resumed_workers
                             .insert(agent.0, attempt.id.clone());
                     }
+                    seqs.extend(self.after_wake_move(&pane, &before, &profile)?);
                     self.owe_restart_notice(&pane, Some(attempt.id.clone()))?;
                     return Ok(seqs);
                 }
@@ -1692,6 +1788,307 @@ impl Daemon {
         Ok(seqs)
     }
 
+    /// `pane`, an agent pane whose agent is gone while it was awake (it
+    /// crashed, was refused memory, or quit), sleeps as exited
+    /// ([`SleepReason::Exited`]) with `screen` as its last screen: `pane
+    /// wake` and queued messages resume it like any sleeping pane.
+    pub(crate) fn mark_exited(
+        &mut self,
+        pane: &Pane,
+        screen: String,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let cannot_resume = self.wake_launch(pane, false).err();
+        let seq = self.journal.append(&Event::PaneSlept {
+            pane_id: pane.id.clone(),
+            sleep: PaneSleep {
+                reason: SleepReason::Exited,
+                at: self.now().to_string(),
+                screen,
+                cannot_resume,
+            },
+        })?;
+        self.forget_pane(&pane.id);
+        Ok(vec![seq])
+    }
+
+    /// Whether `pane` is an agent pane that sleeps as exited when its agent
+    /// is gone: not a plain terminal, a role's pane (roles wake fresh on
+    /// their own) or a worker's (its attempt settles the exit), and with no
+    /// other live agent in it.
+    fn exits_to_sleep(&self, pane: &Pane, agent: Option<&AgentId>) -> Result<bool, DaemonError> {
+        if pane.sleeping.is_some()
+            || !agent_pane(pane)
+            || self.role_of_pane(&pane.id).is_some()
+            || self.pane_agent(&pane.id)?.is_some()
+        {
+            return Ok(false);
+        }
+        let worker = self.journal.attempts()?.iter().any(|attempt| {
+            pane.id.0 == format!("pane-{}", attempt.id)
+                || (agent.is_some() && attempt.agent_id.as_ref() == agent)
+        });
+        Ok(!worker)
+    }
+
+    /// `pane_id`, if it is an agent pane left awake with no live agent (its
+    /// agent died before this daemon recorded it, or under a daemon from
+    /// before Exited sleeps), sleeps as exited now. `None`: no such pane.
+    pub(crate) fn sleep_dead_pane(
+        &mut self,
+        pane_id: &PaneId,
+    ) -> Result<Option<Vec<u64>>, DaemonError> {
+        let Some(pane) = self.journal.pane(pane_id)? else {
+            return Ok(None);
+        };
+        if !self.exits_to_sleep(&pane, None)? {
+            return Ok(None);
+        }
+        let screen = self.capture_screen(&pane, None);
+        tracing::info!(pane = %pane_id.0, "pane without a live agent sleeps as exited");
+        self.mark_exited(&pane, screen).map(Some)
+    }
+
+    /// Agent `agent_id` exited by itself with `code` (`poll_exits`; not the
+    /// worker of a running attempt). Its pane sleeps as exited, with the
+    /// agent's last screen. An exit before its wake was ready is a failed
+    /// start, tried again ([`Self::wake_retry`]); otherwise messages already
+    /// queued for it wake it again a minute later, paced the same way, so a
+    /// pane that dies at every wake is not relaunched in a loop.
+    pub(crate) fn agent_exited(
+        &mut self,
+        agent_id: &AgentId,
+        code: u32,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let failed_start = self.sleep.start_failed.remove(&agent_id.0);
+        let pane_id = match self.ring_panes.get(&agent_id.0) {
+            Some(pane) => pane.clone(),
+            None => match self.journal.agent_pane(agent_id)? {
+                Some(pane) => pane,
+                None => return Ok(Vec::new()),
+            },
+        };
+        let failed_start = failed_start
+            || self
+                .sleep
+                .waking
+                .get(&pane_id.0)
+                .is_some_and(|waking| waking.agent_id == *agent_id);
+        let Some(pane) = self.journal.pane(&pane_id)? else {
+            return Ok(Vec::new());
+        };
+        // An archived plan's dead pane is closed by upkeep instead.
+        if !self.exits_to_sleep(&pane, Some(agent_id))? || self.plan_archived(&pane)? {
+            return Ok(Vec::new());
+        }
+        tracing::warn!(pane = %pane_id.0, agent = %agent_id.0, code, failed_start, "agent exited while its pane was awake; the pane sleeps as exited and wakes again like any sleeping pane");
+        let screen = self.capture_screen(&pane, Some(agent_id));
+        let mut seqs = self.mark_exited(&pane, screen)?;
+        if failed_start {
+            let error = format!("its agent exited with code {code} before it was ready");
+            seqs.extend(self.wake_retry(&pane_id, &error, code != STATUS_COMMITMENT_LIMIT)?);
+        } else if self.has_pending_for(&pane_id)? {
+            seqs.extend(self.wake_retry(&pane_id, "", false)?);
+        }
+        Ok(seqs)
+    }
+
+    /// The queued wake of `pane_id` failed with `error`: try it again,
+    /// unless it cannot resume (messages then wait with their item) or its
+    /// plan is archived. A start Windows refused for commit uses up no try.
+    fn queued_wake_failed(
+        &mut self,
+        pane_id: &PaneId,
+        error: &str,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let Some(pane) = self.journal.pane(pane_id)? else {
+            return Ok(Vec::new());
+        };
+        if pane.sleeping.is_none() || self.wake_withheld(&pane)?.is_some() {
+            return Ok(Vec::new());
+        }
+        self.wake_retry(pane_id, error, !commit_refused(error))
+    }
+
+    /// Try the wake of sleeping `pane_id` again after [`wake_retry_delay`]
+    /// (`pump_wake_retries`). `counts`: the failure uses up a try (`error`
+    /// says what failed; empty when nothing did); after [`PANE_WAKE_TRIES`]
+    /// a `pane-wake-failed` item says so and Sambl stops trying. Cleared
+    /// once a wake of the pane gets ready.
+    fn wake_retry(
+        &mut self,
+        pane_id: &PaneId,
+        error: &str,
+        counts: bool,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let now = self.now();
+        let retry = self
+            .sleep
+            .wake_retries
+            .entry(pane_id.0.clone())
+            .or_default();
+        if counts {
+            retry.failures += 1;
+        }
+        if !error.is_empty() {
+            retry.error = error.to_string();
+        }
+        if let Some(delay) = wake_retry_delay(retry.failures) {
+            retry.set = now;
+            retry.due = now.saturating_add(delay);
+            tracing::info!(pane = %pane_id.0, failures = retry.failures, delay_ms = delay, "pane wake tried again later");
+            return Ok(Vec::new());
+        }
+        let error = self
+            .sleep
+            .wake_retries
+            .remove(&pane_id.0)
+            .map(|retry| retry.error)
+            .unwrap_or_default();
+        let Some(pane) = self.journal.pane(pane_id)? else {
+            return Ok(Vec::new());
+        };
+        let name = match pane.title.trim() {
+            "" => pane.id.0.clone(),
+            title => title.to_string(),
+        };
+        tracing::warn!(pane = %pane_id.0, %error, "pane wake failed {PANE_WAKE_TRIES} times; not tried again");
+        let item = AttentionItem {
+            id: pane_wake_failed_attention_id(pane_id),
+            label: format!(
+                "{name} did not wake after {PANE_WAKE_TRIES} tries (last: {error}). Sambl stopped trying: wake it again, or start a new conversation in it."
+            ),
+            run_id: Some(pane.run_id.clone()),
+            kind: Some(ATTENTION_PANE_WAKE_FAILED.into()),
+            ..Default::default()
+        };
+        Ok(vec![self
+            .journal
+            .append(&Event::AttentionUpserted { item })?])
+    }
+
+    /// Queue the retries that are due ([`Self::wake_retry`]): for a pane
+    /// still asleep that may wake; one that woke, closed, cannot resume or
+    /// belongs to an archived plan is dropped (its messages then wait with
+    /// their item).
+    fn pump_wake_retries(&mut self, now: u64) -> Result<Vec<u64>, DaemonError> {
+        if self.sleep.wake_retries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let due: Vec<String> = self
+            .sleep
+            .wake_retries
+            .iter()
+            .filter(|(_, retry)| self.deadline_passed(now, retry.set, retry.due))
+            .map(|(pane, _)| pane.clone())
+            .collect();
+        let mut seqs = Vec::new();
+        for pane in due {
+            if self.sleep.waking.contains_key(&pane)
+                || self
+                    .sleep
+                    .queue
+                    .iter()
+                    .any(|queued| queued.pane_id.0 == pane)
+            {
+                continue;
+            }
+            let pane_id = PaneId(pane);
+            match self.journal.pane(&pane_id)? {
+                Some(pane) if pane.sleeping.is_some() => {
+                    if self.wake_withheld(&pane)?.is_none() {
+                        self.enqueue_wake(pane_id, None);
+                    } else {
+                        self.sleep.wake_retries.remove(&pane_id.0);
+                        seqs.extend(self.wake_for_messages(&pane)?);
+                    }
+                }
+                _ => {
+                    self.sleep.wake_retries.remove(&pane_id.0);
+                }
+            }
+        }
+        Ok(seqs)
+    }
+
+    /// `by`, a new orchestrator of `run_id` launched because none could be
+    /// woken (`launch_orchestrator`), replaces the run's other orchestrator
+    /// panes that have no live agent, asleep or dead (`PaneReplaced`): they
+    /// close and their queued messages move to it, so no restart or message
+    /// wakes them beside it.
+    pub(crate) fn replace_orchestrators(
+        &mut self,
+        run_id: &RunId,
+        by: &PaneId,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let workers: HashSet<String> = self
+            .journal
+            .attempts()?
+            .into_iter()
+            .map(|attempt| format!("pane-{}", attempt.id))
+            .collect();
+        let mut old = Vec::new();
+        for pane in self.journal.panes()? {
+            if pane.run_id == *run_id
+                && pane.id != *by
+                && is_orchestrator(&pane)
+                && agent_pane(&pane)
+                && !workers.contains(&pane.id.0)
+                && self.role_of_pane(&pane.id).is_none()
+                && self.pane_agent(&pane.id)?.is_none()
+            {
+                old.push(pane.id);
+            }
+        }
+        let mut seqs = Vec::new();
+        for pane_id in old {
+            tracing::info!(pane = %pane_id.0, by = %by.0, "orchestrator pane replaced by a new one");
+            seqs.extend(self.close_pane(&pane_id, Some(by))?);
+        }
+        Ok(seqs)
+    }
+
+    /// Restart recovery, before panes are put to sleep: per run, the
+    /// orchestrator panes older than the one kept (the newest that had an
+    /// agent at shutdown, else the newest) that had no agent then are
+    /// replaced by it. A daemon from before `PaneReplaced` left such panes
+    /// beside the orchestrator `plan start` launched, and a restart woke
+    /// them all (2026-12-01). `panes` in journal order; `running`: panes
+    /// with an agent at shutdown. Returns the panes replaced.
+    pub(crate) fn replace_stale_orchestrators(
+        &mut self,
+        panes: &[Pane],
+        running: &HashSet<PaneId>,
+        workers: &HashSet<PaneId>,
+    ) -> Result<HashSet<PaneId>, DaemonError> {
+        let mut by_run: HashMap<&RunId, Vec<&Pane>> = HashMap::new();
+        for pane in panes {
+            if is_orchestrator(pane)
+                && agent_pane(pane)
+                && !workers.contains(&pane.id)
+                && self.role_of_pane(&pane.id).is_none()
+            {
+                by_run.entry(&pane.run_id).or_default().push(pane);
+            }
+        }
+        let mut replaced = HashSet::new();
+        for orchestrators in by_run.values() {
+            let keep = orchestrators
+                .iter()
+                .rposition(|pane| running.contains(&pane.id))
+                .unwrap_or(orchestrators.len() - 1);
+            let by = orchestrators[keep].id.clone();
+            for pane in &orchestrators[..keep] {
+                if running.contains(&pane.id) {
+                    continue;
+                }
+                tracing::info!(pane = %pane.id.0, by = %by.0, "stale orchestrator pane replaced at restart");
+                self.close_pane(&pane.id, Some(&by))?;
+                replaced.insert(pane.id.clone());
+            }
+        }
+        Ok(replaced)
+    }
+
     /// Restart recovery: an agent pane comes back asleep, with the screen
     /// last saved for it. Returns whether it has messages waiting (wake it).
     /// A running worker's pane relaunches with its brief when it has no
@@ -1724,17 +2121,17 @@ impl Daemon {
         self.has_pending_for(&pane.id)
     }
 
-    /// Archiving a plan puts its agent panes to sleep; running workers are
-    /// left alone (an archived plan has none). The first look of
-    /// [`sleep_run_panes_stepwise`]: each pane's agents told to stop.
+    /// Archiving plans puts their agent panes to sleep; running workers
+    /// are left alone (an archived plan has none). The first look of
+    /// [`sleep_runs_panes_stepwise`]: each pane's agents told to stop.
     fn begin_sleep_run_panes(
         &mut self,
-        run_id: &RunId,
+        run_ids: &[RunId],
         reason: SleepReason,
     ) -> Result<Vec<PaneStop>, DaemonError> {
         let mut stops = Vec::new();
         for pane in self.journal.panes()? {
-            if pane.run_id != *run_id || pane.sleeping.is_some() || !agent_pane(&pane) {
+            if !run_ids.contains(&pane.run_id) || pane.sleeping.is_some() || !agent_pane(&pane) {
                 continue;
             }
             if self.pane_agent(&pane.id)?.is_none() || self.active_worker_pane(&pane)?.is_some() {
@@ -1798,6 +2195,57 @@ impl Daemon {
             return Ok(None);
         };
         Ok((minutes > 0).then_some(minutes))
+    }
+
+    /// Milliseconds since `pane_id`'s last output, input or delivered
+    /// message (its agent `agent`).
+    pub(crate) fn pane_idle_ms(&self, pane_id: &PaneId, agent: &AgentId, now: u64) -> u64 {
+        let output = self.last_output(agent).unwrap_or(0);
+        let last = output.max(self.sleep.activity.get(&pane_id.0).copied().unwrap_or(0));
+        self.elapsed_since(now, last)
+    }
+
+    /// Put every pane idle `min_idle_ms` or more to sleep now, to free
+    /// memory (the `memory-wait` brief): never a running worker, a
+    /// keep-awake role or one that could not resume. With how many slept.
+    pub(crate) fn sleep_idle_panes_now(
+        &mut self,
+        min_idle_ms: u64,
+    ) -> Result<(Vec<u64>, usize), DaemonError> {
+        let now = self.now();
+        let minutes = (min_idle_ms / 60_000).max(1) as u32;
+        let mut seqs = Vec::new();
+        let mut slept = 0;
+        for pane in self.journal.panes()? {
+            if pane.sleeping.is_some() || self.sleep.waking.contains_key(&pane.id.0) {
+                continue;
+            }
+            let Some(agent) = self.pane_agent(&pane.id)? else {
+                continue;
+            };
+            if self.pane_idle_ms(&pane.id, &agent, now) < min_idle_ms {
+                continue;
+            }
+            if pane.id.0.starts_with(sambl_wire::ROLE_PANE_PREFIX) {
+                // Keep-awake roles stay; others save their turn first.
+                if self.role_idle_minutes(&pane).is_some() {
+                    let more = self.sleep_idle_role(&pane, minutes, now)?;
+                    slept += usize::from(!more.is_empty());
+                    seqs.extend(more);
+                }
+                continue;
+            }
+            if !agent_pane(&pane) || self.active_worker_pane(&pane)?.is_some() {
+                continue;
+            }
+            if self.wake_launch(&pane, false).is_err() {
+                continue;
+            }
+            tracing::info!(pane = %pane.id.0, "idle pane put to sleep to free memory");
+            seqs.extend(self.sleep_pane(&pane.id, SleepReason::Idle)?);
+            slept += 1;
+        }
+        Ok((seqs, slept))
     }
 
     /// Put panes to sleep that had no output, input or delivered message for
@@ -1888,6 +2336,7 @@ impl Daemon {
             if !seen.insert(pane.clone())
                 || self.sleep.waking.contains_key(&pane.0)
                 || self.sleep.notices.contains_key(&pane.0)
+                || self.account_move_holds_messages(&pane)?
             {
                 continue;
             }
@@ -2036,6 +2485,9 @@ impl Daemon {
         let mut seqs = self.pump_trust()?;
         seqs.extend(self.pump_dialogs()?);
         seqs.extend(self.pump_waiting()?);
+        // Turn ends are known now: panes whose move to another Claude
+        // account waited for one move (`account_move`).
+        seqs.extend(self.pump_account_moves()?);
         let now = self.now();
         let waking: Vec<(String, Waking)> = self
             .sleep
@@ -2057,11 +2509,22 @@ impl Daemon {
             if !live || self.agent_ready(&waking, now) {
                 self.sleep.waking.remove(&pane);
             }
+            if !live && self.ptys.contains_key(&waking.agent_id.0) {
+                // Died before it was ready: `poll_exits` takes it as a
+                // failed start.
+                self.sleep.start_failed.insert(waking.agent_id.0.clone());
+            }
             if live && !self.sleep.waking.contains_key(&pane) {
                 // Ready: its resume worked.
                 self.sleep.resumed_workers.remove(&waking.agent_id.0);
+                self.sleep.wake_retries.remove(&pane);
             }
         }
+        let ptys = &self.ptys;
+        self.sleep
+            .start_failed
+            .retain(|agent| ptys.contains_key(agent));
+        seqs.extend(self.pump_wake_retries(now)?);
         seqs.extend(self.confirm_submits(now)?);
         // Settled and expired before restart notices, which list the
         // messages still waiting.
@@ -2085,7 +2548,7 @@ impl Daemon {
                 .last_wake_start
                 .is_none_or(|last| now.saturating_sub(last) >= self.wake_tuning.stagger_ms)
         {
-            if self.sleep.queue.is_empty() || !self.wake_memory_allows() {
+            if !self.wake_memory_allows() {
                 break;
             }
             let Some(request) = self.sleep.queue.pop_front() else {
@@ -2102,7 +2565,11 @@ impl Daemon {
             match result {
                 Ok(woken) => seqs.extend(woken),
                 Err(error) => {
-                    tracing::warn!(%error, pane = %request.pane_id.0, "queued wake failed")
+                    tracing::warn!(%error, pane = %request.pane_id.0, "queued wake failed");
+                    if request.attempt_id.is_none() && self.role_of_pane(&request.pane_id).is_none()
+                    {
+                        seqs.extend(self.queued_wake_failed(&request.pane_id, &error.to_string())?);
+                    }
                 }
             }
             self.sleep.last_wake_start = Some(now);
@@ -2126,12 +2593,37 @@ impl Daemon {
         Ok(seqs)
     }
 
-    /// Whether the machine has memory for one more queued wake. Hook for
-    /// the memory budget's wake gate (plan stage "memory budget"): until it
-    /// lands, wakes wait only for `WakeTuning` slots and stagger. A `false`
-    /// here leaves the queue as it is for the next pump.
-    fn wake_memory_allows(&self) -> bool {
-        true
+    /// Whether the machine has memory for the next queued wake
+    /// (`memory::wake_allowed`): the free commit covers the daemon floor
+    /// plus an agent's start for it and each agent still starting. A
+    /// `false` leaves the queue as it is for the next pump, held for
+    /// memory (`memory-wait` lists it). False with nothing queued.
+    fn wake_memory_allows(&mut self) -> bool {
+        let Some(head) = self
+            .sleep
+            .queue
+            .front()
+            .map(|queued| queued.pane_id.clone())
+        else {
+            self.forget_memory_hold(crate::memory::WAKE_HOLD);
+            return false;
+        };
+        let pane = match self.journal.pane(&head) {
+            Ok(Some(pane)) => pane,
+            // A role's pane is made at its first wake; a gone one fails it.
+            _ => Pane {
+                id: head.clone(),
+                run_id: RunId(String::new()),
+                title: String::new(),
+                restart: None,
+                sleeping: None,
+                trust_accepted: None,
+                usage_limit: None,
+                account_move: None,
+            },
+        };
+        let (waking, queued) = (self.sleep.waking.len(), self.sleep.queue.len());
+        self.wake_memory_wait(&pane, waking, queued).is_none()
     }
 
     /// Panes waiting for a wake slot or not ready yet (tests, diagnostics).
@@ -2140,20 +2632,31 @@ impl Daemon {
     }
 }
 
-/// Put `run_id`'s agent panes to sleep between looks at the daemon: each
-/// pane's agents are told to stop under the lock, their exits (up to
-/// `STOP_WAIT` each) awaited without it, and the panes recorded asleep
-/// under it again.
-pub(crate) fn sleep_run_panes_stepwise<A: crate::prepare::Access>(
+/// Put the agent panes of `run_ids` to sleep between looks at the daemon:
+/// each pane's agents are told to stop under the lock, their exits (up to
+/// `STOP_WAIT` each) awaited without it, every pane at once, and the panes
+/// recorded asleep under it again. Waiting pane after pane took up to
+/// `STOP_WAIT` times the panes.
+pub(crate) fn sleep_runs_panes_stepwise<A: crate::prepare::Access>(
     d: &mut A,
-    run_id: &RunId,
+    run_ids: &[RunId],
     reason: SleepReason,
 ) -> Result<Vec<u64>, DaemonError> {
-    let stops = d.with(|d| d.begin_sleep_run_panes(run_id, reason))?;
+    let stops = d.with(|d| d.begin_sleep_run_panes(run_ids, reason))?;
     if stops.is_empty() {
         return Ok(Vec::new());
     }
-    let codes: Vec<Vec<u32>> = stops.iter().map(PaneStop::wait).collect();
+    let codes: Vec<Vec<u32>> = std::thread::scope(|scope| {
+        let waits: Vec<_> = stops
+            .iter()
+            .map(|stop| scope.spawn(move || stop.wait()))
+            .collect();
+        waits
+            .into_iter()
+            .zip(&stops)
+            .map(|(wait, stop)| wait.join().unwrap_or_else(|_| vec![999; stop.agents.len()]))
+            .collect()
+    });
     d.with(|d| -> Result<Vec<u64>, DaemonError> {
         let mut seqs = Vec::new();
         for (stop, codes) in stops.into_iter().zip(codes) {

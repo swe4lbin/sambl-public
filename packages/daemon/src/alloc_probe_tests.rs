@@ -128,6 +128,38 @@ fn a_live_journal_copy_alloc_probe() {
     daemon.wake_tuning.concurrency = 0;
     daemon.serving = true;
     let latest = daemon.journal.latest_seq().unwrap();
+    // Each step of `poll_exits_once` on its own, first thing after the
+    // open (a step's first round after a change is its costly one), stacks
+    // from 1 MiB: which one asks for the 4259840 B block (oom-2026-12-04.md,
+    // stage 5 point 3).
+    let threshold = alloc_probe::set_big_block(1 << 20);
+    macro_rules! step {
+        ($label:expr, $op:expr) => {{
+            let ((), report) = measure(concat!("poll step: ", $label), || {
+                let _ = $op;
+            });
+            reports.push(report);
+        }};
+    }
+    step!("apply_setup_results", daemon.apply_setup_results());
+    step!("report_memory_limits", daemon.report_memory_limits());
+    step!("stop_orphaned_checks", daemon.stop_orphaned_checks());
+    step!("apply_check_results", daemon.apply_check_results());
+    step!("sweep_soon", daemon.sweep_soon());
+    step!("check_stalls", daemon.check_stalls());
+    step!("tick_briefs", daemon.tick_briefs());
+    step!("pump_wakes", daemon.pump_wakes());
+    // The rest of a maintenance round under the lock (`http::maintain`).
+    step!("watch_low_memory", daemon.watch_low_memory());
+    step!("stop_orphaned_setups", daemon.stop_orphaned_setups());
+    step!("resize_memory_budget", daemon.resize_memory_budget());
+    step!("retry_memory_waits", daemon.retry_memory_waits());
+    step!("sync_memory_wait_brief", daemon.sync_memory_wait_brief());
+    step!("retry_lifted_waits", daemon.retry_lifted_waits());
+    step!("poll_exits (all steps, after them)", daemon.poll_exits());
+    step!("Journal::lean_snapshot", daemon.journal.lean_snapshot());
+    step!("Journal::stages", daemon.journal.stages());
+    alloc_probe::set_big_block(threshold);
 
     // The journal reads alone, then their JSON, without HTTP.
     let (full, report) = measure("Journal::snapshot (full, decoded)", || {

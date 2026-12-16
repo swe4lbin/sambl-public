@@ -93,9 +93,13 @@ impl Fixture {
         self.daemon.set_wake_tuning(tuning());
     }
 
-    /// Close this daemon and open the journal again, as a restart does.
+    /// Close this daemon and open the journal again, as a restart does: its
+    /// agents end without their exits journaled (a pane whose exit was
+    /// journaled was dead before the restart, and stays so).
     fn restart(&mut self) {
-        self.kill_all();
+        for pty in self.daemon.ptys.values() {
+            let _ = pty.child.lock().unwrap().kill();
+        }
         let journal = self.dir.join("journal.db");
         // The old daemon (and its journal handle) goes first.
         self.daemon = Daemon::in_memory().unwrap();
@@ -150,6 +154,8 @@ impl Fixture {
                     args: Vec::new(),
                     profile: String::new(),
                     native_session: None,
+                    claude_account: None,
+                    claude_fork_from: None,
                 },
             })
             .unwrap();
@@ -236,6 +242,22 @@ impl Fixture {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         panic!("{} printed nothing", agent.0);
+    }
+
+    /// Wait until `agent` printed `text`.
+    fn wait_for_text(&self, agent: &AgentId, text: &str) {
+        for _ in 0..400 {
+            let printed = {
+                let ring = self.daemon.rings[&agent.0].lock().unwrap();
+                String::from_utf8_lossy(&ring.bytes.iter().copied().collect::<Vec<u8>>())
+                    .into_owned()
+            };
+            if printed.contains(text) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("{} never printed {text:?}", agent.0);
     }
 
     /// Wait until output stamped `at` arrived (the echo of typed input).
@@ -329,6 +351,8 @@ fn running_attempt(fixture: &mut Fixture, run_id: &RunId, n: u32) -> (String, Pa
                 risk_accepted: None,
                 auto_added: false,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             },
             after: None,
         })
@@ -337,7 +361,10 @@ fn running_attempt(fixture: &mut Fixture, run_id: &RunId, n: u32) -> (String, Pa
         .append(&Event::AttemptCreated {
             attempt: StageAttempt {
                 briefed_knowledge: Vec::new(),
+                start_commits: Vec::new(),
                 cloud: None,
+                handover: None,
+                brief_sections: None,
                 id: attempt_id.clone(),
                 run_id: run_id.clone(),
                 stage_id,
@@ -392,12 +419,16 @@ fn journal_worker(fixture: &mut Fixture, run_id: &RunId, n: u32) -> PaneId {
                         ],
                         profile: String::new(),
                         native_session: None,
+                        claude_account: None,
+                        claude_fork_from: None,
                     },
                     cols: 80,
                     rows: 24,
                 }),
                 sleeping: None,
                 trust_accepted: None,
+                usage_limit: None,
+                account_move: None,
             },
         })
         .unwrap();
@@ -452,7 +483,10 @@ fn idle_panes_sleep_after_their_timeout_but_never_mid_turn_or_while_the_plan_wor
     let mut f = Fixture::new("idle");
     let plan = f.plan("plan");
     let agent = f.spawn(&plan, "pane-orch", "orchestrator");
-    f.wait_for_output(&agent);
+    // Its input box, not just its first output: a line typed before the box
+    // shows waits in the outbox, a later pump types it with the advanced
+    // clock as its activity, and the pane never counts as idle.
+    f.wait_for_input_box(&agent);
     f.omp_session("pane-orch", "01a0dcf9-1111-4111-8111-111111111111");
 
     f.advance(59 * MINUTE);
@@ -471,7 +505,15 @@ fn idle_panes_sleep_after_their_timeout_but_never_mid_turn_or_while_the_plan_wor
             raw: false,
         })
         .unwrap();
+    assert!(
+        f.daemon.sleep.outbox.is_empty(),
+        "typed at once, not queued"
+    );
     f.wait_for_output_at(&agent, f.now());
+    // Its whole answer, not just the echo: output after it is stamped with
+    // the advanced clock below.
+    f.wait_for_text(&agent, "fake omp got: rem still here");
+    f.wait_for_input_box(&agent);
     f.advance(2 * MINUTE);
     f.daemon.pump_wakes().unwrap();
     assert!(f.sleep_of("pane-orch").is_none(), "input restarts the hour");
@@ -1197,6 +1239,8 @@ fn spawn_cli(f: &mut Fixture, plan: &RunId, pane: &str, binary: &Path) -> AgentI
                 args: Vec::new(),
                 profile: String::new(),
                 native_session: None,
+                claude_account: None,
+                claude_fork_from: None,
             },
         })
         .unwrap();
@@ -1935,6 +1979,8 @@ fn a_claude_pane_without_a_transcript_wakes_fresh_for_messages() {
                 args: Vec::new(),
                 profile: String::new(),
                 native_session: None,
+                claude_account: None,
+                claude_fork_from: None,
             },
         })
         .unwrap();
@@ -2202,6 +2248,8 @@ fn a_message_to_a_finished_worker_is_archived_as_undeliverable() {
         restart: None,
         sleeping: None,
         trust_accepted: None,
+        usage_limit: None,
+        account_move: None,
     };
     f.daemon.queue_message(&message, &pane).unwrap();
     f.daemon.pump_wakes().unwrap();
@@ -2240,7 +2288,10 @@ fn a_message_to_a_finished_worker_goes_to_its_stages_newer_attempt() {
         .append(&Event::AttemptCreated {
             attempt: StageAttempt {
                 briefed_knowledge: Vec::new(),
+                start_commits: Vec::new(),
                 cloud: None,
+                handover: None,
+                brief_sections: None,
                 id: "attempt-newer".into(),
                 run_id: plan.clone(),
                 stage_id: StageId(format!("stage-{}-1", plan.0)),
@@ -3111,6 +3162,8 @@ fn editing_a_running_stage_spec_tells_its_worker() {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         };
 
     let error = f
@@ -3311,4 +3364,738 @@ fn a_sleep_through_submit_confirms_and_turn_end_settles_fires_none_on_waking() {
     ));
     f.advance(100);
     assert!(f.daemon.input_hold(&agent).is_none(), "settled awake");
+}
+
+// Dead and replaced panes (docs/investigations/oom-2026-12-04.md, stage 4).
+
+/// End `agent`'s process behind the daemon's back, as a crash or a memory
+/// kill does, and let `poll_exits` reap it.
+fn crash_agent(f: &mut Fixture, agent: &AgentId) {
+    let _ = f.daemon.ptys[&agent.0].child.lock().unwrap().kill();
+    for _ in 0..400 {
+        f.daemon.poll_exits().unwrap();
+        if !f.daemon.ptys.contains_key(&agent.0) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("{} was never reaped", agent.0);
+}
+
+#[test]
+fn an_agent_that_dies_while_awake_leaves_its_pane_asleep_as_exited() {
+    let mut f = Fixture::new("exited");
+    let plan = f.plan("plan");
+    let agent = f.spawn(&plan, "pane-helper", "omp");
+    f.wait_for_output(&agent);
+    f.omp_session("pane-helper", "01a0dcf9-6666-4666-8666-666666666666");
+    crash_agent(&mut f, &agent);
+
+    let sleep = f.sleep_of("pane-helper").expect("asleep, not dead");
+    assert_eq!(sleep.reason, SleepReason::Exited);
+    assert_eq!(sleep.cannot_resume, None);
+    assert!(sleep.screen.contains("sambl fake omp"), "{}", sleep.screen);
+    // Sleep is a no-op on it; nothing is stopped twice.
+    let exits = f.events(|event| matches!(event, Event::AgentExited { .. }));
+    f.daemon
+        .execute(Command::PaneSleep {
+            pane_id: PaneId("pane-helper".into()),
+        })
+        .unwrap();
+    assert_eq!(
+        f.sleep_of("pane-helper").unwrap().reason,
+        SleepReason::Exited
+    );
+    assert_eq!(
+        f.events(|event| matches!(event, Event::AgentExited { .. })),
+        exits
+    );
+
+    // A message to the agent it was wakes it, like any sleeping pane.
+    let id = f.message(&plan, "user", &agent.0, "are you there?");
+    assert_eq!(f.daemon.wakes_in_flight(), (1, 0));
+    f.daemon.pump_wakes().unwrap();
+    let woken = f.agent_in("pane-helper").expect("woken for its message");
+    assert_ne!(woken, agent);
+    assert!(f.sleep_of("pane-helper").is_none());
+    for _ in 0..400 {
+        f.advance(1_000);
+        f.daemon.pump_wakes().unwrap();
+        let delivered = f
+            .daemon
+            .snapshot()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|message| message.id == id && message.delivered_at.is_some());
+        if delivered {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    panic!("the message was never typed into the woken pane");
+}
+
+#[test]
+fn a_pane_left_dead_by_an_older_daemon_can_be_slept_and_woken() {
+    let mut f = Fixture::new("dead");
+    let plan = f.plan("plan");
+    let agent = f.spawn(&plan, "pane-a", "omp");
+    f.wait_for_output(&agent);
+    f.omp_session("pane-a", "01a0dcf9-7777-4777-8777-777777777777");
+    let other = f.spawn(&plan, "pane-b", "omp");
+    f.wait_for_output(&other);
+    f.omp_session("pane-b", "01a0dcf9-8888-4888-8888-888888888888");
+    // Killed with only its exit journaled: awake, with no agent.
+    for agent in [&agent, &other] {
+        f.daemon
+            .execute(Command::AgentKill {
+                agent_id: agent.clone(),
+            })
+            .unwrap();
+    }
+    assert!(f.sleep_of("pane-a").is_none() && f.agent_in("pane-a").is_none());
+
+    // Sleep succeeds instead of "no live agent to put to sleep".
+    f.daemon
+        .execute(Command::PaneSleep {
+            pane_id: PaneId("pane-a".into()),
+        })
+        .unwrap();
+    assert_eq!(f.sleep_of("pane-a").unwrap().reason, SleepReason::Exited);
+    // Wake works instead of "is not asleep".
+    f.daemon
+        .execute(Command::PaneWake {
+            pane_id: PaneId("pane-b".into()),
+            fresh: false,
+        })
+        .unwrap();
+    assert!(f.agent_in("pane-b").is_some(), "resumed in its pane");
+    assert_eq!(
+        f.events(|event| matches!(
+            event,
+            Event::PaneSlept { pane_id, sleep } if pane_id.0 == "pane-b" && sleep.reason == SleepReason::Exited
+        )),
+        1
+    );
+    // A plain terminal is no agent pane: nothing to sleep.
+    f.daemon
+        .execute(Command::AgentSpawn {
+            run_id: plan.clone(),
+            pane_id: PaneId("pane-shell".into()),
+            profile: AgentProfile {
+                skip_permissions: None,
+                permission_mode: None,
+                allowed_tools: Vec::new(),
+                name: "shell".into(),
+                binary: "cmd".into(),
+                args: vec!["/c".into(), "echo shell".into()],
+                profile: String::new(),
+                native_session: None,
+                claude_account: None,
+                claude_fork_from: None,
+            },
+        })
+        .unwrap();
+    for _ in 0..200 {
+        f.daemon.poll_exits().unwrap();
+        if f.agent_in("pane-shell").is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        f.sleep_of("pane-shell").is_none(),
+        "an ended shell stays as it is"
+    );
+}
+
+#[test]
+fn a_failed_queued_wake_is_tried_again_with_backoff_then_raises_an_item() {
+    let mut f = Fixture::new("retry");
+    let plan = f.plan("plan");
+    let agent = f.spawn(&plan, "pane-helper", "omp");
+    f.wait_for_output(&agent);
+    f.omp_session("pane-helper", "01a0dcf9-9999-4999-8999-999999999999");
+    f.daemon
+        .execute(Command::PaneSleep {
+            pane_id: PaneId("pane-helper".into()),
+        })
+        .unwrap();
+    // Its agent CLI is gone: every start fails.
+    for _ in 0..200 {
+        if std::fs::remove_file(&f.omp).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(!f.omp.exists());
+    let pane = PaneId("pane-helper".into());
+    let failed = |f: &Fixture| f.events(|event| matches!(event, Event::PaneWakeFailed { .. }));
+    f.daemon.enqueue_wake(pane.clone(), None);
+    f.daemon.pump_wakes().unwrap();
+    assert_eq!(failed(&f), 1);
+    for (tries, minutes) in [(1, 1), (2, 2), (3, 5), (4, 10), (5, 10)] {
+        assert_eq!(f.daemon.sleep.wake_retries["pane-helper"].failures, tries);
+        assert!(f.daemon.sleep.queue.is_empty());
+        f.advance(minutes * MINUTE - 1_000);
+        f.daemon.pump_wakes().unwrap();
+        assert_eq!(failed(&f), tries as usize, "not before {minutes} min");
+        f.advance(1_000);
+        f.daemon.pump_wakes().unwrap();
+        assert_eq!(
+            failed(&f),
+            tries as usize + 1,
+            "tried again after {minutes} min"
+        );
+    }
+    // Six tries: Sambl stops and says so.
+    assert!(f.daemon.sleep.wake_retries.is_empty());
+    let item = f
+        .daemon
+        .snapshot()
+        .unwrap()
+        .attention
+        .into_iter()
+        .find(|item| item.id == pane_wake_failed_attention_id(&pane))
+        .expect("pane-wake-failed item");
+    assert_eq!(item.kind.as_deref(), Some(ATTENTION_PANE_WAKE_FAILED));
+    assert!(
+        item.label.contains("did not wake after 6 tries"),
+        "{}",
+        item.label
+    );
+    f.advance(60 * MINUTE);
+    f.daemon.pump_wakes().unwrap();
+    assert_eq!(failed(&f), 6, "not tried again");
+
+    // Its agent CLI is back and the user wakes it: the item goes.
+    fake_omp(&f.dir);
+    f.daemon
+        .execute(Command::PaneWake {
+            pane_id: pane.clone(),
+            fresh: false,
+        })
+        .unwrap();
+    assert!(f.agent_in("pane-helper").is_some());
+    assert!(!f
+        .daemon
+        .snapshot()
+        .unwrap()
+        .attention
+        .iter()
+        .any(|item| item.id == pane_wake_failed_attention_id(&pane)));
+}
+
+#[test]
+fn wake_retries_back_off_and_a_start_refused_for_commit_uses_no_try() {
+    let delays: Vec<Option<u64>> = (1..=PANE_WAKE_TRIES)
+        .map(crate::sleep::wake_retry_delay)
+        .collect();
+    assert_eq!(
+        delays,
+        [Some(1), Some(2), Some(5), Some(10), Some(10), None]
+            .map(|minutes| minutes.map(|m| m * MINUTE))
+    );
+    assert_eq!(crate::sleep::wake_retry_delay(0), Some(MINUTE));
+    assert_eq!(crate::sleep::STATUS_COMMITMENT_LIMIT, 3_221_225_773);
+}
+
+#[test]
+fn queued_wakes_wait_for_memory_and_start_once_it_is_free() {
+    let mut f = Fixture::new("wake-memory");
+    let plan = f.plan("plan");
+    let agent = f.spawn(&plan, "pane-helper", "omp");
+    f.wait_for_output(&agent);
+    f.omp_session("pane-helper", "01a0dcf9-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    f.daemon
+        .execute(Command::PaneSleep {
+            pane_id: PaneId("pane-helper".into()),
+        })
+        .unwrap();
+    let gib = 1u64 << 30;
+    let free = Arc::new(AtomicU64::new(2 * gib));
+    f.daemon.set_memory_status_probe(|| {
+        Some(sambl_natives::memory::MemoryStatus {
+            total_ram: 16 << 30,
+            commit_limit: 32 << 30,
+            commit_free: 8 << 30,
+            ram_free: 8 << 30,
+        })
+    });
+    let probe = Arc::clone(&free);
+    f.daemon.set_memory_probe(move || {
+        let commit = probe.load(Ordering::SeqCst);
+        Some(crate::memory::FreeMemory {
+            commit,
+            ram: commit,
+            ..Default::default()
+        })
+    });
+    // 2 GiB free: under the 1.5 GiB daemon floor plus 768 MiB for a start.
+    f.daemon.enqueue_wake(PaneId("pane-helper".into()), None);
+    f.daemon.pump_wakes().unwrap();
+    assert_eq!(f.daemon.wakes_in_flight(), (1, 0), "held in its queue");
+    assert!(f.agent_in("pane-helper").is_none());
+    let held = f.daemon.memory.held[crate::memory::WAKE_HOLD].clone();
+    assert!(held.what.contains("pane-helper"), "{}", held.what);
+    assert!(
+        held.reason
+            .starts_with("waiting: memory, 2.0 GiB free, 2.2 GiB needed"),
+        "{}",
+        held.reason
+    );
+
+    free.store(3 * gib, Ordering::SeqCst);
+    f.advance(1_000);
+    f.daemon.pump_wakes().unwrap();
+    assert!(f.agent_in("pane-helper").is_some(), "woken once it fits");
+    assert!(!f.daemon.memory.held.contains_key(crate::memory::WAKE_HOLD));
+}
+
+/// An orchestrator pane of `run_id` journaled as launched with the fake
+/// omp; `exits`: its agent's exit journaled too (a dead pane).
+fn journal_orchestrator(f: &mut Fixture, run_id: &RunId, pane: &str, exits: bool) {
+    let agent = AgentId(format!("agent-{pane}"));
+    let cwd = f.dir.join("plan").to_string_lossy().into_owned();
+    let binary = f.omp.to_string_lossy().into_owned();
+    let journal = &mut f.daemon.journal;
+    journal
+        .append(&Event::AgentSpawned {
+            agent: Agent {
+                id: agent.clone(),
+                profile: "orchestrator · omp".into(),
+                run_id: run_id.clone(),
+                pane_id: PaneId(pane.into()),
+            },
+            pane: Pane {
+                id: PaneId(pane.into()),
+                run_id: run_id.clone(),
+                title: "orchestrator · omp".into(),
+                restart: Some(PaneRestart {
+                    cwd,
+                    profile: AgentProfile {
+                        skip_permissions: None,
+                        permission_mode: None,
+                        allowed_tools: Vec::new(),
+                        name: "orchestrator · omp".into(),
+                        binary,
+                        args: Vec::new(),
+                        profile: String::new(),
+                        native_session: None,
+                        claude_account: None,
+                        claude_fork_from: None,
+                    },
+                    cols: 80,
+                    rows: 24,
+                }),
+                sleeping: None,
+                trust_accepted: None,
+                usage_limit: None,
+                account_move: None,
+            },
+        })
+        .unwrap();
+    if exits {
+        journal
+            .append(&Event::AgentExited {
+                agent_id: agent,
+                code: 3_221_226_505,
+            })
+            .unwrap();
+    }
+}
+
+fn orchestrator_panes(f: &Fixture, run_id: &RunId) -> Vec<String> {
+    f.daemon
+        .snapshot()
+        .unwrap()
+        .panes
+        .into_iter()
+        .filter(|pane| pane.run_id == *run_id && crate::sleep::is_orchestrator(pane))
+        .map(|pane| pane.id.0)
+        .collect()
+}
+
+#[test]
+fn a_restart_closes_orchestrator_panes_a_newer_one_replaced_and_moves_their_messages() {
+    // 2026-12-01: two crashed orchestrators (never marked) beside the one
+    // `plan start` launched; the restart woke all three.
+    let mut f = Fixture::new("stale-orch");
+    let plan = f.plan("plan");
+    journal_orchestrator(&mut f, &plan, "pane-orchestrator-1", true);
+    journal_orchestrator(&mut f, &plan, "pane-orchestrator-2", true);
+    journal_orchestrator(&mut f, &plan, "pane-orchestrator-3", false);
+    f.omp_session(
+        "pane-orchestrator-3",
+        "01a0dcf9-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    );
+    // A dead helper of the same plan, not an orchestrator.
+    let helper = f.spawn(&plan, "pane-helper", "omp");
+    f.daemon
+        .execute(Command::AgentKill { agent_id: helper })
+        .unwrap();
+    let id = f.message(&plan, "agent-worker", "orchestrator", "stage done");
+    f.daemon
+        .journal
+        .append(&Event::MessageQueued {
+            message_id: id.clone(),
+            pane_id: PaneId("pane-orchestrator-1".into()),
+        })
+        .unwrap();
+    set_after_restart(&mut f, AfterRestart::Previous);
+
+    f.crash();
+    assert_eq!(orchestrator_panes(&f, &plan), ["pane-orchestrator-3"]);
+    assert_eq!(
+        f.events(|event| matches!(
+            event,
+            Event::PaneReplaced { by, .. } if by.0 == "pane-orchestrator-3"
+        )),
+        2
+    );
+    let message = message_by_id(&f, &id);
+    assert_eq!(
+        message.queued_for.as_ref().map(|pane| pane.0.as_str()),
+        Some("pane-orchestrator-3"),
+        "its message went to the one kept"
+    );
+    // The dead helper sleeps as exited and is not woken; the orchestrator
+    // that was awake wakes (for its message, and as a previous pane).
+    assert_eq!(
+        f.sleep_of("pane-helper").unwrap().reason,
+        SleepReason::Exited
+    );
+    assert_eq!(f.queued(), ["pane-orchestrator-3"]);
+
+    // A second restart changes nothing.
+    f.crash();
+    assert_eq!(orchestrator_panes(&f, &plan), ["pane-orchestrator-3"]);
+}
+
+#[test]
+fn plan_start_replaces_an_orchestrator_that_cannot_wake_and_a_restart_keeps_one() {
+    let mut f = Fixture::new("replace-orch");
+    let plan = f.plan("plan");
+    // An orchestrator that died with no conversation to resume.
+    let old = f.spawn(&plan, "pane-orch-old", "orchestrator · omp");
+    f.wait_for_output(&old);
+    crash_agent(&mut f, &old);
+    let sleep = f.sleep_of("pane-orch-old").unwrap();
+    assert_eq!(sleep.reason, SleepReason::Exited);
+    assert!(sleep.cannot_resume.is_some());
+    let id = f.message(&plan, "agent-worker", "orchestrator", "stage done");
+
+    f.daemon
+        .execute(Command::RunStart {
+            run_id: plan.clone(),
+            request: None,
+            by: None,
+        })
+        .unwrap();
+    let panes = orchestrator_panes(&f, &plan);
+    assert_eq!(panes.len(), 1, "{panes:?}");
+    let new = panes[0].clone();
+    assert_ne!(new, "pane-orch-old");
+    assert!(f.agent_in(&new).is_some(), "the new orchestrator runs");
+    assert_eq!(
+        f.events(|event| matches!(event, Event::PaneReplaced { pane_id, .. } if pane_id.0 == "pane-orch-old")),
+        1
+    );
+    let message = message_by_id(&f, &id);
+    assert!(
+        message.delivered_at.is_some()
+            || message
+                .queued_for
+                .as_ref()
+                .is_some_and(|pane| pane.0 == new),
+        "its message follows the new one: {message:?}"
+    );
+
+    // A restart leaves exactly one orchestrator, the new one.
+    set_after_restart(&mut f, AfterRestart::Previous);
+    f.crash();
+    assert_eq!(orchestrator_panes(&f, &plan), std::slice::from_ref(&new));
+    for _ in 0..20 {
+        f.advance(2_000);
+        f.daemon.pump_wakes().unwrap();
+    }
+    let live: Vec<AgentId> = f
+        .daemon
+        .snapshot()
+        .unwrap()
+        .agents
+        .into_iter()
+        .filter(|agent| agent.run_id == plan && f.daemon.live_pty(&agent.id).is_some())
+        .map(|agent| agent.id)
+        .collect();
+    assert!(live.len() <= 1, "at most one live orchestrator: {live:?}");
+}
+
+/// A merge held for `plan` by a session dirtying its checkout: archiving
+/// looks at that checkout again (Git, outside the lock).
+fn hold_merge(f: &mut Fixture, plan: &RunId) -> String {
+    let id = session_dirty_checkout_attention_id(plan);
+    f.daemon
+        .journal
+        .append(&Event::AttentionUpserted {
+            item: AttentionItem {
+                id: id.clone(),
+                label: "held".into(),
+                run_id: Some(plan.clone()),
+                kind: Some(ATTENTION_SESSION_DIRTY_CHECKOUT.into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    id
+}
+
+/// Knowledge scoped to `plan`: archived unlanded, the Coordinator is asked
+/// whether it goes.
+fn scoped_knowledge(f: &mut Fixture, plan: &RunId, title: &str) {
+    let run = f.daemon.run_by_id(plan).unwrap();
+    f.daemon
+        .execute(Command::KnowledgeWrite {
+            workspace_id: workspace_key(&run.root, &run.id),
+            entry_id: None,
+            section: KnowledgeSection::Other,
+            title: title.into(),
+            body: format!("{title} body"),
+            paths: vec![],
+            repos: vec![],
+            risky: None,
+            test_commands: None,
+            retire: false,
+            by: None,
+            anchors: KnowledgeAnchors::default(),
+            scope: Some(Some(KnowledgeScope {
+                run_id: plan.clone(),
+                on_land: KnowledgeOnLand::Retire,
+            })),
+        })
+        .unwrap();
+}
+
+/// Entries whose plan closed unlanded, put to the Coordinator to release
+/// or let expire.
+fn asked_knowledge(daemon: &Daemon) -> usize {
+    daemon
+        .journal
+        .knowledge()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry.release_asked.is_some())
+        .count()
+}
+
+/// The fixture's daemon behind a lock, as serving; put back by
+/// [`unshare`].
+fn share(f: &mut Fixture) -> Arc<Mutex<Daemon>> {
+    let daemon = std::mem::replace(&mut f.daemon, Daemon::in_memory().unwrap());
+    Arc::new(Mutex::new(daemon))
+}
+
+fn unshare(f: &mut Fixture, shared: Arc<Mutex<Daemon>>) {
+    f.daemon = Arc::try_unwrap(shared)
+        .unwrap_or_else(|_| panic!("the daemon is still shared"))
+        .into_inner()
+        .unwrap();
+}
+
+/// Archiving a plan with several live panes, a held merge and scoped
+/// knowledge holds the daemon lock only briefly per look: the panes' exits
+/// and the held checkout's Git (held here at the test gate) are awaited
+/// without it, and other requests are served meanwhile.
+#[test]
+fn archiving_a_busy_plan_holds_the_lock_briefly_and_serves_other_requests() {
+    let mut f = Fixture::new("archive-holds");
+    let plan = f.plan("busy");
+    let root = f.dir.join("busy");
+    let orchestrator = f.spawn(&plan, "pane-orch", "orchestrator");
+    f.wait_for_output(&orchestrator);
+    for n in 1..4 {
+        f.spawn(&plan, &format!("pane-helper-{n}"), "omp");
+    }
+    let held = hold_merge(&mut f, &plan);
+    for n in 0..3 {
+        scoped_knowledge(&mut f, &plan, &format!("Mock endpoint {n}"));
+    }
+    crate::prepare::test_gate::close(&root);
+    let shared = share(&mut f);
+    let archiving = Arc::clone(&shared);
+    let id = plan.clone();
+    let archive = std::thread::spawn(move || {
+        let mut access = crate::archive::TimedAccess::new(&archiving);
+        let done = crate::archive::set_archived(&mut access, &id, true);
+        (done, access.holds)
+    });
+    let started = std::time::Instant::now();
+    while !crate::prepare::test_gate::waiting(&root) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "the archive never reached its Git"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Archived and its panes asleep already; the daemon answers while the
+    // archive waits in its Git.
+    for _ in 0..20 {
+        let asked = std::time::Instant::now();
+        let daemon = shared.lock().unwrap();
+        assert!(asked.elapsed() < std::time::Duration::from_secs(1));
+        assert!(daemon.run_by_id(&plan).unwrap().archived);
+        drop(daemon);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let asked = std::time::Instant::now();
+    let snapshot = crate::http::rpc_dispatch(
+        &shared,
+        RpcRequest {
+            jsonrpc: "2.0".into(),
+            id: 2,
+            method: "cmd".into(),
+            params: Command::Snapshot,
+            trace_id: None,
+            request_id: None,
+        },
+    );
+    assert!(snapshot.error.is_none(), "{snapshot:?}");
+    assert!(asked.elapsed() < std::time::Duration::from_secs(2));
+    crate::prepare::test_gate::open(&root);
+    let (done, holds) = archive.join().unwrap();
+    done.unwrap();
+    unshare(&mut f, shared);
+    // Every look was short (a few ms here; 1 s leaves room for a loaded
+    // machine), and there were few of them.
+    let longest = holds.iter().map(|(_, ms, _)| *ms).max().unwrap();
+    assert!(longest < 1_000, "{holds:?}");
+    assert!(holds.len() <= 10, "{holds:?}");
+    for n in [
+        "pane-orch",
+        "pane-helper-1",
+        "pane-helper-2",
+        "pane-helper-3",
+    ] {
+        assert_eq!(f.sleep_of(n).expect("asleep").reason, SleepReason::Archived);
+    }
+    // The held merge is released and the plan's knowledge settled.
+    let items = f.daemon.journal.attention().unwrap();
+    assert!(!items.iter().any(|item| item.id == held));
+    assert_eq!(asked_knowledge(&f.daemon), 3);
+}
+
+/// `sambl plan archive --run a,b,c`: each plan journaled on its own, the
+/// work they share done once (one pane stop for all panes, one held-merge
+/// pass, one knowledge settle, one brief pass), an unknown plan refused
+/// alone, a repeated one done once; restored together the same way.
+#[test]
+fn a_batch_archive_does_the_shared_work_once_and_refuses_an_unknown_plan_alone() {
+    let mut f = Fixture::new("archive-batch");
+    let plans: Vec<RunId> = ["one", "two", "three"]
+        .into_iter()
+        .map(|name| f.plan(name))
+        .collect();
+    let mut helds = Vec::new();
+    for (n, plan) in plans.iter().enumerate() {
+        let agent = f.spawn(plan, &format!("pane-{n}"), "orchestrator");
+        f.wait_for_output(&agent);
+        helds.push(hold_merge(&mut f, plan));
+        scoped_knowledge(&mut f, plan, &format!("Mock {n}"));
+    }
+    let shared = share(&mut f);
+    let asked = vec![
+        plans[0].clone(),
+        RunId("run-404".into()),
+        plans[1].clone(),
+        plans[2].clone(),
+        plans[0].clone(),
+    ];
+    let mut access = crate::archive::TimedAccess::new(&shared);
+    let done = crate::archive::set_archived_many(&mut access, &asked, true).unwrap();
+    let report: Vec<(String, Option<String>)> = done
+        .plans
+        .iter()
+        .map(|plan| (plan.run_id.0.clone(), plan.refused.clone()))
+        .collect();
+    assert_eq!(
+        report,
+        [
+            (plans[0].0.clone(), None),
+            ("run-404".into(), Some("unknown run run-404".into())),
+            (plans[1].0.clone(), None),
+            (plans[2].0.clone(), None),
+        ]
+    );
+    // Each shared step once: the pane stop's two looks for the three
+    // plans' panes, one held-merge pass (its look, then one per item), one
+    // knowledge settle (reader, then its writes), one look for briefs and
+    // the sweep; only the dependents get a look per plan.
+    let steps: Vec<&str> = done.laps.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        steps,
+        [
+            "journal",
+            "panes",
+            "briefs",
+            "held_merges",
+            "knowledge",
+            "dependents"
+        ]
+    );
+    assert_eq!(access.looks_from("sleep.rs"), 2, "{:?}", access.holds);
+    assert_eq!(
+        access.looks_from("sessions.rs"),
+        1 + 3,
+        "{:?}",
+        access.holds
+    );
+    assert_eq!(
+        access.looks_from("knowledge_sync.rs"),
+        2,
+        "{:?}",
+        access.holds
+    );
+    assert_eq!(access.looks_from("archive.rs"), 2 + 3, "{:?}", access.holds);
+    unshare(&mut f, shared);
+    let archived_events = f
+        .daemon
+        .read_after(0, u64::MAX)
+        .unwrap()
+        .into_iter()
+        .filter(|event| matches!(event.event, Event::RunArchived { archived: true, .. }))
+        .count();
+    assert_eq!(archived_events, 3);
+    let items = f.daemon.journal.attention().unwrap();
+    assert!(!items.iter().any(|item| helds.contains(&item.id)));
+    assert_eq!(asked_knowledge(&f.daemon), 3);
+    for n in 0..3 {
+        let pane = format!("pane-{n}");
+        assert_eq!(
+            f.sleep_of(&pane).expect(&pane).reason,
+            SleepReason::Archived
+        );
+    }
+
+    // Restored together: each plan reported, nothing stopped.
+    let shared = share(&mut f);
+    let mut access = crate::archive::TimedAccess::new(&shared);
+    let restored = crate::archive::set_archived_many(&mut access, &plans, false).unwrap();
+    assert!(restored.plans.iter().all(|plan| plan.refused.is_none()));
+    assert_eq!(access.looks_from("sleep.rs"), 0);
+    unshare(&mut f, shared);
+    assert!(plans
+        .iter()
+        .all(|plan| !f.daemon.run_by_id(plan).unwrap().archived));
+
+    // One by one, the same three plans take three of each (a pane look
+    // each: their panes sleep since the batch, nothing is left to stop).
+    let shared = share(&mut f);
+    let mut access = crate::archive::TimedAccess::new(&shared);
+    for plan in &plans {
+        crate::archive::set_archived(&mut access, plan, true).unwrap();
+    }
+    assert_eq!(access.looks_from("sleep.rs"), 3, "{:?}", access.holds);
+    assert_eq!(access.looks_from("archive.rs"), 3 * 3, "{:?}", access.holds);
+    unshare(&mut f, shared);
 }

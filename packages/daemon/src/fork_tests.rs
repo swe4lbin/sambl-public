@@ -55,6 +55,7 @@ impl Fixture {
                 final_verification: FinalVerification {
                     mode: Some(FinalVerificationMode::None),
                     when: None,
+                    scope: None,
                 },
                 ..TestingSettings::default()
             },
@@ -121,6 +122,8 @@ impl Fixture {
                     risk_accepted: Some(TestLevel::Full),
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -150,7 +153,10 @@ impl Fixture {
                     setup: Vec::new(),
                     test_level: None,
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                 },
             })
             .unwrap();
@@ -250,6 +256,9 @@ impl Fixture {
                 run_id: run_id.clone(),
                 repos: None,
                 expect,
+                skip_verify: None,
+                allow_failed: None,
+                by: None,
             })
             .unwrap();
     }
@@ -328,6 +337,8 @@ fn a_fork_copies_the_plan_with_queued_unfinished_stages_and_leaves_the_source_al
                 title: "Verify plan".into(),
                 auto_added: true,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
                 ..f.stages(&source)[0].clone()
             },
             after: None,

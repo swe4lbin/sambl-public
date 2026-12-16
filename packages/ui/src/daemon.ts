@@ -216,7 +216,12 @@ export class CmdTimeoutError extends Error {
   }
 }
 
-export async function postCmd(base: string, params: unknown, init: { keepalive?: boolean; timeoutMs?: number } = {}): Promise<unknown> {
+/**
+ * `requestId` is the command's idempotency key (`request_id`, replay.rs): the daemon applies it
+ * once, and a resend under the same key gets the first try's answer. A JSON-RPC error is thrown
+ * with its code as `rpcCode` (phone-model.ts `refusedByDaemon`).
+ */
+export async function postCmd(base: string, params: unknown, init: { keepalive?: boolean; timeoutMs?: number; requestId?: string } = {}): Promise<unknown> {
   const kind = params !== null && typeof params === 'object' && typeof (params as Record<string, unknown>).kind === 'string'
     ? (params as Record<string, string>).kind
     : '';
@@ -237,7 +242,7 @@ export async function postCmd(base: string, params: unknown, init: { keepalive?:
   }
 }
 
-async function sendCmd(base: string, params: unknown, init: { keepalive?: boolean }, signal?: AbortSignal): Promise<unknown> {
+async function sendCmd(base: string, params: unknown, init: { keepalive?: boolean; requestId?: string }, signal?: AbortSignal): Promise<unknown> {
   const n = ++rpcId;
   const trace = `t-ui-${Date.now().toString(36)}-${n}`;
   // `session-send` requires a per-command trace; stamp the envelope's so
@@ -252,7 +257,7 @@ async function sendCmd(base: string, params: unknown, init: { keepalive?: boolea
   const res = await fetch(daemonUrl(base, '/cmd'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: n, method: 'cmd', params: stamped, trace_id: trace }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: n, method: 'cmd', params: stamped, trace_id: trace, ...(init.requestId ? { request_id: init.requestId } : {}) }),
     ...(init.keepalive ? { keepalive: true } : {}),
     ...(signal ? { signal } : {}),
   });
@@ -264,7 +269,8 @@ async function sendCmd(base: string, params: unknown, init: { keepalive?: boolea
     const message = error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
       ? error.message
       : 'cmd failed';
-    throw new Error(message);
+    const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'number' ? error.code : undefined;
+    throw Object.assign(new Error(message), code === undefined ? {} : { rpcCode: code });
   }
   return json;
 }

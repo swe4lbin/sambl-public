@@ -343,8 +343,13 @@ pub(crate) fn refresh_workspace_repos<A: Access>(
     let (run, budget) =
         d.with(|d| Ok::<_, DaemonError>((d.run_of(run_id)?, d.repo_scan_budget)))?;
     let root = Path::new(&run.root);
-    if run.root.trim().is_empty() || !root.is_dir() || worktrees::toplevel(root).is_some() {
+    if run.root.trim().is_empty() || !root.is_dir() {
         return Ok(Vec::new());
+    }
+    // The root is a repo itself: a `no-repos` item a scan raised while Git
+    // could not answer (Windows shutting down, 2026-12-05) is stale.
+    if worktrees::toplevel(root).is_some() {
+        return d.with(|d| d.clear_attention(&no_repos_attention_id(run_id)));
     }
     let discovery = Daemon::scan_workspace(&run, budget);
     d.with(|d| d.record_discovery(&run, discovery))
@@ -368,6 +373,8 @@ pub(crate) fn dispatch_steps<A: Access>(
     enum Next {
         Done(Vec<u64>),
         Prepare(Vec<u64>, Box<StageAttempt>),
+        /// Prepared or set up before a restart: its checkout's cwd.
+        Resume(Vec<u64>, Box<StageAttempt>, String),
     }
     let next = d.with(|d| -> Result<Next, DaemonError> {
         if let Some(reason) = d.checkout_wait_reason(run_id, stage_id, None)? {
@@ -391,25 +398,53 @@ pub(crate) fn dispatch_steps<A: Access>(
             seqs.extend(d.set_waiting_reason(&attempt, reason)?);
             return Ok(Next::Done(seqs));
         }
+        // Not on a Claude account that is not set up: started again once
+        // it is (`claude_setup`), its login brief raised meanwhile.
+        // Every account at its limit: held until one resets, no brief
+        // (`account_switch`).
+        if let Some(reason) = d.claude_account_wait_reason(&run)? {
+            let login = reason.starts_with(crate::claude_setup::ACCOUNT_WAIT);
+            seqs.extend(d.set_waiting_reason(&attempt, reason)?);
+            if login {
+                seqs.extend(d.brief_waiting_account(&run.id)?);
+            }
+            return Ok(Next::Done(seqs));
+        }
         // Prepared or set up before a restart: finish the setup in the
         // recorded checkout.
         if let Some(checkout) = Daemon::plan_checkout(&attempt)
             .filter(|checkout| !attempt.setup.is_empty() || Path::new(&checkout.path).exists())
             .cloned()
         {
-            let stage = d.stage_for_run(run_id, stage_id)?;
             let cwd = d.checkout_cwd(run_id, &checkout);
-            seqs.extend(d.set_up_and_launch(run_id, &stage, attempt, cwd)?);
-            return Ok(Next::Done(seqs));
+            return Ok(Next::Resume(seqs, Box::new(attempt), cwd));
         }
         Ok(Next::Prepare(seqs, Box::new(attempt)))
     })?;
-    let (mut seqs, attempt) = match next {
+    let (mut seqs, attempt, resumed) = match next {
         Next::Done(seqs) => return Ok(seqs),
-        Next::Prepare(seqs, attempt) => (seqs, *attempt),
+        Next::Prepare(seqs, attempt) => (seqs, *attempt, None),
+        Next::Resume(seqs, attempt, cwd) => (seqs, *attempt, Some(cwd)),
     };
-    let prepared = prepare_worker_checkout(d, run_id, &attempt.id);
-    seqs.extend(d.with(|d| d.after_prepare(run_id, stage_id, attempt, prepared))?);
+    let prepared = match resumed.clone() {
+        Some(cwd) => Ok(cwd),
+        None => prepare_worker_checkout(d, run_id, &attempt.id),
+    };
+    // The plan branch's changed files for the fresh brief: Git, so here
+    // between looks (`earlier_work`).
+    let files = match prepared {
+        Ok(_) => d.with(|d| d.changed_files_job(run_id)).map(|job| job.run()),
+        Err(_) => None,
+    };
+    seqs.extend(d.with(|d| -> Result<Vec<u64>, DaemonError> {
+        if let Some(files) = files {
+            d.set_changed_files(&attempt.id, files);
+        }
+        match resumed {
+            Some(cwd) => d.launch_prepared(run_id, stage_id, attempt, cwd),
+            None => d.after_prepare(run_id, stage_id, attempt, prepared),
+        }
+    })?);
     Ok(seqs)
 }
 
@@ -461,20 +496,32 @@ impl Daemon {
             }
         };
         seqs.extend(self.clear_attention(&low_disk_attention_id(run_id))?);
-        // The brief names the checkout just recorded for this attempt; an
-        // attempt stopped or replaced meanwhile starts nothing, and a paused
-        // plan starts it when resumed (its checkout is recorded).
+        seqs.extend(self.launch_prepared(run_id, stage_id, attempt, cwd)?);
+        Ok(seqs)
+    }
+
+    /// Set up and start `attempt`'s worker in its prepared checkout
+    /// (`cwd`). The brief names the checkout recorded for this attempt; an
+    /// attempt stopped or replaced meanwhile starts nothing, and a paused
+    /// plan starts it when resumed (its checkout is recorded).
+    fn launch_prepared(
+        &mut self,
+        run_id: &RunId,
+        stage_id: &StageId,
+        attempt: StageAttempt,
+        cwd: String,
+    ) -> Result<Vec<u64>, DaemonError> {
         let Some(attempt) = self
             .active_attempt(run_id, stage_id)?
             .filter(|current| current.id == attempt.id && current.agent_id.is_none())
         else {
-            return Ok(seqs);
+            return Ok(Vec::new());
         };
         if self.run_paused(run_id)? {
-            return Ok(seqs);
+            return Ok(Vec::new());
         }
-        seqs.extend(self.set_up_and_launch(run_id, &stage, attempt, cwd)?);
-        Ok(seqs)
+        let stage = self.stage_for_run(run_id, stage_id)?;
+        self.set_up_and_launch(run_id, &stage, attempt, cwd)
     }
 }
 

@@ -4,18 +4,19 @@
 
 use super::{fail, has_flag, rpc_result, run_workspace_id, take_flag, workspace_target, Common};
 use sambl_wire::{
-    resolve_testing, EffectiveTesting, FinalVerificationMode, FinalVerificationWhen,
-    RealAgentChecks, Sourced, TestLevel, TestingSettings, TestingSource,
+    resolve_testing, EffectiveTesting, FinalVerificationMode, FinalVerificationScope,
+    FinalVerificationWhen, RealAgentChecks, Sourced, TestLevel, TestingSettings, TestingSource,
 };
 
 /// Flags that set one testing value; each also takes `inherit` (unset:
 /// follow the layer above).
-pub(crate) const TESTING_FLAGS: [&str; 14] = [
+pub(crate) const TESTING_FLAGS: [&str; 15] = [
     "--test-level",
     "--min-test-level",
     "--max-test-level",
     "--final-verification",
     "--final-verification-when",
+    "--final-verification-scope",
     "--real-agent-checks",
     "--budget-hotfix",
     "--budget-change-only",
@@ -28,7 +29,7 @@ pub(crate) const TESTING_FLAGS: [&str; 14] = [
 ];
 
 /// Usage text of the testing flags.
-pub(crate) const TESTING_FLAGS_USAGE: &str = "[--test-level <l>] [--min-test-level <l>] [--max-test-level <l>] [--final-verification none|full-suites|full-suites-e2e] [--final-verification-when before-landing|after-landing] [--real-agent-checks never|final-only|every-stage] [--budget-hotfix|--budget-change-only|--budget-affected|--budget-full|--budget-final <minutes>] [--over-budget-multiple <n>] [--no-output-minutes <minutes, 0 = off>] [--command-limit-minutes <minutes, 0 = off>]";
+pub(crate) const TESTING_FLAGS_USAGE: &str = "[--test-level <l>] [--min-test-level <l>] [--max-test-level <l>] [--final-verification none|full-suites|full-suites-e2e] [--final-verification-when before-landing|after-landing] [--final-verification-scope incremental|full] [--real-agent-checks never|final-only|every-stage] [--budget-hotfix|--budget-change-only|--budget-affected|--budget-full|--budget-final <minutes>] [--over-budget-multiple <n>] [--no-output-minutes <minutes, 0 = off>] [--command-limit-minutes <minutes, 0 = off>]";
 
 fn choice<T>(
     flag: &str,
@@ -124,6 +125,14 @@ pub(crate) fn apply_testing_flags(
                     value,
                     FinalVerificationWhen::parse,
                     "before-landing, after-landing",
+                )?
+            }
+            "--final-verification-scope" => {
+                testing.final_verification.scope = choice(
+                    flag,
+                    value,
+                    FinalVerificationScope::parse,
+                    "incremental, full",
                 )?
             }
             "--real-agent-checks" => {
@@ -265,6 +274,11 @@ pub(crate) fn format_effective_testing(effective: &EffectiveTesting) -> String {
         effective.final_verification_when.source,
     ));
     out.push_str(&line(
+        "final_verification_scope",
+        effective.final_verification_scope.value.as_str(),
+        effective.final_verification_scope.source,
+    ));
+    out.push_str(&line(
         "real_agent_checks",
         effective.real_agent_checks.value.as_str(),
         effective.real_agent_checks.source,
@@ -385,6 +399,8 @@ mod tests {
             "full-suites",
             "--final-verification-when",
             "after-landing",
+            "--final-verification-scope",
+            "full",
             "--real-agent-checks",
             "never",
             "--budget-hotfix",
@@ -406,6 +422,7 @@ mod tests {
                 final_verification: FinalVerification {
                     mode: Some(FinalVerificationMode::FullSuites),
                     when: Some(FinalVerificationWhen::AfterLanding),
+                    scope: Some(FinalVerificationScope::Full),
                 },
                 real_agent_checks: Some(RealAgentChecks::Never),
                 budgets: TestBudgets {
@@ -473,6 +490,7 @@ mod tests {
              max_test_level: full (built-in)\n\
              final_verification: full-suites-e2e (built-in)\n\
              final_verification_when: before-landing (built-in)\n\
+             final_verification_scope: incremental (built-in)\n\
              real_agent_checks: never (workspace)\n\
              budget_hotfix: 5 min (built-in)\n\
              budget_change_only: 15 min (built-in)\n\

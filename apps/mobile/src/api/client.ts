@@ -66,6 +66,8 @@ export class ApiError extends Error {
     readonly kind: ApiErrorKind,
     message: string,
     readonly status?: number,
+    /** A JSON-RPC error's code (`rpc`). */
+    readonly code?: number,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -154,6 +156,15 @@ async function errorText(res: Response): Promise<string> {
 
 /** An `/app/` read: the body and its `ETag`, or `not-modified` for a 304 to `If-None-Match`. */
 export type AppRead<T> = { status: 'ok'; body: T; etag: string | null } | { status: 'not-modified' };
+
+/**
+ * The daemon's answer to a resend whose first try is still running (packages/wire
+ * `STILL_RUNNING_CODE`, replay.rs): nothing was refused; ask again under the same request id.
+ */
+export const STILL_RUNNING_CODE = -32001;
+
+/** A resend whose first try still runs on the daemon: it may yet be applied. */
+export const isStillRunning = (e: unknown) => e instanceof ApiError && e.kind === 'rpc' && e.code === STILL_RUNNING_CODE;
 
 /** A fresh idempotency key for one user action (`request_id` on `/cmd`). */
 export const freshRequestId = () => `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
@@ -248,7 +259,7 @@ export function createClient({ baseUrl, token, fetch = defaultFetch, onUnauthori
         body: JSON.stringify(body),
       });
       const json = (await res.json()) as RpcResponse;
-      if (json.error) throw new ApiError('rpc', json.error.message);
+      if (json.error) throw new ApiError('rpc', json.error.message, undefined, json.error.code);
       return json.result as T;
     },
     async read<T>(path: string, etag?: string | null) {

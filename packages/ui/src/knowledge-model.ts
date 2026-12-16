@@ -193,7 +193,16 @@ export const TEST_COMMAND_LISTS: readonly { key: TestCommandList; label: string;
 ];
 /** Most commands per list and longest command (`TEST_COMMANDS_LIST_MAX`, `TEST_COMMAND_MAX` in sambl-wire). */
 export const TEST_COMMANDS_LIST_MAX = 12;
-export const TEST_COMMAND_MAX = 300;
+export const TEST_COMMAND_MAX = 2000;
+/** Longest command shown whole (`TEST_COMMAND_SHOWN` in sambl-wire); what runs is never cut. */
+export const TEST_COMMAND_SHOWN = 300;
+
+/** A command as a list shows it: whole up to `TEST_COMMAND_SHOWN` characters, else its start and "…" (mirrors `shown_command`). */
+export function shownCommand(command: string): string {
+  const chars = [...command];
+  if (chars.length <= TEST_COMMAND_SHOWN) return command;
+  return `${chars.slice(0, TEST_COMMAND_SHOWN - 1).join('').trimEnd()}…`;
+}
 /** Default title of a test-commands entry. */
 export const TEST_COMMANDS_TITLE = 'Test commands';
 

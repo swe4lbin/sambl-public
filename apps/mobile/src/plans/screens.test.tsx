@@ -40,6 +40,7 @@ async function setup(view: (sync: HomeSync) => React.ReactElement, { terminal = 
     if (params.kind === 'plan-accept-proposed') plan.stages = stages.map((s) => (s.id === params.stage_id ? { ...s, accepted: true } : s));
     if (params.kind === 'plan-remove-stage') plan.stages = stages.filter((s) => s.id !== params.stage_id);
     if (params.kind === 'run-set-paused') plan.run = { ...(plan.run as object), paused: params.paused };
+    if (params.kind === 'run-set-kept') plan.run = { ...(plan.run as object), kept: params.kept };
     if (params.kind === 'plan-edit-stage') plan.stages = stages.map((s) => (s.id === params.stage_id ? { ...s, title: params.title as string, spec: params.spec as string } : s));
   };
   let n = 0;
@@ -104,6 +105,33 @@ describe('the plan screen', () => {
     expect(text('plan-status')).toMatch(/^Paused · /);
   });
 
+  it('keeps and stops keeping the plan without terminal input, and shows its last contact', async () => {
+    const detail = planDetail();
+    detail.run = { ...detail.run, contact_recorded: true, last_user_contact: { at: String(Date.now() - 3 * 24 * 3600_000 - 3_600_000), kind: 'chat' } };
+    const { daemon } = await setup((sync) => <PlanView sync={sync} homeId="pc" homeName={null} runId={RUN} />, { detail });
+    expect(await screen.findByTestId('plan-keep')).toHaveTextContent('Keep');
+    expect(text('plan-contact')).toBe('Last contact 3d ago (chat)');
+    expect(screen.queryByTestId('plan-kept')).toBeNull();
+
+    await fireEvent.press(screen.getByTestId('plan-keep'));
+    await advance(200);
+    expect(daemon.commands.filter((c) => c.kind === 'run-set-kept')).toEqual([expect.objectContaining({ kind: 'run-set-kept', run_id: RUN, kept: true })]);
+    expect(screen.getByTestId('plan-keep')).toHaveTextContent('Stop keeping');
+    expect(screen.getByTestId('plan-kept')).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId('plan-keep'));
+    await advance(200);
+    expect(daemon.commands.filter((c) => c.kind === 'run-set-kept').map((c) => c.kept)).toEqual([true, false]);
+    expect(screen.getByTestId('plan-keep')).toHaveTextContent('Keep');
+    expect(screen.queryByTestId('plan-kept')).toBeNull();
+
+    // A refusal stays under the line.
+    daemon.refuse = 'run-set-kept';
+    await fireEvent.press(screen.getByTestId('plan-keep'));
+    await advance(200);
+    expect(text('plan-keep-error')).toBe('refused: run-set-kept');
+  });
+
   it('says so when the home has no such plan', async () => {
     await setup((sync) => <PlanView sync={sync} homeId="pc" homeName={null} runId="run-gone" />);
     expect(await screen.findByTestId('plan-missing')).toBeTruthy();
@@ -151,6 +179,32 @@ describe('the check screen', () => {
   });
 });
 
+describe('the Claude account', () => {
+  it('the plan screen names its account and each agent row its own while the daemon sends them', async () => {
+    const detail = planDetail();
+    detail.claude_account = { id: 'work', label: 'Work', source: 'workspace', stay: true };
+    detail.agents = [
+      { ...detail.agents[0]!, claude_account: 'Work' },
+      detail.agents[1]!,
+    ];
+    await setup((sync) => <PlanView sync={sync} homeId="pc" homeName={null} runId={RUN} />, { detail });
+    expect(await screen.findByTestId('step-row-stage-2')).toBeTruthy();
+    expect(text('plan-account')).toBe('Claude account: Work (from workspace) · stays on it');
+    await fireEvent.press(screen.getByTestId('plan-agents-toggle'));
+    expect(screen.getByTestId('agent-account-agent-o')).toBeTruthy();
+    expect(screen.getByText('Work')).toBeTruthy();
+    expect(screen.queryByTestId('agent-account-agent-w')).toBeNull();
+  });
+
+  it('one account enabled: no account line, no chips', async () => {
+    await setup((sync) => <PlanView sync={sync} homeId="pc" homeName={null} runId={RUN} />);
+    expect(await screen.findByTestId('step-row-stage-2')).toBeTruthy();
+    expect(screen.queryByTestId('plan-account')).toBeNull();
+    await fireEvent.press(screen.getByTestId('plan-agents-toggle'));
+    expect(screen.queryByTestId('agent-account-agent-o')).toBeNull();
+  });
+});
+
 describe('agent rows', () => {
   function Agents({ sync, onTerminal }: { sync: HomeSync; onTerminal: () => void }) {
     const state = useSyncSelector(sync, (s) => s);
@@ -183,6 +237,19 @@ describe('agent rows', () => {
     expect(daemon.applied.map((a) => a.kind)).toContain('pane-sleep');
     await fireEvent(screen.getByTestId('agent-swipe-agent-w'), 'accessibilityAction', { nativeEvent: { actionName: 'later' } });
     expect(onTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it('an Agents card names its Claude account', async () => {
+    await setup((sync) => <Agents sync={sync} onTerminal={jest.fn()} />, { agents: (d) => {
+      d.agents = [
+        { agent_id: 'agent-w', pane_id: 'pane-w', run_id: RUN, run_title: 'Billing export', role: 'worker', title: 'Survey', claude_account: 'Personal' },
+        { agent_id: 'agent-v', pane_id: 'pane-v', run_id: RUN, run_title: 'Billing export', role: 'worker', title: 'Verify' },
+      ];
+    } });
+    expect(await screen.findByTestId('agent-account-agent-w')).toBeTruthy();
+    expect(screen.getByText('Personal')).toBeTruthy();
+    expect(screen.getByTestId('agent-row-agent-w').props.accessibilityLabel).toContain('Claude account Personal.');
+    expect(screen.queryByTestId('agent-account-agent-v')).toBeNull();
   });
 
   it('without terminal input: no Kill, no Sleep swipe, the terminal swipe stays', async () => {

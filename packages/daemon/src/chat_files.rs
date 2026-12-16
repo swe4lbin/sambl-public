@@ -18,6 +18,7 @@
 use crate::attachments::{Refusal, Target};
 use crate::Daemon;
 use sambl_wire::RunId;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -57,9 +58,15 @@ pub(crate) fn file_url(folder: &str, name: &str) -> String {
 }
 
 /// Removes files under `root` last changed before `now - keep`, and run
-/// folders left empty. Errors are skipped: a file in use stays for the
-/// next round.
-pub(crate) fn prune(root: &Path, now: SystemTime, keep: Duration) -> usize {
+/// folders left empty, except the run folders in `spared` (kept plans'
+/// folders, [`Daemon::kept_chat_folders`]). Errors are skipped: a file in
+/// use stays for the next round.
+pub(crate) fn prune(
+    root: &Path,
+    now: SystemTime,
+    keep: Duration,
+    spared: &HashSet<String>,
+) -> usize {
     let Some(cutoff) = now.checked_sub(keep) else {
         return 0;
     };
@@ -69,7 +76,7 @@ pub(crate) fn prune(root: &Path, now: SystemTime, keep: Duration) -> usize {
     };
     for folder in folders.flatten() {
         let dir = folder.path();
-        if !dir.is_dir() {
+        if !dir.is_dir() || spared.contains(&*folder.file_name().to_string_lossy()) {
             continue;
         }
         let Ok(files) = std::fs::read_dir(&dir) else {
@@ -114,17 +121,14 @@ impl Daemon {
     }
 
     /// The folder a file for a chat in `run` goes to (created) and the size
-    /// cap. An unknown run is refused. The caller prunes old files
-    /// ([`prune`]) outside the daemon lock.
+    /// cap. `run` is a plan's or session's run or a role's (a Coordinator's
+    /// chat, which has no Run record); anything else is refused. The caller
+    /// prunes old files ([`prune`]) outside the daemon lock.
     pub(crate) fn chat_file_target(&self, run: &str) -> Result<(Target, String), Refusal> {
         let run = run.trim();
         let known = !run.is_empty()
-            && self
-                .journal
-                .run(&RunId(run.to_owned()))
-                .ok()
-                .flatten()
-                .is_some();
+            && crate::role_panes::is_conversation(&self.journal, &RunId(run.to_owned()))
+                .unwrap_or(false);
         if !known {
             return Err(Refusal::new(
                 404,
@@ -149,6 +153,18 @@ impl Daemon {
             Refusal::new(500, format!("could not create {}: {error}", dir.display()))
         })?;
         Ok((Target { dir, max_bytes }, folder))
+    }
+
+    /// The chat file folders of kept plans (`Run::kept`): [`prune`] spares
+    /// them.
+    pub(crate) fn kept_chat_folders(&self) -> HashSet<String> {
+        self.journal
+            .runs()
+            .unwrap_or_default()
+            .iter()
+            .filter(|run| run.kept)
+            .map(|run| crate::scratch::owner_dir(&run.id.0))
+            .collect()
     }
 
     /// Where a chat file that is an image would be: its path and extension
@@ -199,12 +215,16 @@ mod tests {
         std::fs::create_dir_all(root.join("run-b")).unwrap();
         std::fs::write(root.join("run-a").join("old.png"), b"x").unwrap();
         std::fs::write(root.join("run-b").join("new.png"), b"x").unwrap();
+        let none = HashSet::new();
         // Nothing is old yet.
-        assert_eq!(prune(&root, SystemTime::now(), KEEP), 0);
-        // A month on, both are.
+        assert_eq!(prune(&root, SystemTime::now(), KEEP, &none), 0);
+        // A month on, both are; a kept plan's folder is spared.
         let later = SystemTime::now() + KEEP + Duration::from_secs(60);
-        assert_eq!(prune(&root, later, KEEP), 2);
+        let kept: HashSet<String> = ["run-b".to_string()].into();
+        assert_eq!(prune(&root, later, KEEP, &kept), 1);
         assert!(!root.join("run-a").exists());
+        assert!(root.join("run-b").join("new.png").exists());
+        assert_eq!(prune(&root, later, KEEP, &none), 1);
         assert!(!root.join("run-b").exists());
         assert!(root.exists());
         let _ = std::fs::remove_dir_all(&root);

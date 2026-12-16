@@ -69,7 +69,7 @@ export const isPermissionBrief = (brief: Pick<Brief, 'kind'>) => brief.kind === 
  * Open briefs for the user asked from one terminal pane: the brief names the
  * pane, or its asking agent runs in it. A daemon item linked with another
  * open brief of the pane (a Claude Code dialog and its permission brief) shows
- * once, as that brief. Most urgent first, then oldest.
+ * once, as that brief. In brief order (compareBriefs).
  */
 export function paneBriefs(briefs: readonly Brief[], paneId: string, agents: readonly { id: string; pane_id: string }[]): Brief[] {
   const inPane = briefs.filter((brief) => isOpenForUser(brief)
@@ -77,7 +77,9 @@ export function paneBriefs(briefs: readonly Brief[], paneId: string, agents: rea
   const ids = new Set(inPane.map((brief) => brief.id));
   return inPane
     .filter((brief) => !(brief.source === 'attention' && brief.linked && ids.has(brief.linked)))
-    .sort((a, b) => compareEntries({ urgency: a.urgency, at: briefCreatedAt(a) }, { urgency: b.urgency, at: briefCreatedAt(b) }));
+    .map((brief, index) => ({ brief, index }))
+    .sort((a, b) => compareBriefs(a.brief, b.brief) || a.index - b.index)
+    .map(({ brief }) => brief);
 }
 
 /** The daemon keeps a worker's open question as the attention item "question-<attempt id>". */
@@ -122,22 +124,38 @@ export interface InboxEntry<N = unknown> {
 
 export interface InboxGroup<N = unknown> { runId: string | null; entries: InboxEntry<N>[] }
 
+/** Newest first; a missing time sorts after every real one. */
+export function newestFirst(a: number | undefined, b: number | undefined): number {
+  if (a === b) return 0;
+  if (a === undefined) return 1;
+  if (b === undefined) return -1;
+  return b - a;
+}
+
 /**
- * Most urgent first, then the oldest (it has waited longest); entries without
- * a time come after. Briefs left for the desk go after the rest of their urgency.
+ * The one order of every brief list (Inbox, Needs you, a plan's or a pane's
+ * briefs; the iPhone app's apps/mobile/src/inbox/order.ts agrees, and the
+ * daemon's /app/inbox hands briefs out by urgency, then newest first): most
+ * urgent first, briefs left for the desk after the rest of their urgency,
+ * then the newest first; entries without a time come after. Ties are 0:
+ * callers keep the given order (a stable sort).
  */
 export function compareEntries(a: Pick<InboxEntry, 'urgency' | 'at' | 'desk'>, b: Pick<InboxEntry, 'urgency' | 'at' | 'desk'>): number {
   return URGENCY_RANK[a.urgency] - URGENCY_RANK[b.urgency]
     || Number(!!a.desk) - Number(!!b.desk)
-    || (a.at ?? Infinity) - (b.at ?? Infinity);
+    || newestFirst(a.at, b.at);
+}
+
+/** compareEntries for briefs, by their created_at. */
+export function compareBriefs(a: Pick<Brief, 'urgency' | 'created_at' | 'needs_desk'>, b: Pick<Brief, 'urgency' | 'created_at' | 'needs_desk'>): number {
+  return compareEntries({ urgency: a.urgency, at: briefCreatedAt(a), desk: !!a.needs_desk }, { urgency: b.urgency, at: briefCreatedAt(b), desk: !!b.needs_desk });
 }
 
 /**
  * Inbox entries grouped by top-level plan (`parentOf` maps a subplan to its
  * parent, as brief-groups groupBriefsByPlan does): the selected plan's group
- * first, then the others by their most urgent, oldest entry. Within a group
- * most urgent first, oldest first. The sort is stable, so ties keep the
- * given order.
+ * first, then the others by their first entry. Within a group in
+ * compareEntries order. The sort is stable, so ties keep the given order.
  */
 export function groupInbox<E extends InboxEntry<unknown>>(entries: readonly E[], selectedRunId: string | null, parentOf: (runId: string) => string | null | undefined = () => null): { runId: string | null; entries: E[] }[] {
   const top = (runId: string | null | undefined) => (runId ? parentOf(runId) || runId : null);
@@ -157,7 +175,7 @@ export function groupInbox<E extends InboxEntry<unknown>>(entries: readonly E[],
     }
     group.entries.push(entry);
   }
-  // Groups are already in order of their first (most urgent, oldest) entry.
+  // Groups are already in order of their first (most urgent, newest) entry.
   const selectedTop = top(selectedRunId);
   const selected = groups.findIndex((group) => group.runId !== null && group.runId === selectedTop);
   if (selected > 0) groups.unshift(...groups.splice(selected, 1));
@@ -441,7 +459,7 @@ export function diffStat(text: string): { added: number; removed: number } {
 const KIND_WORD: Record<string, string> = {
   question: 'question', approval: 'approval', merge: 'merge', deploy: 'deploy', migration: 'migration', credentials: 'credentials', login: 'login',
   permission: 'permission', 'proposed-stages': 'proposed steps', 'knowledge-proposals': 'knowledge', 'knowledge-size': 'knowledge', land: 'land',
-  'done-report': 'done report', 'check-host-power-on': 'check host', 'worker-stalled': 'stalled worker', 'memory-limit': 'memory limit',
+  'done-report': 'done report', 'check-host-power-on': 'check host', 'memory-wait': 'memory', 'worker-stalled': 'stalled worker', 'memory-limit': 'memory limit',
   'messages-waiting': 'messages waiting', 'daemon-restarted': 'daemon restarted', 'input-held': 'held message', 'claude-dialog': 'dialog',
   waiting: 'waiting', 'over-budget': 'over budget', 'landing-conflict': 'landing conflict', 'base-branch': 'base branch', 'low-disk': 'low disk',
   'stale-worktrees': 'worktrees', 'risky-rerun': 'risky paths', 'risky-ceiling': 'risky paths', 'after-landing-check': 'after landing',

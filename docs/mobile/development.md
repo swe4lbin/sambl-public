@@ -22,7 +22,7 @@ All from the repo root, on Windows (Git Bash or `cmd.exe`):
 | Pairing, sync and Chat e2e + shots | `SAMBL_E2E_BIN=<dir with sambld.exe> node apps/mobile/scripts/verify-mobile-web-e2e.mjs` after the web build |
 | Inbox e2e + shots | `node apps/mobile/scripts/verify-mobile-inbox-e2e.mjs` after the web build (see "The Inbox") |
 | Terminal e2e + shots | `node apps/mobile/scripts/verify-mobile-terminal-e2e.mjs` after the web build (see "Terminals") |
-| Terminal page | `pnpm --dir apps/mobile gen:terminal` (also on `postinstall` and before `web:export`, `start`, `web`) |
+| Terminal page | `pnpm --dir apps/mobile gen:terminal` (also before `web:export`, `start`, `web`; `pnpm install` runs no script, so run it before any other bundling command) |
 | Icons and splash | `node packages/ui/scripts/make-icons.mjs` (writes `apps/mobile/assets` with the PWA and desktop icons) |
 
 Notes:
@@ -586,7 +586,9 @@ stage); a chat thread's header has a Terminal link when its agent is live.
   `scripts/gen-terminal-page.mjs` builds from `@xterm/xterm` (a dev
   dependency pinned to the version `packages/ui` pins; the script fails on a
   mismatch) and `page-runtime.ts` (transpiled on its own, so it imports types
-  only). It is not committed; `page-html.generated.d.ts` is. The page has a
+  only). It is not committed; `page-html.generated.d.ts` is. No install hook
+  builds it: `start`, `web`, `web:export`, `gen:terminal` and
+  `mac-ios-build.mjs` run the script themselves. The page has a
   CSP of `default-src 'none'`, `originWhitelist` and
   `onShouldStartLoadWithRequest` allow only `about:` and nothing is injected:
   no daemon URL, no token.

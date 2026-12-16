@@ -2,7 +2,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 're
 import { useShallow } from 'zustand/react/shallow';
 import { runLabelOf } from './run-label';
 import { createPortal } from 'react-dom';
-import { findOrchestrator, groupStatusOf, planStatusOf, usePool, type PoolState } from './store';
+import { findOrchestrator, groupStatusOf, planStatusOf, usePool, type PlanArchiveResult, type PoolState } from './store';
 import { childrenOf, workspaceKey, workspaceLabel, type PlanNode, type RunSummary } from './runs-model';
 import { currentStep, lastActivityAt } from './home-model';
 import { PLAN_STATUS_LABEL, countsAsNeed, groupBreakdown, hasRunningStep, needsYouItems, needsYouLabel, stagesForRun, waitLabel, waitReason, type GroupStatusSummary, type NeedItem, type PlanStatusSummary } from './plan-status';
@@ -20,12 +20,14 @@ import { PauseError } from './PauseControl';
 import { Icon } from './icons';
 import { Spinner, usePauseInflight } from './Busy';
 import { useNow } from './use-now';
+import { ContactHint, PinMark } from './PlanContact';
+import { ArchiveSuggestionsSection } from './ArchiveSuggestions';
 import {
   isUnread, keepOrder, landPhase, needHeadline, needsStrip, newsAt, oneLine, overviewWorkspaces, planActivity, planDoing, staleCandidates, unseenWaiting,
   waitingKey, workspaceOpen, type LandPhase, type OverviewWorkspace, type StaleCandidate, type StripCard,
 } from './overview-tree';
 import {
-  ROW_FILTERS, byRecent, isHot, moveRow, moveStep, nowCell, rowPasses, segmentSlots, shortAge, stepPanes, stepSegments,
+  ROW_FILTERS, byRecent, currentStepCells, isHot, moveRow, moveStep, nowCell, rowPasses, segmentSlots, shortAge, stepPanes, stepSegments,
   type NowCell, type RowFilter, type RowSort, type StepSegment,
 } from './overview-table';
 
@@ -135,7 +137,7 @@ export function treeModel(s: TreeState): TreeModel {
   return { workspaces, facts, readyToLand };
 }
 
-function useTreeModel(): TreeModel {
+export function useTreeModel(): TreeModel {
   const runs = usePool((s) => s.runs);
   const runId = usePool((s) => s.runId);
   const stages = usePool((s) => s.stages);
@@ -182,7 +184,7 @@ function useStripCards(model: TreeModel, open: boolean, openCount: number): Stri
 /* ------------------------------------------------------------------ */
 
 /** One row of the table: a plan (nested under its parent) or a session. */
-interface TableRow {
+export interface TableRow {
   id: string;
   kind: 'plan' | 'session';
   /** The workspace it sits in (the fold key); '' for sessions of no workspace. */
@@ -197,10 +199,10 @@ interface TableRow {
 
 type SessionState = 'live' | 'sleeping' | 'idle';
 
-interface SessionFacts { state: SessionState; questions: number; outputAt?: number }
+export interface SessionFacts { state: SessionState; questions: number; outputAt?: number }
 
 /** A workspace's rows in order: active plans (subplans nested), its sessions, then the folded done and archived plans. */
-function workspaceRows(workspace: OverviewWorkspace, sessions: readonly SessionSummary[]): TableRow[] {
+export function workspaceRows(workspace: OverviewWorkspace, sessions: readonly SessionSummary[]): TableRow[] {
   const planRows = (nodes: PlanNode[], folded: boolean, archived = false): TableRow[] => nodes.flatMap(({ run, children }) => [
     { id: run.id, kind: 'plan' as const, ws: workspace.key, run, nested: false, folded, archived },
     ...children.map((child) => ({ id: child.id, kind: 'plan' as const, ws: workspace.key, run: child, nested: true, folded, archived })),
@@ -214,7 +216,7 @@ function workspaceRows(workspace: OverviewWorkspace, sessions: readonly SessionS
 }
 
 /** Sessions by the workspace key their folder gives. */
-function sessionsByWorkspace(sessions: readonly SessionSummary[], keys: ReadonlySet<string>): { byKey: Map<string, SessionSummary[]>; loose: SessionSummary[] } {
+export function sessionsByWorkspace(sessions: readonly SessionSummary[], keys: ReadonlySet<string>): { byKey: Map<string, SessionSummary[]>; loose: SessionSummary[] } {
   const byKey = new Map<string, SessionSummary[]>();
   const loose: SessionSummary[] = [];
   for (const session of sessions) {
@@ -225,7 +227,7 @@ function sessionsByWorkspace(sessions: readonly SessionSummary[], keys: Readonly
   return { byKey, loose };
 }
 
-const LOOSE_SESSIONS: OverviewWorkspace = { key: '', label: 'Sessions', plans: [], done: [], archived: [] };
+export const LOOSE_SESSIONS: OverviewWorkspace = { key: '', label: 'Sessions', plans: [], done: [], archived: [] };
 
 const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 const MOD = MAC ? '⌘' : 'Ctrl+';
@@ -445,6 +447,7 @@ export function OverviewPlans({ open, openCount, hidden, slots }: { open: boolea
             onPick={(id) => { setSel(id); setKstep(null); }} onPickStep={(id, step) => { setSel(id); setKstep(step); }} />
         ))}
       </div>
+      {filter === 'all' && <ArchiveSuggestionsSection />}
       {creating && <CreatePlanDialog key={`plan:${creating.workspaceId}`} target={creating} onClose={() => setCreating(null)} />}
     </div>
   );
@@ -482,7 +485,7 @@ function DisplayMenu({ open, setOpen, sort, setSort }: { open: boolean; setOpen:
 }
 
 /** Each open session's liveness, open questions and last output, for its row and the filters. */
-function useSessionFacts(sessions: readonly SessionSummary[]): Map<string, SessionFacts> {
+export function useSessionFacts(sessions: readonly SessionSummary[]): Map<string, SessionFacts> {
   const agents = usePool((s) => s.agents);
   const core = usePool((s) => s.core);
   const paneMeta = usePool((s) => s.paneMeta);
@@ -526,6 +529,7 @@ function WorkspaceBlock({ workspace, rows, doneCount, archivedCount, empty, fact
     return fact && { status: fact.summary.status, land: fact.land, needs: fact.needs, lastAt: fact.lastAt };
   }, now), [workspace, facts, now]);
   const [tidying, setTidying] = useState(false);
+  const [tidied, setTidied] = useState<TidyResult[] | null>(null);
   const plans = workspace.plans.reduce((sum, node) => sum + 1 + node.children.length, 0);
   const sessions = rows.filter((row) => row.kind === 'session').length;
   const size = [plans || !sessions ? plural(plans, 'plan') : '', sessions ? plural(sessions, 'session') : ''].filter(Boolean).join(' · ');
@@ -556,7 +560,9 @@ function WorkspaceBlock({ workspace, rows, doneCount, archivedCount, empty, fact
       {open && !loose && !filtered && <OverviewRoles workspaceId={workspace.key} />}
       {open && (
         <div id={listId} className="ov-rows" role="list" aria-label={`Plans in ${workspace.label}`}>
-          {tidying && !filtered && stale.length > 0 && <TidyUp candidates={stale} label={workspace.label} onClose={() => setTidying(false)} />}
+          {tidied && <TidyResults results={tidied} label={workspace.label} onClose={() => setTidied(null)} />}
+          {!tidied && tidying && !filtered && stale.length > 0 && <TidyUp candidates={stale} label={workspace.label} onClose={() => setTidying(false)}
+            onDone={(results) => { setTidying(false); setTidied(results); }} />}
           {rows.map((row) => (row.kind === 'plan'
             ? <PlanRow key={row.id} run={row.run!} facts={facts.get(row.id)!} now={now} nested={row.nested} archived={row.archived} sel={sel === row.id} kstep={sel === row.id ? kstep : null} onPick={onPick} onPickStep={onPickStep} />
             : <SessionLine key={row.id} session={row.session!} facts={sessionFacts.get(row.id)!} now={now} sel={sel === row.id} onPick={onPick} />))}
@@ -578,7 +584,7 @@ function WorkspaceBlock({ workspace, rows, doneCount, archivedCount, empty, fact
  * the workspace header opens a checklist (all checked) with why each one is
  * offered. Archived plans stay in history and can be restored.
  */
-function TidyUp({ candidates, label, onClose }: { candidates: StaleCandidate[]; label: string; onClose: () => void }) {
+function TidyUp({ candidates, label, onClose, onDone }: { candidates: StaleCandidate[]; label: string; onClose: () => void; onDone: (results: TidyResult[]) => void }) {
   const [skip, setSkip] = useState<ReadonlySet<string>>(new Set());
   // Busy with its own batch only: single archives elsewhere go on meanwhile.
   const [busy, setBusy] = useState(false);
@@ -608,7 +614,11 @@ function TidyUp({ candidates, label, onClose }: { candidates: StaleCandidate[]; 
         <button type="button" className="btn p sm" disabled={!chosen.length || busy}
           onClick={() => {
             setBusy(true);
-            void usePool.getState().archivePlans(chosen.map((candidate) => candidate.id)).finally(() => setBusy(false)).then(onClose);
+            // One batch request for all of them (runs-set-archived), then each plan's result.
+            void usePool.getState().archivePlans(chosen.map((candidate) => candidate.id)).then((done) => {
+              setBusy(false);
+              if (done) onDone(done.map((result) => ({ ...result, title: chosen.find((candidate) => candidate.id === result.run_id)?.title ?? result.run_id })));
+            });
           }}>
           Archive {chosen.length}
         </button>
@@ -616,6 +626,31 @@ function TidyUp({ candidates, label, onClose }: { candidates: StaleCandidate[]; 
         {error && <span className="ov-tidy-err" role="alert">{error}</span>}
       </div>
       <small className="ov-tidy-note">Archived plans stay in history; restore them from the archived list.</small>
+    </div>
+  );
+}
+
+/** One plan's result of a batch archive, with its title. */
+type TidyResult = PlanArchiveResult & { title: string };
+
+/** What a batch archive did per plan: archived, or refused and why. */
+function TidyResults({ results, label, onClose }: { results: TidyResult[]; label: string; onClose: () => void }) {
+  const refused = results.filter((result) => result.refused).length;
+  return (
+    <div className="ov-tidy-panel" role="group" aria-label={`Archived in ${label}`}
+      onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose(); } }}>
+      <ul className="ov-tidy-results">
+        {results.map((result) => (
+          <li key={result.run_id} data-result={result.refused ? 'refused' : 'archived'}>
+            <span className="t">{result.title}</span>
+            <small>{result.refused ? `refused: ${result.refused}` : 'archived'}</small>
+          </li>
+        ))}
+      </ul>
+      <div className="ov-tidy-actions">
+        <button type="button" className="btn ghost sm" onClick={onClose}>Close</button>
+        <small className="ov-tidy-note">{plural(results.length - refused, 'plan')} archived{refused ? `, ${refused} refused` : ''}.</small>
+      </div>
     </div>
   );
 }
@@ -647,11 +682,43 @@ const QUIET_MARK: Record<NonNullable<NowCell['glyph']>, { kind: MarkKind; label:
 };
 
 /** The Now cell's mark: amber when it waits on you, the turning arc while it runs, else the quiet mark. */
-function NowMark({ cell }: { cell: NowCell }) {
+export function NowMark({ cell }: { cell: NowCell }) {
   if (cell.kind === 'need') return <StatusMark kind="need" label="Needs you" />;
   if (cell.kind === 'run') return <StatusMark kind="running" />;
   const { kind, label } = QUIET_MARK[cell.glyph ?? 'queued'];
   return <StatusMark kind={kind} label={label} />;
+}
+
+/**
+ * A plan's step segments, its Now cell (and every current step as its own
+ * cell, for the phone), its live and asleep agents: the table row's Steps,
+ * Now and Agents columns, which the phone's plan screen reads too.
+ */
+export function usePlanNow(runId: string, facts: PlanFacts, now: number) {
+  const stages = usePool((s) => stagesForRun(s, runId));
+  const attempts = usePool((s) => s.attempts);
+  const agents = usePool((s) => s.agents);
+  const core = usePool((s) => s.core);
+  const paneMeta = usePool((s) => s.paneMeta);
+  const paneOutputAt = usePool((s) => s.paneOutputAt);
+  const attention = usePool((s) => s.attention);
+  const status = facts.summary.status;
+  return useMemo(() => {
+    const panes = core.ordered();
+    const orchestratorPaneId = findOrchestrator(runId, agents, attempts, panes)?.pane_id ?? null;
+    const paneOf = stepPanes({ runId, attempts, agents, paneIds: new Set(panes.map((pane) => pane.id)) });
+    const counted = facts.items.filter((item) => countsAsNeed(item) && item.stageId);
+    const segments = stepSegments({ stages, needStageIds: new Set(counted.map((item) => item.stageId!)), paneOf: (id) => paneOf.get(id) ?? null });
+    const rows = planAgentRows({ runId, orchestratorPaneId, panes, paneMeta, paneOutputAt, agents, attempts, stages, attention, now });
+    const input = {
+      status, segments, orchestratorPaneId, doing: facts.doing, land: facts.land, now,
+      needOf: (stageId: string) => counted.find((item) => item.stageId === stageId),
+      agentOf: (stageId: string) => rows.find((row) => row.stageId === stageId),
+    };
+    const live = agents.filter((agent) => agent.run_id === runId && paneMeta[agent.pane_id]?.kind !== 'terminal' && paneMeta[agent.pane_id]?.lifecycle !== 'sleeping' && paneMeta[agent.pane_id]?.lifecycle !== 'stopped').length;
+    const asleep = panes.filter((pane) => pane.runId === runId && paneMeta[pane.id]?.kind === 'agent' && paneMeta[pane.id]?.lifecycle === 'sleeping').length;
+    return { segments, cell: nowCell(input), current: currentStepCells(input), live, asleep };
+  }, [runId, stages, attempts, agents, core, paneMeta, paneOutputAt, attention, facts, status, now]);
 }
 
 /**
@@ -664,33 +731,10 @@ function PlanRow({ run, facts, now, nested = false, archived = false, sel, kstep
 }) {
   const selected = usePool((s) => s.homeFrom !== 'session' && s.runId === run.id);
   const canAct = usePool((s) => s.conn === 'live' || s.conn === 'demo');
-  const stages = usePool((s) => stagesForRun(s, run.id));
-  const attempts = usePool((s) => s.attempts);
-  const agents = usePool((s) => s.agents);
-  const core = usePool((s) => s.core);
-  const paneMeta = usePool((s) => s.paneMeta);
-  const paneOutputAt = usePool((s) => s.paneOutputAt);
-  const attention = usePool((s) => s.attention);
   const { busy: pending } = usePauseInflight(run.id);
   const { summary, group } = facts;
   const k = `plan:${run.id}`;
-  const table = useMemo(() => {
-    const panes = core.ordered();
-    const orchestratorPaneId = findOrchestrator(run.id, agents, attempts, panes)?.pane_id ?? null;
-    const paneOf = stepPanes({ runId: run.id, attempts, agents, paneIds: new Set(panes.map((pane) => pane.id)) });
-    const counted = facts.items.filter((item) => countsAsNeed(item) && item.stageId);
-    const segments = stepSegments({ stages, needStageIds: new Set(counted.map((item) => item.stageId!)), paneOf: (id) => paneOf.get(id) ?? null });
-    const rows = planAgentRows({ runId: run.id, orchestratorPaneId, panes, paneMeta, paneOutputAt, agents, attempts, stages, attention, now });
-    const cell = nowCell({
-      status: summary.status, segments, orchestratorPaneId, doing: facts.doing, land: facts.land, now,
-      needOf: (stageId) => counted.find((item) => item.stageId === stageId),
-      agentOf: (stageId) => rows.find((row) => row.stageId === stageId),
-    });
-    const live = agents.filter((agent) => agent.run_id === run.id && paneMeta[agent.pane_id]?.kind !== 'terminal' && paneMeta[agent.pane_id]?.lifecycle !== 'sleeping' && paneMeta[agent.pane_id]?.lifecycle !== 'stopped').length;
-    const asleep = panes.filter((pane) => pane.runId === run.id && paneMeta[pane.id]?.kind === 'agent' && paneMeta[pane.id]?.lifecycle === 'sleeping').length;
-    return { segments, cell, live, asleep };
-  }, [run.id, stages, attempts, agents, core, paneMeta, paneOutputAt, attention, facts, summary.status, now]);
-  const { segments, cell, live, asleep } = table;
+  const { segments, cell, live, asleep } = usePlanNow(run.id, facts, now);
   const progressTitle = `${PLAN_STATUS_LABEL[summary.status]} · ${summary.total ? `${summary.done} of ${summary.total} steps done${summary.running ? `, ${summary.running} running` : ''}` : 'No approved steps yet'}${group ? ` · ${groupBreakdown(group)}` : ''}`;
   const togglePause = () => {
     const state = usePool.getState();
@@ -705,10 +749,12 @@ function PlanRow({ run, facts, now, nested = false, archived = false, sel, kstep
         <span className="ov-glyph"><PlanGlyph run={run} status={summary.status} waitTitle={facts.waitTitle} k={k} progress={summary.total ? summary.done / summary.total : 0} /></span>
         <span className="ov-name">
           <span className="t" data-m={`${k}|title`}>{run.title}</span>
+          {run.kept && <PinMark />}
           <OwnerChip run={run} />
           {facts.unread && <span className="ov-new" title="New since you last opened it" />}
           {facts.needs > 0 && <span className="badge need" title={needsYouLabel(facts.needs)} data-m={`${k}|badge`}>{facts.needs}</span>}
           {facts.needs === 0 && facts.replied && <RepliedDot />}
+          <ContactHint run={run} now={now} />
         </span>
         <span className="ov-steps" title={progressTitle}>
           <span className="ov-segs" data-m={`${k}|bar`}>

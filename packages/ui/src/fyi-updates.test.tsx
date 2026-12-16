@@ -12,7 +12,7 @@ import { usePhone } from './PhoneApp';
 import { PanePoolCore } from './pool-core';
 import { usePool } from './store';
 import { countsAsNeed, isUpdate, needsYouCount, stagesForRun, type NeedItem } from './plan-status';
-import { homeNeeds, needsByRun, tallyLabel } from './home-model';
+import { homeNeeds, needsByRun } from './home-model';
 import { needsStrip } from './overview-tree';
 import { DEFAULT_PLAN_SETTINGS, type RunSummary } from './runs-model';
 import type { Stage } from './pipeline-model';
@@ -154,14 +154,12 @@ describe('the shared rule', () => {
     expect(updateCountFor(usePool.getState())).toBe(5);
   });
 
-  it('Overview tallies and labels never say "FYI need you"', () => {
+  it('Overview tallies never count FYIs as needing you', () => {
     const s = usePool.getState();
     const items = homeNeeds({ plans: s.runs, stagesFor: (id) => stagesForRun(s, id), attention: s.attention, messages: [], attempts: s.attempts, briefs: s.briefs });
     const tallies = needsByRun(items);
     expect(tallies.get('a')).toMatchObject({ count: 4, urgency: 'blocking', byUrgency: { blocking: 2, soon: 2, fyi: 0 } });
     expect(tallies.has('b')).toBe(false);
-    expect(tallyLabel(tallies.get('a')!)).toBe('4 need you: 2 blocking, 2 soon');
-    expect(tallyLabel({ count: 1, urgency: 'soon', byUrgency: { blocking: 0, soon: 1, fyi: 3 } })).toBe('1 needs you: 1 soon');
   });
 
   it('a plan with only FYIs gets no needs-you card', () => {

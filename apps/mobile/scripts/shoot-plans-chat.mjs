@@ -16,8 +16,9 @@
 // Coordinators: Chat pins them in a section of their own above the filter, under All and under a plan
 // filter alike; the header of every tab (Inbox, Chat, Plans, Agents) has the Coordinator button with the
 // unread count, and with two Coordinators it opens the chooser, whose row opens that Coordinator's chat.
-// Shots (70-73, 78-80) go to MOBILE_SHOTS_OUT, else VERIFY_OUT, else docs/mobile/shots. Names and paths
-// are placeholders.
+// Plan rows end with the last contact ("talked 3h ago", "backfilled 20d ago", "no recorded contact") and
+// kept plans carry a pin. Shots (70-73, 78-81) go to MOBILE_SHOTS_OUT, else VERIFY_OUT, else
+// docs/mobile/shots. Names and paths are placeholders.
 import { existsSync, mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -51,12 +52,16 @@ const plan = (run_id, title, extra = {}) => ({
 });
 const now = (title, status, number, extra = {}) => ({ stage_id: `stage-${number}`, title, kind: 'implementor', status, number, ...extra });
 // Daemon (journal) order; the expected phone order is ORDER below.
+// Last user contact: recorded (talked), backfilled, recorded but none (never) and from before recording
+// (unknown, no fields); run-102 and run-104 carry the keep pin.
+const contact = (min, kind, extra = {}) => ({ contact_recorded: !extra.backfilled, last_user_contact: { at: ago(min), kind, ...extra } });
+const DAY_MIN = 24 * 60;
 const PLANS = [
-  plan('run-101', 'Billing export', { needs_you: 2, news_at: ago(40), now: now('Replace literals', 'blocked', 2) }),
-  plan('run-102', 'iOS app design', { status: 'done', stages_done: 4, news_at: ago(5) }),
-  plan('run-103', 'Search filters', { stages_done: 3, news_at: ago(25), unlanded: true, status: 'done', stages_total: 3 }),
-  plan('run-104', 'Checkout redesign', { stages_total: 6, stages_done: 2, news_at: ago(90), now: now('Cart summary', 'queued', 3) }),
-  plan('run-105', 'Checkout: payment step', { parent: 'run-104', stages_total: 3, stages_done: 1, attempts_running: 1, news_at: ago(2), now: now('Card form', 'running', 2, { since: ago(12) }) }),
+  plan('run-101', 'Billing export', { needs_you: 2, news_at: ago(40), now: now('Replace literals', 'blocked', 2), ...contact(2 * DAY_MIN, 'chat') }),
+  plan('run-102', 'iOS app design', { status: 'done', stages_done: 4, news_at: ago(5), kept: true, ...contact(20 * DAY_MIN, 'brief_answer', { backfilled: true }) }),
+  plan('run-103', 'Search filters', { stages_done: 3, news_at: ago(25), unlanded: true, status: 'done', stages_total: 3, contact_recorded: true }),
+  plan('run-104', 'Checkout redesign', { stages_total: 6, stages_done: 2, news_at: ago(90), now: now('Cart summary', 'queued', 3), kept: true, ...contact(3 * 60, 'pane_input') }),
+  plan('run-105', 'Checkout: payment step', { parent: 'run-104', stages_total: 3, stages_done: 1, attempts_running: 1, news_at: ago(2), now: now('Card form', 'running', 2, { since: ago(12) }), ...contact(3 * DAY_MIN, 'chat') }),
   plan('run-106', 'Checkout: receipts', { parent: 'run-104', stages_total: 2, stages_done: 0, news_at: ago(60), now: now('Receipt email', 'queued', 1) }),
   plan('run-107', 'Nightly import fix', { workspace_id: SHOP, workspace_name: 'web-shop', check_failed: 'ng test', news_at: ago(15) }),
   plan('run-108', 'Price rounding', { workspace_id: SHOP, workspace_name: 'web-shop', attempts_running: 1, news_at: ago(30), now: now('Round half even', 'running', 2, { since: ago(8) }) }),
@@ -200,6 +205,14 @@ try {
     JSON.stringify(coordIds) === JSON.stringify(COORDINATORS) && coordBottom <= firstHeadTop && coordLines[0] === 'Working' && coordLines[1]?.startsWith('Asleep') && coordUnread === '1',
     `rows ${coordIds.join(', ')}, above the workspaces ${coordBottom <= firstHeadTop}; lines ${coordLines.join(' | ')}; unread ${coordUnread}`,
   );
+
+  // Each row ends its second line with the last contact (never a made-up time); kept plans carry a pin.
+  const hints = {};
+  for (const id of ORDER) hints[id] = (await byTest(`plan-contact-${id}`).textContent().catch(() => null))?.trim();
+  const keptIds = await ids('plan-kept-');
+  const HINTS = { 'run-101': 'talked 2d ago', 'run-102': 'backfilled 20d ago', 'run-103': 'no recorded contact', 'run-104': 'talked 3h ago', 'run-105': 'talked 3d ago', 'run-106': 'no recorded contact', 'run-107': 'no recorded contact', 'run-108': 'no recorded contact' };
+  await shot('81-plans-contact-pin');
+  record('plans-contact-pin', JSON.stringify(hints) === JSON.stringify(Object.fromEntries(ORDER.map((id) => [id, HINTS[id]]))) && same(keptIds, ['run-102', 'run-104']), `hints ${JSON.stringify(hints)}; pinned ${keptIds.join(', ')}`);
 
   // Fold acme-web: its rows go, its head says what it holds; the fold outlives a reload.
   await byTest(headOf(WEB)).click();

@@ -110,6 +110,8 @@ fn sized_turn_end(f: &mut Fixture, agent: &AgentId, context_tokens: Option<u64>)
             event: "stop".into(),
             message: "done".into(),
             context_tokens,
+            limit: None,
+            error: None,
         })
         .unwrap();
 }

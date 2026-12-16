@@ -784,6 +784,11 @@ fn record_added_repo(
     let mut seqs = Vec::new();
     if (live || made) && !current.repos.iter().any(|known| known.repo == added.repo) {
         let rel = added.repo.clone();
+        // Its stage base: the plan tip it was checked out at.
+        let start = AttemptStartCommit {
+            repo: rel.clone(),
+            commit: added.forked_from.clone(),
+        };
         let mut updated = current;
         updated.repos.push(added);
         updated.repos.sort_by(|a, b| a.repo.cmp(&b.repo));
@@ -791,6 +796,12 @@ fn record_added_repo(
             attempt_id: attempt_id.into(),
             worktree: updated,
         })?);
+        if live && attempt.started_at.is_some() {
+            seqs.push(d.journal.append(&Event::AttemptStartCommits {
+                attempt_id: attempt_id.into(),
+                commits: vec![start],
+            })?);
+        }
         if !live {
             tracing::info!(attempt = attempt_id, repo = %rel, "repo added to an attempt that ended meanwhile; left for the sweep");
         }

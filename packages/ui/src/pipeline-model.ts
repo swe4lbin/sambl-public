@@ -28,6 +28,8 @@ export interface Stage extends StageLevelFields {
   autoAdded?: boolean;
   /** Where the step's worker runs, when it chose (`runs_on`); unset = this PC. */
   runsOn?: RunsOn | null;
+  /** Why it runs on this PC (`local_reason`). */
+  localReason?: string;
 }
 
 export function stageLocked(s: Stage): boolean {

@@ -131,6 +131,8 @@ impl Fixture {
                     risk_accepted: None,
                     auto_added: false,
                     runs_on: None,
+                    cloud_primary: None,
+                    local_reason: None,
                 },
                 after: None,
             })
@@ -140,7 +142,10 @@ impl Fixture {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: ATTEMPT.into(),
                     run_id: run.id.clone(),
                     stage_id: StageId("stage-stall".into()),
@@ -173,6 +178,8 @@ impl Fixture {
                     args: Vec::new(),
                     profile: String::new(),
                     native_session: None,
+                    claude_account: None,
+                    claude_fork_from: None,
                 },
                 binary,
                 Vec::new(),
@@ -892,4 +899,173 @@ fn a_suspend_and_resume_starts_the_stall_window_over() {
     f.at(8 * 60 + 16);
     assert!(f.stalled(), "10 quiet minutes after the resume");
     assert_eq!(f.nudges(), 1);
+}
+
+/// What the `StopFailure` hook reports for the fixture limit line
+/// (`sambl agent waiting --event limit`, docs/investigations/2026-12-usage-display.md).
+fn hit_limit(f: &mut Fixture, window: &str, resets_at: Option<u64>) {
+    f.daemon
+        .execute(Command::AgentWaiting {
+            run_id: f.run_id.clone(),
+            agent_id: f.agent.clone(),
+            attempt_id: Some(ATTEMPT.into()),
+            event: "limit".into(),
+            message: "You've hit your session limit · resets 2:46pm (Etc/UTC)".into(),
+            context_tokens: None,
+            limit: Some(UsageLimit {
+                window: window.into(),
+                resets_at: resets_at.map(|at| at.to_string()),
+                at: String::new(),
+            }),
+            error: None,
+        })
+        .unwrap();
+}
+
+fn limit_items(f: &Fixture) -> Vec<AttentionItem> {
+    f.daemon
+        .attention()
+        .unwrap()
+        .into_iter()
+        .filter(|item| item.kind.as_deref() == Some(ATTENTION_USAGE_LIMIT))
+        .collect()
+}
+
+fn pane_limit(f: &Fixture) -> Option<UsageLimit> {
+    f.daemon
+        .journal
+        .pane(&PaneId(format!("pane-{ATTEMPT}")))
+        .unwrap()
+        .unwrap()
+        .usage_limit
+}
+
+/// A worker at its usage limit: the pane records the hit, one attention
+/// item says when it resets, the same hit reported again raises nothing,
+/// and no nudge is typed before the reset. Once it passes, the hit and its
+/// item go and a quiet window after it nudges as usual.
+#[test]
+fn a_worker_at_its_usage_limit_is_not_nudged_until_the_reset() {
+    let mut f = Fixture::new("limit", Some(10));
+    f.daemon.sleep.roles.duty.tz_offset_minutes = Some(0);
+    f.at(1);
+    // START is 13:46:40 UTC; the window resets an hour later.
+    let resets = START + 60 * MINUTE;
+    hit_limit(&mut f, "five_hour", Some(resets));
+    let recorded = pane_limit(&f).expect("the pane is limited");
+    assert_eq!(recorded.window, "five_hour");
+    assert_eq!(recorded.resets_at, Some(resets.to_string()));
+    assert_eq!(recorded.at, (START + MINUTE).to_string());
+    let items = limit_items(&f);
+    assert_eq!(items.len(), 1);
+    let pane_id = PaneId(format!("pane-{ATTEMPT}"));
+    assert_eq!(items[0].id, usage_limit_attention_id(&pane_id));
+    assert_eq!(
+        items[0].label,
+        "Claude usage limit hit (session) · resets 2:46pm"
+    );
+    assert_eq!(items[0].pane_id.as_ref(), Some(&pane_id));
+    assert_eq!(items[0].agent_id.as_ref(), Some(&f.agent));
+    assert_eq!(items[0].attempt_id.as_deref(), Some(ATTEMPT));
+    assert_eq!(items[0].run_id.as_ref(), Some(&f.run_id));
+
+    // The same hit again (the pane prompted before the reset): nothing new.
+    f.at(2);
+    hit_limit(&mut f, "five_hour", Some(resets));
+    assert_eq!(pane_limit(&f).unwrap().at, (START + MINUTE).to_string());
+    assert_eq!(limit_items(&f).len(), 1);
+
+    // The daemon checks every 15 s; the last check before the reset holds
+    // the window until then.
+    for minutes in [11, 21, 31, 45, 59] {
+        f.at(minutes);
+        f.daemon.check_usage_limits().unwrap();
+    }
+    assert_eq!(f.nudges(), 0, "no nudge before the reset");
+    assert!(!f.stalled());
+    assert!(pane_limit(&f).is_some());
+
+    f.at(61);
+    f.daemon.check_usage_limits().unwrap();
+    assert!(pane_limit(&f).is_none(), "the reset passed");
+    assert!(limit_items(&f).is_empty());
+    assert_eq!(f.nudges(), 0, "the window starts at the reset");
+    f.at(68);
+    assert_eq!(f.nudges(), 0);
+    f.at(70);
+    assert_eq!(f.nudges(), 1, "quiet for a window after the reset");
+}
+
+/// A hit with an unknown reset holds nudges until the pane works again,
+/// over a daemon restart (the hit is read back from the journal); a turn
+/// that ends normally clears it and the stall watch counts again.
+#[test]
+fn an_unknown_reset_holds_nudges_until_the_pane_works_again() {
+    let mut f = Fixture::new("limit-unknown", Some(10));
+    f.at(1);
+    hit_limit(&mut f, "", None);
+    assert_eq!(pane_limit(&f).unwrap().resets_at, None);
+    let items = limit_items(&f);
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].label,
+        "Claude usage limit hit · reset time unknown"
+    );
+    f.at(11);
+    f.at(30);
+    // A restarted daemon reads the hit back from the journal.
+    f.daemon.usage_limits = Default::default();
+    f.daemon.check_usage_limits().unwrap();
+    f.at(40);
+    assert_eq!(f.nudges(), 0);
+    assert_eq!(limit_items(&f).len(), 1);
+
+    // Typed input starts a turn that may hit the same limit: still held.
+    f.daemon
+        .execute(Command::SessionSend {
+            agent_id: f.agent.clone(),
+            text: "y".into(),
+            trace_id: "trace".into(),
+            raw: true,
+        })
+        .unwrap();
+    assert!(pane_limit(&f).is_some(), "typed input is not work");
+
+    f.daemon
+        .execute(Command::AgentWaiting {
+            run_id: f.run_id.clone(),
+            agent_id: f.agent.clone(),
+            attempt_id: Some(ATTEMPT.into()),
+            event: "stop".into(),
+            message: "Continued after the limit.".into(),
+            context_tokens: None,
+            limit: None,
+            error: None,
+        })
+        .unwrap();
+    assert!(pane_limit(&f).is_none(), "a normal turn end clears it");
+    assert!(limit_items(&f).is_empty());
+    f.at(45);
+    assert_eq!(f.nudges(), 0);
+    f.at(51);
+    assert_eq!(f.nudges(), 1, "counted again from the last held check");
+}
+
+/// A worker command from the limited agent is work: the hit is over.
+#[test]
+fn a_worker_command_clears_the_usage_limit() {
+    let mut f = Fixture::new("limit-heartbeat", Some(10));
+    f.at(1);
+    hit_limit(&mut f, "seven_day", Some(START + 5 * 24 * 60 * MINUTE));
+    assert_eq!(limit_items(&f).len(), 1);
+    f.daemon
+        .execute(Command::WorkerHeartbeat {
+            run_id: f.run_id.clone(),
+            attempt_id: ATTEMPT.into(),
+            agent_id: f.agent.clone(),
+            heartbeat_at: String::new(),
+        })
+        .unwrap();
+    assert!(pane_limit(&f).is_none());
+    assert!(limit_items(&f).is_empty());
 }

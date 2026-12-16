@@ -402,6 +402,93 @@ fn batching_holds_wakes_and_an_urgent_message_wakes_at_once() {
     assert!(f.coordinator().last_wake.unwrap().urgent);
 }
 
+/// A role's message into a plan of another workspace reaches that
+/// workspace's role of the same name: queued, its wake scheduled, signed
+/// with the sender's workspace. Only the role in its own workspace is
+/// itself, and that send is refused, as is an unknown role: nothing is
+/// "sent" that is never delivered.
+#[test]
+fn a_role_message_reaches_the_same_role_of_another_workspace() {
+    let mut f = Fixture::new("cross");
+    f.send("user", "coordinator", "wake up", false).unwrap();
+    f.pump();
+    let agent = f.agent().expect("the Coordinator woke");
+    let root = Path::new(&f.daemon.run_by_id(&f.plan).unwrap().root).with_file_name("other");
+    std::fs::create_dir_all(&root).unwrap();
+    f.daemon
+        .execute(Command::RunCreate {
+            by: None,
+            parent: None,
+            waits: Vec::new(),
+            workspace_name: None,
+            testing: Default::default(),
+            name: "other plan".into(),
+            root: root.to_string_lossy().into_owned(),
+            base_branches: Vec::new(),
+        })
+        .unwrap();
+    let other = f.daemon.snapshot().unwrap().runs.last().unwrap().clone();
+    let other_workspace = workspace_key(&other.root, &other.id);
+    assert_ne!(other_workspace, f.workspace);
+
+    let id = f
+        .send_in(
+            &other.id,
+            &agent.0,
+            "coordinator",
+            "rebase on main",
+            false,
+            None,
+        )
+        .unwrap();
+    let message = f.message(&id);
+    assert_eq!(message.from, "role:coordinator@ws", "its workspace named");
+    assert_eq!(message.to, COORDINATOR_ROLE);
+    let pane = role_pane_id(&other_workspace, COORDINATOR_ROLE);
+    assert_eq!(message.queued_for, Some(pane.clone()));
+    assert!(
+        f.daemon.sleep.roles.scheduled.contains_key(&pane.0),
+        "its wake is scheduled"
+    );
+    f.pump();
+    assert!(
+        f.daemon.pane_agent(&pane).unwrap().is_some(),
+        "the other workspace's Coordinator woke"
+    );
+    assert!(f.message(&id).delivered_at.is_some());
+    let dir = f.daemon.role_work_dir(&other_workspace, COORDINATOR_ROLE);
+    let brief = std::fs::read_to_string(dir.join("wake-brief.md")).unwrap();
+    assert!(
+        brief.contains("rebase on main") && brief.contains("role:coordinator@ws"),
+        "{brief}"
+    );
+    // The one that spoke is still awake, never sent its own message.
+    assert_eq!(f.agent(), Some(agent.clone()));
+    assert!(!f.daemon.has_pending_for(&f.pane_id()).unwrap());
+
+    let messages = f.daemon.journal.messages().unwrap().len();
+    let own = f
+        .send_in(
+            &f.plan.clone(),
+            &agent.0,
+            "coordinator",
+            "note to self",
+            false,
+            None,
+        )
+        .unwrap_err();
+    assert!(own.contains("cannot message itself"), "{own}");
+    let unknown = f
+        .send_in(&other.id, &agent.0, "role:nobody", "hello?", false, None)
+        .unwrap_err();
+    assert!(unknown.contains("unknown role role:nobody"), "{unknown}");
+    assert_eq!(
+        f.daemon.journal.messages().unwrap().len(),
+        messages,
+        "neither was journaled as sent"
+    );
+}
+
 /// Messages nobody owns go to the Coordinator, and the sender is told:
 /// an agent that exists nowhere, a stage of no plan. Mistyped names and
 /// agents of other plans are still refused; a role hears its mistakes.
@@ -508,10 +595,14 @@ fn a_role_pane_runs_every_command_but_a_push() {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         },
         Command::PlanRemoveStage {
             run_id: f.plan.clone(),
             stage_id: stage.clone(),
+            reason: None,
+            by: None,
         },
         Command::PlanAcceptProposed {
             run_id: f.plan.clone(),
@@ -534,6 +625,9 @@ fn a_role_pane_runs_every_command_but_a_push() {
             run_id: f.plan.clone(),
             repos: None,
             expect: Vec::new(),
+            skip_verify: None,
+            allow_failed: None,
+            by: None,
         },
         Command::RunSetPaused {
             run_id: f.plan.clone(),
@@ -558,6 +652,7 @@ fn a_role_pane_runs_every_command_but_a_push() {
             agent_id: agent.clone(),
             outcome: AttemptStatus::Succeeded,
             summary: String::new(),
+            handover: None,
         },
         Command::SessionSend {
             agent_id: agent.clone(),
@@ -683,6 +778,8 @@ fn a_role_turn_end_saves_its_state_file() {
                 event: "stop".into(),
                 message: "done".into(),
                 context_tokens: None,
+                limit: None,
+                error: None,
             })
             .unwrap()
     };
@@ -907,6 +1004,9 @@ fn a_roles_change_is_named_for_the_orchestrator() {
         run_id: run_id.clone(),
         repos: None,
         expect: Vec::new(),
+        skip_verify: None,
+        allow_failed: None,
+        by: None,
     };
     assert_eq!(role_change_text(&land).as_deref(), Some("landed this plan"));
     let archive = Command::RunSetArchived {
@@ -940,4 +1040,60 @@ fn a_roles_change_is_named_for_the_orchestrator() {
     ] {
         assert_eq!(role_change_text(&quiet), None, "{quiet:?}");
     }
+}
+
+/// A Coordinator's chat (its role run, no Run record) takes a file like a
+/// plan's chat: saved in the role run's chat files, an image is read back
+/// for the bubble, and the message carrying its absolute path reaches the
+/// Coordinator's pane.
+#[test]
+fn a_coordinator_chat_takes_an_image_and_its_pane_gets_the_path() {
+    let mut f = Fixture::new("chat-file");
+    f.daemon.ensure_coordinator(&f.workspace).unwrap();
+    let role_run = role_run_id(&f.workspace, COORDINATOR_ROLE);
+    assert!(f.daemon.journal.run(&role_run).unwrap().is_none());
+
+    // The upload route's target: the role run's own folder.
+    let (target, folder) = f.daemon.chat_file_target(&role_run.0).unwrap();
+    assert_eq!(folder, crate::scratch::owner_dir(&role_run.0));
+    assert_eq!(target.dir, f.daemon.chat_files_root().join(&folder));
+    let saved = crate::attachments::save(
+        &target,
+        "IMG_0001.jpg",
+        Some("image/jpeg"),
+        10,
+        &mut &b"jpeg-bytes"[..],
+    )
+    .unwrap();
+    assert!(saved.path.is_absolute(), "{:?}", saved.path);
+
+    // Read back for the chat bubble.
+    let (image, ext) = f.daemon.chat_image_file(&folder, &saved.name).unwrap();
+    assert_eq!(image, saved.path);
+    assert_eq!(ext, "jpg");
+    assert_eq!(
+        crate::brief_files::read_image(&image).unwrap(),
+        b"jpeg-bytes"
+    );
+
+    // The phone's message: the text, then the path under its header.
+    let path = saved.path.to_string_lossy().into_owned();
+    let body = format!("The bug\n\nAttached files (paths on this computer):\n{path}");
+    let sent = f
+        .send_in(&role_run, "user", "role:coordinator", &body, false, None)
+        .unwrap();
+    assert_eq!(f.message(&sent).run_id, role_run);
+    assert_eq!(f.message(&sent).queued_for, Some(f.pane_id()));
+    f.pump();
+    assert!(f.agent().is_some(), "the Coordinator woke");
+    assert!(f.message(&sent).delivered_at.is_some());
+    let brief = f.brief();
+    assert!(brief.contains(&path), "{brief}");
+
+    // Neither a run nor a role: still refused.
+    for unknown in ["role-coordinator-00000000", "run-nope", ""] {
+        let refused = f.daemon.chat_file_target(unknown).unwrap_err();
+        assert_eq!(refused.status, 404, "{unknown}");
+    }
+    let _ = std::fs::remove_dir_all(&target.dir);
 }

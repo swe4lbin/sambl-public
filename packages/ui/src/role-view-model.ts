@@ -72,7 +72,7 @@ export const ROLE_LAYOUT_LABEL: Record<RoleLayout, string> = {
 };
 
 /** `RoleWake::reason` of a keep-awake pane's daily, size or turn refresh. */
-const REFRESH_REASONS = new Set(['daily-refresh', 'size-refresh', 'turn-refresh']);
+const REFRESH_REASONS = new Set(['daily-refresh', 'size-refresh', 'turn-refresh', 'account-refresh']);
 
 /**
  * The role page's layout. A live pane shows its terminal. Otherwise a raised

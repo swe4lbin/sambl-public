@@ -657,6 +657,34 @@ fn a_release_by_sha_pushes_fast_forwards_in_order_on_the_users_push_only() {
     assert!(told[0].body.contains("ran to the end"), "{}", told[0].body);
     let log = s.f.daemon.prod_log(Some(&workspace)).unwrap();
     assert_eq!((log.runs.len(), log.pushes.len()), (4, 2));
+    // It ran to the end: each repo's last release, with its tree.
+    let records = s.f.daemon.journal.release_records().unwrap();
+    let released: Vec<(&str, &str, &str, Option<&str>)> = records
+        .iter()
+        .map(|record| {
+            (
+                record.repo.as_str(),
+                record.branch.as_str(),
+                record.commit.as_str(),
+                record.brief_id.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        released,
+        [
+            ("api", "master", s.develop[0].as_str(), Some(id.as_str())),
+            ("web", "master", s.develop[1].as_str(), Some(id.as_str()))
+        ]
+    );
+    for (index, record) in records.iter().enumerate() {
+        let tree = git(
+            s.repo(index),
+            &["rev-parse", &format!("{}^{{tree}}", s.develop[index])],
+        );
+        assert_eq!(record.tree, tree);
+        assert_eq!(record.from, s.master[index]);
+    }
 
     // Up to date: nothing left to propose.
     let nothing = s.propose(None).unwrap_err();
@@ -764,6 +792,8 @@ fn a_release_by_sha_refuses_non_fast_forwards_and_stops_at_the_first_failure() {
     let pushes = s.f.daemon.journal.release_pushes().unwrap();
     assert_eq!(pushes.len(), 1);
     assert_eq!(pushes[0].repo, "api");
+    // A release that stopped records no last release, api's push included.
+    assert!(s.f.daemon.journal.release_records().unwrap().is_empty());
     let names: Vec<String> =
         s.f.daemon
             .journal

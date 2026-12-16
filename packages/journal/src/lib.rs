@@ -79,8 +79,9 @@ const INDEXES: &str = "CREATE INDEX IF NOT EXISTS events_kind ON events(kind);
      CREATE INDEX IF NOT EXISTS messages_run ON messages(run_id);";
 /// Apply one event's changes to `stage` when the event targets it: status
 /// and progress (`StageUpdated`), acceptance (`StageAccepted`), and content
-/// (`StageEdited`; its `repos: None`, `test_level: None` and `runs_on: None`
-/// keep the stage's repos, test level and where it runs). Returns
+/// (`StageEdited`; its `repos: None`, `test_level: None`, `runs_on: None` and
+/// `cloud_primary: None` keep the stage's repos, test level and where it
+/// runs). Returns
 /// whether the event applied. The one definition of these changes, shared
 /// by the `stages` projection and callers that rebuild a stage by replay,
 /// so the two always agree.
@@ -114,6 +115,8 @@ pub fn apply_stage_event(stage: &mut sambl_wire::Stage, event: &Event) -> bool {
             repos,
             test_level,
             runs_on,
+            cloud_primary,
+            local_reason,
             ..
         } if *stage_id == stage.id => {
             stage.kind = *stage_kind;
@@ -130,6 +133,12 @@ pub fn apply_stage_event(stage: &mut sambl_wire::Stage, event: &Event) -> bool {
             }
             if let Some(runs_on) = runs_on {
                 stage.runs_on = Some(*runs_on);
+            }
+            if let Some(primary) = cloud_primary {
+                stage.cloud_primary = (!primary.is_empty()).then(|| primary.clone());
+            }
+            if let Some(reason) = local_reason {
+                stage.local_reason = (!reason.is_empty()).then(|| reason.clone());
             }
             true
         }
@@ -715,8 +724,8 @@ impl Journal {
     /// `pane-slept` keep the latest row per pane (each overwrites what the
     /// one before set: the size, the whole sleep record), and a closed
     /// pane's resize, sleep and wake rows from before its latest
-    /// `pane-closed` go (the close deletes the row; a later `agent-spawned`
-    /// writes the whole pane again).
+    /// `pane-closed` or `pane-replaced` go (the close deletes the row; a
+    /// later `agent-spawned` writes the whole pane again).
     fn compact_in(tx: &rusqlite::Transaction) -> Result<usize, JournalError> {
         let progress = tx.execute(
             "DELETE FROM events WHERE kind = 'stage-updated' AND seq NOT IN (
@@ -747,7 +756,7 @@ impl Journal {
              CREATE TEMP TABLE closed_panes (pane TEXT PRIMARY KEY, seq INTEGER NOT NULL);
              INSERT INTO closed_panes (pane, seq)
                SELECT json_extract(payload, '$.pane_id'), MAX(seq) FROM events
-               WHERE kind = 'pane-closed' GROUP BY 1;",
+               WHERE kind IN ('pane-closed', 'pane-replaced') GROUP BY 1;",
         )?;
         panes += tx.execute(
             "DELETE FROM events
@@ -758,6 +767,21 @@ impl Journal {
         )?;
         tx.execute_batch("DROP TABLE temp.closed_panes;")?;
         Ok(progress + heartbeats + panes)
+    }
+
+    /// Every `ReleaseRecorded`, oldest first (by the event kind index).
+    pub fn release_records(&self) -> Result<Vec<sambl_wire::ReleaseRecord>, JournalError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload FROM events WHERE kind = 'release-recorded' ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Event::ReleaseRecorded { record } = serde_json::from_str(&row?)? {
+                out.push(record);
+            }
+        }
+        Ok(out)
     }
 
     /// Every `ReleasePushed`, oldest first (by the event kind index).
@@ -1257,6 +1281,17 @@ impl Journal {
         Ok(out)
     }
 
+    /// Every attempt's id and agent id (`None` before it had an agent), in
+    /// journal order, without decoding the attempts.
+    pub fn attempt_agents(&self) -> Result<Vec<(String, Option<String>)>, JournalError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, CASE WHEN json_valid(payload) THEN json_extract(payload, '$.agent_id') END
+             FROM attempts ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn attempts(&self) -> Result<Vec<sambl_wire::StageAttempt>, JournalError> {
         let mut stmt = self
             .conn
@@ -1330,6 +1365,85 @@ impl Journal {
             }
         }
         Ok(())
+    }
+
+    /// The one-time backfill of `Run::last_user_contact`: per run, the
+    /// newest of its user brief answers (`BriefAnswered` by the user or a
+    /// device) and of the user's chat messages to it (`from` "user", but
+    /// not of the daemon's `skip_message_types`). Marked backfilled.
+    /// Nothing else is read, and nothing is estimated.
+    pub fn user_contact_backfill(
+        &self,
+        skip_message_types: &[&str],
+    ) -> Result<Vec<(sambl_wire::RunId, sambl_wire::UserContact)>, JournalError> {
+        use sambl_wire::{UserContact, UserContactKind};
+        let mut newest: std::collections::BTreeMap<String, UserContact> = Default::default();
+        let mut offer = |run_id: String, at: String, kind: UserContactKind| {
+            let found = UserContact {
+                at,
+                kind,
+                backfilled: true,
+            };
+            if found.at_ms() == 0 {
+                return;
+            }
+            let entry = newest.entry(run_id).or_insert_with(|| found.clone());
+            if found.at_ms() > entry.at_ms() {
+                *entry = found;
+            }
+        };
+        let mut stmt = self.conn.prepare(
+            r#"SELECT run_id, payload FROM messages WHERE instr(payload, '"from":"user"') > 0"#,
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let run_id: String = row.get(0)?;
+            let payload: String = row.get(1)?;
+            let Ok(message) = serde_json::from_str::<sambl_wire::OrchestrationMessage>(&payload)
+            else {
+                continue;
+            };
+            if message.from == "user"
+                && !skip_message_types.contains(&message.message_type.as_str())
+            {
+                offer(run_id, message.created_at, UserContactKind::Chat);
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, run_id FROM briefs WHERE run_id IS NOT NULL")?;
+        let brief_runs: std::collections::HashMap<String, String> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT payload FROM events WHERE kind = 'brief-answered'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(0)?;
+            let Ok(Event::BriefAnswered {
+                brief_id, by, at, ..
+            }) = serde_json::from_str::<Event>(&payload)
+            else {
+                continue;
+            };
+            if !matches!(
+                by,
+                sambl_wire::BriefResponder::User | sambl_wire::BriefResponder::Device
+            ) {
+                continue;
+            }
+            if let Some(run_id) = brief_runs.get(&brief_id) {
+                offer(run_id.clone(), at, UserContactKind::BriefAnswer);
+            }
+        }
+        Ok(newest
+            .into_iter()
+            .map(|(run_id, contact)| (sambl_wire::RunId(run_id), contact))
+            .collect())
     }
 
     pub fn workspaces(&self) -> Result<Vec<sambl_wire::Workspace>, JournalError> {
@@ -1604,18 +1718,27 @@ impl Journal {
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 
-    /// Whether the daemon ever added a stage of its own (`Stage::auto_added`)
-    /// to `run_id`, removed since or not.
-    pub fn auto_stage_added(&self, run_id: &sambl_wire::RunId) -> Result<bool, JournalError> {
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events
-             WHERE kind = 'stage-added'
-               AND json_extract(payload, '$.run_id') = ?1
-               AND json_extract(payload, '$.stage.auto_added') = 1",
-            params![run_id.0],
-            |row| row.get(0),
-        )?;
-        Ok(count > 0)
+    /// The latest skip of `run_id`'s final verification recorded by removing
+    /// Sambl's Verify plan stage before it passed (`StageRemoved::verify_skip`):
+    /// the removed stage and the user's reason.
+    pub fn verify_skip_recorded(
+        &self,
+        run_id: &sambl_wire::RunId,
+    ) -> Result<Option<(sambl_wire::StageId, String)>, JournalError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT json_extract(payload, '$.stage_id'), json_extract(payload, '$.verify_skip')
+                 FROM events
+                 WHERE kind = 'stage-removed'
+                   AND json_extract(payload, '$.run_id') = ?1
+                   AND json_extract(payload, '$.verify_skip') IS NOT NULL
+                 ORDER BY seq DESC LIMIT 1",
+                params![run_id.0],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(stage, why)| (sambl_wire::StageId(stage), why)))
     }
 
     /// Full projection snapshot. Shared by the daemon (`GET /snapshot?full=1`)
@@ -1629,6 +1752,57 @@ impl Journal {
             checks: self.checks()?,
             ..self.snapshot_base(self.runs()?, self.workspaces()?)?
         })
+    }
+
+    /// [`Journal::snapshot`] without its messages, and with only the running
+    /// checks (stage waits read them): what a streamed full snapshot decodes
+    /// whole. The messages and every check follow row by row while it is
+    /// written ([`Journal::visit_messages`], [`Journal::visit_checks`]), in
+    /// the same read transaction (daemon `http::StreamedFull`).
+    pub fn snapshot_unstreamed(&self) -> Result<sambl_wire::Snapshot, JournalError> {
+        Ok(sambl_wire::Snapshot {
+            stages: self.stages()?,
+            artifacts: self.artifacts()?,
+            attempts: self.attempts()?,
+            messages: Vec::new(),
+            checks: self.running_checks()?,
+            ..self.snapshot_base(self.runs()?, self.workspaces()?)?
+        })
+    }
+
+    /// Every message oldest first, as [`Journal::messages`] has them, one
+    /// at a time until `visit` returns false.
+    pub fn visit_messages(
+        &self,
+        visit: impl FnMut(sambl_wire::OrchestrationMessage) -> bool,
+    ) -> Result<(), JournalError> {
+        self.visit_rows("SELECT payload FROM messages ORDER BY rowid ASC", visit)
+    }
+
+    /// Every check oldest first, as [`Journal::checks`] has them, one at a
+    /// time until `visit` returns false.
+    pub fn visit_checks(
+        &self,
+        visit: impl FnMut(sambl_wire::Check) -> bool,
+    ) -> Result<(), JournalError> {
+        self.visit_rows("SELECT payload FROM checks ORDER BY rowid", visit)
+    }
+
+    /// The payloads of `sql`, decoded one at a time until `visit` returns false.
+    fn visit_rows<T: serde::de::DeserializeOwned>(
+        &self,
+        sql: &str,
+        mut visit: impl FnMut(T) -> bool,
+    ) -> Result<(), JournalError> {
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let payload: String = row.get(0)?;
+            if !visit(serde_json::from_str(&payload)?) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// [`sambl_wire::Snapshot::recent`] of [`Journal::snapshot`] without
@@ -1781,6 +1955,11 @@ impl Journal {
             archived_runs: archived,
             messages: messages_omitted,
         });
+        snapshot.slim_recent(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+        );
         Ok(snapshot)
     }
 
@@ -1876,6 +2055,8 @@ impl Journal {
             omitted: None,
             memory: None,
             previous_panes: None,
+            usage: None,
+            claude_accounts: Vec::new(),
             workspace_settings: Vec::new(),
             knowledge: Vec::new(),
             knowledge_proposals: Vec::new(),
@@ -1888,22 +2069,46 @@ impl Journal {
         }
     }
 
+    /// [`Self::plans_snapshot`] with the stages and attempts of `run_ids`
+    /// only (every run and the attention queue whole).
+    pub fn plans_snapshot_of(
+        &self,
+        run_ids: &[sambl_wire::RunId],
+    ) -> Result<sambl_wire::Snapshot, JournalError> {
+        let mut snapshot = self.plans_snapshot_parts(Vec::new(), Vec::new())?;
+        for run_id in run_ids {
+            snapshot.stages.extend(self.stages_of_run(run_id)?);
+            snapshot.attempts.extend(self.attempts_of_run(run_id)?);
+        }
+        Ok(snapshot)
+    }
+
     pub fn plans_snapshot(&self) -> Result<sambl_wire::Snapshot, JournalError> {
+        self.plans_snapshot_parts(self.stages()?, self.attempts()?)
+    }
+
+    fn plans_snapshot_parts(
+        &self,
+        stages: Vec<sambl_wire::Stage>,
+        attempts: Vec<sambl_wire::StageAttempt>,
+    ) -> Result<sambl_wire::Snapshot, JournalError> {
         Ok(sambl_wire::Snapshot {
             cursor: 0,
             runs: self.runs()?,
             workspaces: Vec::new(),
-            stages: self.stages()?,
+            stages,
             agents: Vec::new(),
             panes: Vec::new(),
             attention: self.attention()?,
             artifacts: Vec::new(),
-            attempts: self.attempts()?,
+            attempts,
             messages: Vec::new(),
             settings: sambl_wire::GlobalSettings::default(),
             omitted: None,
             memory: None,
             previous_panes: None,
+            usage: None,
+            claude_accounts: Vec::new(),
             workspace_settings: Vec::new(),
             knowledge: Vec::new(),
             knowledge_proposals: Vec::new(),
@@ -1939,6 +2144,8 @@ impl Journal {
             omitted: None,
             memory: None,
             previous_panes: None,
+            usage: None,
+            claude_accounts: Vec::new(),
             workspace_settings: self.workspace_settings()?,
             knowledge: self.knowledge()?,
             knowledge_proposals: self.knowledge_proposals(true)?,
@@ -2218,6 +2425,27 @@ impl Journal {
             Event::RunNotesChanged { run_id, notes, .. } => {
                 Self::patch_run(tx, run_id, |run| run.notes = notes.clone())?;
             }
+            Event::RunUserContact {
+                run_id,
+                at,
+                contact_kind,
+                backfilled,
+            } => {
+                let contact = sambl_wire::UserContact {
+                    at: at.clone(),
+                    kind: *contact_kind,
+                    backfilled: *backfilled,
+                };
+                Self::patch_run(tx, run_id, |run| {
+                    run.last_user_contact = sambl_wire::UserContact::newest(
+                        run.last_user_contact.as_ref(),
+                        Some(&contact),
+                    );
+                })?;
+            }
+            Event::RunKept { run_id, kept } => {
+                Self::patch_run(tx, run_id, |run| run.kept = *kept)?;
+            }
             Event::RunSliderSuggested { run_id, suggestion } => {
                 Self::patch_run(tx, run_id, |run| {
                     run.slider_suggestions
@@ -2454,8 +2682,10 @@ impl Journal {
                 }
             }
             // The daemon reads these itself (`release_pushes`,
+            // `release_records`,
             // `role_decisions_archived`, `decisions`).
             Event::ReleasePushed { .. }
+            | Event::ReleaseRecorded { .. }
             | Event::ProdCommandRan { .. }
             | Event::RoleDecisionsArchived { .. }
             | Event::DecisionRecorded { .. } => {}
@@ -2541,7 +2771,9 @@ impl Journal {
                 // stays immutable in `events`.
                 Self::patch_stage(tx, run_id, stage_id, event)?;
             }
-            Event::StageRemoved { run_id, stage_id } => {
+            Event::StageRemoved {
+                run_id, stage_id, ..
+            } => {
                 tx.execute(
                     "DELETE FROM stages WHERE run_id = ?1 AND id = ?2",
                     params![run_id.0, stage_id.0],
@@ -2737,7 +2969,7 @@ impl Journal {
             Event::AgentExited { agent_id, .. } => {
                 tx.execute("DELETE FROM agents WHERE id = ?1", params![agent_id.0])?;
             }
-            Event::PaneClosed { pane_id } => {
+            Event::PaneClosed { pane_id } | Event::PaneReplaced { pane_id, .. } => {
                 tx.execute("DELETE FROM panes WHERE id = ?1", params![pane_id.0])?;
             }
             Event::PaneSlept { pane_id, sleep } => {
@@ -2767,6 +2999,15 @@ impl Journal {
                         at: at.clone(),
                     });
                 })?;
+            }
+            Event::PaneUsageLimitChanged { pane_id, limit } => {
+                Self::patch_pane(tx, pane_id, |pane| pane.usage_limit = limit.clone())?;
+            }
+            Event::PaneAccountMoveChanged { pane_id, pending } => {
+                Self::patch_pane(tx, pane_id, |pane| pane.account_move = pending.clone())?;
+            }
+            Event::PaneAccountMoved { pane_id, .. } => {
+                Self::patch_pane(tx, pane_id, |pane| pane.account_move = None)?;
             }
             Event::MessageQueued {
                 message_id,
@@ -2889,6 +3130,22 @@ impl Journal {
                     Ok(())
                 })?;
             }
+            Event::AttemptStartCommits {
+                attempt_id,
+                commits,
+            } => {
+                Self::patch_attempt(tx, attempt_id, |v| {
+                    let mut known: Vec<sambl_wire::AttemptStartCommit> =
+                        serde_json::from_value(v["start_commits"].clone()).unwrap_or_default();
+                    for commit in commits {
+                        if !known.iter().any(|have| have.repo == commit.repo) {
+                            known.push(commit.clone());
+                        }
+                    }
+                    v["start_commits"] = serde_json::to_value(known)?;
+                    Ok(())
+                })?;
+            }
             Event::AttemptKnowledgeBriefed {
                 attempt_id,
                 entries,
@@ -2898,16 +3155,108 @@ impl Journal {
                     Ok(())
                 })?;
             }
+            Event::AttemptBriefSections {
+                attempt_id,
+                sections,
+            } => {
+                Self::patch_attempt(tx, attempt_id, |v| {
+                    v["brief_sections"] = serde_json::to_value(sections)?;
+                    Ok(())
+                })?;
+            }
             Event::CloudAttemptPushed { attempt_id, cloud } => {
                 Self::patch_attempt(tx, attempt_id, |v| {
                     v["cloud"] = serde_json::to_value(cloud)?;
                     Ok(())
                 })?;
             }
-            Event::CloudAttemptStarting { attempt_id, at } => {
+            Event::CloudAttemptStarting {
+                attempt_id,
+                at,
+                claude_account,
+            } => {
                 Self::patch_attempt(tx, attempt_id, |v| {
                     if v["cloud"].is_object() {
                         v["cloud"]["start_begun_at"] = serde_json::json!(at);
+                        if let Some(account) = claude_account {
+                            v["cloud"]["claude_account"] = serde_json::to_value(account)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Event::CloudSaveChanged {
+                attempt_id,
+                asked_at,
+                saved_at,
+            } => {
+                Self::patch_attempt(tx, attempt_id, |v| {
+                    if let Some(cloud) = v["cloud"].as_object_mut() {
+                        for (field, value) in [("save_asked_at", asked_at), ("saved_at", saved_at)]
+                        {
+                            match value {
+                                Some(at) => {
+                                    cloud.insert(field.into(), serde_json::json!(at));
+                                }
+                                None => {
+                                    cloud.remove(field);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Event::CloudSessionRestarting {
+                attempt_id,
+                claude_account,
+                reason,
+                at,
+            } => {
+                // Back to waiting for its next start, as `CloudStartReset`;
+                // the status branch's applied commit stays (the next
+                // session's events go on top).
+                Self::patch_attempt(tx, attempt_id, |v| {
+                    v["status"] = serde_json::json!("created");
+                    v["started_at"] = serde_json::Value::Null;
+                    v["stalled_since"] = serde_json::Value::Null;
+                    if let Some(cloud) = v["cloud"].as_object_mut() {
+                        let field = |name: &str| cloud.get(name).cloned().filter(|v| !v.is_null());
+                        let earlier = serde_json::json!({
+                            "session": field("session"),
+                            "url": field("url"),
+                            "claude_account": field("claude_account"),
+                            "status_commit": field("status_commit"),
+                            "saved": field("saved_at").is_some(),
+                            "reason": reason,
+                            "ended_at": at,
+                        });
+                        let earlier: sambl_wire::CloudEarlierSession =
+                            serde_json::from_value(earlier)?;
+                        let mut list = cloud
+                            .get("earlier_sessions")
+                            .and_then(|list| list.as_array().cloned())
+                            .unwrap_or_default();
+                        list.push(serde_json::to_value(earlier)?);
+                        cloud.insert("earlier_sessions".into(), serde_json::Value::Array(list));
+                        cloud.insert(
+                            "claude_account".into(),
+                            serde_json::to_value(claude_account)?,
+                        );
+                        for field in [
+                            "start_begun_at",
+                            "started_at",
+                            "session",
+                            "url",
+                            "status_note",
+                            "start_held",
+                            "start_output",
+                            "wake_sent_at",
+                            "save_asked_at",
+                            "saved_at",
+                        ] {
+                            cloud.remove(field);
+                        }
                     }
                     Ok(())
                 })?;
@@ -2918,6 +3267,7 @@ impl Journal {
                 url,
                 branches: _,
                 started_at,
+                start_output,
             } => {
                 // Running in the cloud: no agent, as for a local worker
                 // the status is all a running attempt needs.
@@ -2925,10 +3275,41 @@ impl Journal {
                     v["status"] = serde_json::json!("running");
                     v["started_at"] = serde_json::json!(started_at);
                     v["exit_reason"] = serde_json::Value::Null;
-                    if v["cloud"].is_object() {
-                        v["cloud"]["started_at"] = serde_json::json!(started_at);
-                        v["cloud"]["session"] = serde_json::to_value(session)?;
-                        v["cloud"]["url"] = serde_json::to_value(url)?;
+                    if let Some(cloud) = v["cloud"].as_object_mut() {
+                        cloud.insert("started_at".into(), serde_json::json!(started_at));
+                        cloud.insert("session".into(), serde_json::to_value(session)?);
+                        cloud.insert("url".into(), serde_json::to_value(url)?);
+                        match start_output {
+                            Some(path) => {
+                                cloud.insert("start_output".into(), serde_json::json!(path));
+                            }
+                            None => {
+                                cloud.remove("start_output");
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Event::CloudStartReset { attempt_id } => {
+                // Back to waiting for its start, as before the first one.
+                Self::patch_attempt(tx, attempt_id, |v| {
+                    v["status"] = serde_json::json!("created");
+                    v["started_at"] = serde_json::Value::Null;
+                    v["stalled_since"] = serde_json::Value::Null;
+                    if let Some(cloud) = v["cloud"].as_object_mut() {
+                        for field in [
+                            "start_begun_at",
+                            "started_at",
+                            "session",
+                            "url",
+                            "status_at",
+                            "status_note",
+                            "start_held",
+                            "wake_sent_at",
+                        ] {
+                            cloud.remove(field);
+                        }
                     }
                     Ok(())
                 })?;
@@ -3009,6 +3390,48 @@ impl Journal {
                     Ok(())
                 })?;
             }
+            Event::CloudStrayBranch {
+                attempt_id,
+                repo,
+                branch,
+                ..
+            } => {
+                Self::patch_attempt(tx, attempt_id, |v| {
+                    if !v["cloud"].is_object() {
+                        return Ok(());
+                    }
+                    let cloud = &mut v["cloud"];
+                    let at = cloud["repos"].as_array().and_then(|repos| {
+                        repos
+                            .iter()
+                            .position(|entry| entry["repo"].as_str() == Some(repo.as_str()))
+                    });
+                    let list = match at {
+                        Some(at) => &mut cloud["repos"][at]["stray_branches"],
+                        None => &mut cloud["stray_branches"],
+                    };
+                    if !list.is_array() {
+                        *list = serde_json::json!([]);
+                    }
+                    if let Some(list) = list.as_array_mut() {
+                        if !list
+                            .iter()
+                            .any(|seen| seen.as_str() == Some(branch.as_str()))
+                        {
+                            list.push(serde_json::json!(branch));
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Event::CloudReposChanged { attempt_id, repos } => {
+                Self::patch_attempt(tx, attempt_id, |v| {
+                    if v["cloud"].is_object() {
+                        v["cloud"]["repos"] = serde_json::to_value(repos)?;
+                    }
+                    Ok(())
+                })?;
+            }
             Event::CloudIntakeChanged { attempt_id, intake } => {
                 Self::patch_attempt(tx, attempt_id, |v| {
                     if v["cloud"].is_object() {
@@ -3057,6 +3480,16 @@ impl Journal {
                 ) {
                     Self::clear_question(tx, attempt_id)?;
                 }
+            }
+            Event::AttemptHandoverSet {
+                attempt_id,
+                handover,
+                ..
+            } => {
+                Self::patch_attempt(tx, attempt_id, |v| {
+                    v["handover"] = serde_json::to_value(handover)?;
+                    Ok(())
+                })?;
             }
             Event::AttemptCancelled {
                 attempt_id,
@@ -3151,6 +3584,7 @@ impl Journal {
                 from,
                 to,
                 at,
+                overrides,
                 ..
             } => {
                 Self::patch_run(tx, run_id, |run| {
@@ -3159,6 +3593,7 @@ impl Journal {
                             from: from.clone(),
                             to: to.clone(),
                             at: at.clone(),
+                            overrides: overrides.clone(),
                         });
                     }
                 })?;
@@ -3388,6 +3823,8 @@ fn event_kind(event: &Event) -> &'static str {
         Event::WorkspaceArchived { .. } => "workspace-archived",
         Event::RunSettingsChanged { .. } => "run-settings-changed",
         Event::RunNotesChanged { .. } => "run-notes-changed",
+        Event::RunUserContact { .. } => "run-user-contact",
+        Event::RunKept { .. } => "run-kept",
         Event::RunSliderSuggested { .. } => "run-slider-suggested",
         Event::RunSliderSuggestionClosed { .. } => "run-slider-suggestion-closed",
         Event::GlobalSettingsChanged { .. } => "global-settings-changed",
@@ -3403,6 +3840,7 @@ fn event_kind(event: &Event) -> &'static str {
         Event::RoleWoke { .. } => "role-woke",
         Event::RoleDecisionsArchived { .. } => "role-decisions-archived",
         Event::ReleasePushed { .. } => "release-pushed",
+        Event::ReleaseRecorded { .. } => "release-recorded",
         Event::ProdCommandRan { .. } => "prod-command-ran",
         Event::DecisionRecorded { .. } => "decision-recorded",
         Event::RunPauseChanged { .. } => "run-pause-changed",
@@ -3429,19 +3867,25 @@ fn event_kind(event: &Event) -> &'static str {
         Event::AgentSpawned { .. } => "agent-spawned",
         Event::AgentExited { .. } => "agent-exited",
         Event::PaneClosed { .. } => "pane-closed",
+        Event::PaneReplaced { .. } => "pane-replaced",
         Event::PaneResized { .. } => "pane-resized",
         Event::PaneToolsAllowed { .. } => "pane-tools-allowed",
         Event::PaneSlept { .. } => "pane-slept",
         Event::PaneWoken { .. } => "pane-woken",
         Event::PaneWakeFailed { .. } => "pane-wake-failed",
         Event::ClaudeTrustAccepted { .. } => "claude-trust-accepted",
+        Event::PaneUsageLimitChanged { .. } => "pane-usage-limit-changed",
+        Event::PaneAccountMoveChanged { .. } => "pane-account-move-changed",
+        Event::PaneAccountMoved { .. } => "pane-account-moved",
         Event::MessageQueued { .. } => "message-queued",
         Event::MessageDelivered { .. } => "message-delivered",
         Event::MessageDiscarded { .. } => "message-discarded",
         Event::AttemptCreated { .. } => "attempt-created",
         Event::AttemptStarted { .. } => "attempt-started",
         Event::AttemptHeartbeat { .. } => "attempt-heartbeat",
+        Event::AttemptStartCommits { .. } => "attempt-start-commits",
         Event::AttemptKnowledgeBriefed { .. } => "attempt-knowledge-briefed",
+        Event::AttemptBriefSections { .. } => "attempt-brief-sections",
         Event::CloudAttemptPushed { .. } => "cloud-attempt-pushed",
         Event::CloudAttemptStarting { .. } => "cloud-attempt-starting",
         Event::CloudAttemptStarted { .. } => "cloud-attempt-started",
@@ -3449,12 +3893,18 @@ fn event_kind(event: &Event) -> &'static str {
         Event::CloudMessagesSent { .. } => "cloud-messages-sent",
         Event::CloudMessagesFailed { .. } => "cloud-messages-failed",
         Event::CloudIntakeChanged { .. } => "cloud-intake-changed",
+        Event::CloudStrayBranch { .. } => "cloud-stray-branch",
+        Event::CloudReposChanged { .. } => "cloud-repos-changed",
         Event::CloudStartHeld { .. } => "cloud-start-held",
+        Event::CloudStartReset { .. } => "cloud-start-reset",
+        Event::CloudSaveChanged { .. } => "cloud-save-changed",
+        Event::CloudSessionRestarting { .. } => "cloud-session-restarting",
         Event::CloudWakeSent { .. } => "cloud-wake-sent",
         Event::AttemptTestLevelRaised { .. } => "attempt-test-level-raised",
         Event::StageRiskAccepted { .. } => "stage-risk-accepted",
         Event::AttemptStallChanged { .. } => "attempt-stall-changed",
         Event::AttemptFinished { .. } => "attempt-finished",
+        Event::AttemptHandoverSet { .. } => "attempt-handover-set",
         Event::AttemptCancelled { .. } => "attempt-cancelled",
         Event::AttemptCheckoutPrepared { .. } => "attempt-checkout-prepared",
         Event::AttemptSetupUpdated { .. } => "attempt-setup-updated",
@@ -3558,6 +4008,9 @@ mod tests {
             ownership: Default::default(),
             kind: RunKind::Plan,
             session: None,
+            last_user_contact: None,
+            contact_recorded: false,
+            kept: false,
         }
     }
 
@@ -3718,10 +4171,12 @@ mod tests {
             pane: Pane {
                 sleeping: None,
                 trust_accepted: None,
+                usage_limit: None,
                 id: pane_id.clone(),
                 run_id: run_id.clone(),
                 title: "claude".into(),
                 restart: None,
+                account_move: None,
             },
         })
         .unwrap();
@@ -3780,6 +4235,8 @@ mod tests {
                 restart: None,
                 sleeping: None,
                 trust_accepted: None,
+                usage_limit: None,
+                account_move: None,
             },
         };
         j.append(&spawned("agent-1")).unwrap();
@@ -4260,7 +4717,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "attempt-1".into(),
                     run_id: RunId("r1".into()),
                     stage_id: StageId("s1".into()),
@@ -4375,7 +4835,7 @@ mod tests {
         journal
             .append(&Event::RunSettingsChanged {
                 run_id: RunId("r1".into()),
-                settings: changed,
+                settings: changed.clone(),
             })
             .unwrap();
         for _ in 0..2 {
@@ -4754,7 +5214,10 @@ mod tests {
             .append(&Event::AttemptCreated {
                 attempt: StageAttempt {
                     briefed_knowledge: Vec::new(),
+                    start_commits: Vec::new(),
                     cloud: None,
+                    handover: None,
+                    brief_sections: None,
                     id: "a1".into(),
                     run_id: run_id.clone(),
                     stage_id: StageId("s1".into()),
@@ -4795,6 +5258,7 @@ mod tests {
                 from: "bbb".into(),
                 to: "ccc".into(),
                 at: "42".into(),
+                overrides: vec!["skip-verify by the user: hotfix (plan run: ...)".into()],
             })
             .unwrap();
         journal
@@ -4815,6 +5279,7 @@ mod tests {
                 from: "bbb".into(),
                 to: "ccc".into(),
                 at: "42".into(),
+                overrides: vec!["skip-verify by the user: hotfix (plan run: ...)".into()],
             }),
             ..branch("dev", "bbb")
         };
@@ -4997,6 +5462,7 @@ mod tests {
             final_verification: FinalVerification {
                 mode: None,
                 when: Some(FinalVerificationWhen::AfterLanding),
+                scope: None,
             },
             real_agent_checks: Some(RealAgentChecks::Never),
             budgets: TestBudgets {
@@ -5031,7 +5497,7 @@ mod tests {
         journal
             .append(&Event::RunSettingsChanged {
                 run_id: RunId("legacy".into()),
-                settings: plan,
+                settings: plan.clone(),
             })
             .unwrap();
         for _ in 0..2 {
@@ -5063,13 +5529,23 @@ mod tests {
             memory_budget_mb: Some(24576),
             dispatch_memory_reserve_mb: Some(0),
             worker_memory_estimate_mb: Some(4096),
+            commit_floor_mb: Some(2048),
+            agent_commit_reserve_mb: Some(0),
+            check_memory_estimate_mb: Some(3072),
+            memory_wait_brief_minutes: Some(0),
+            check_reserve_minutes: Some(5),
+            pagefile_disk_margin_mb: Some(20480),
+            token_leak_warn_tokens: Some(0),
             max_heavy_jobs: 2,
             cache_trim_mb: Some(0),
             cache_trim_idle_hours: Some(6),
+            warm_build_mb: Some(0),
+            warm_build_dir: Some(r"D:\warm".into()),
             worker_stall_minutes: sambl_wire::DEFAULT_WORKER_STALL_MINUTES,
             claude_skip_permissions: true,
             claude_permission_mode: Some(sambl_wire::ClaudePermissionMode::Default),
             claude_permission_minutes: 3,
+            claude_usage_status_line: false,
             auto_accept_stages: true,
             auto_accept_knowledge: true,
             brief_escalation_minutes: 5,
@@ -5091,6 +5567,10 @@ mod tests {
                 max_parallel: 1,
                 poll_seconds: 30,
             },
+            claude_accounts: Vec::new(),
+            claude_default_account: Some("work".into()),
+            claude_switch_at_five_hour_pct: Some(90),
+            claude_switch_at_seven_day_pct: None,
         };
         journal
             .append(&Event::GlobalSettingsChanged {
@@ -5171,7 +5651,10 @@ mod tests {
     fn attempt_of(id: &str) -> StageAttempt {
         StageAttempt {
             briefed_knowledge: Vec::new(),
+            start_commits: Vec::new(),
             cloud: None,
+            handover: None,
+            brief_sections: None,
             id: id.into(),
             run_id: RunId("r1".into()),
             stage_id: StageId("s1".into()),
@@ -5307,6 +5790,8 @@ mod tests {
             risk_accepted: None,
             auto_added: false,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         };
         j.append(&Event::StageAdded {
             run_id: RunId("r1".into()),
@@ -5330,6 +5815,8 @@ mod tests {
             repos: None,
             test_level: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
         j.append(&Event::StageUpdated {
@@ -5350,6 +5837,7 @@ mod tests {
         j.append(&Event::StageRemoved {
             run_id: RunId("r1".into()),
             stage_id: stage.id.clone(),
+            verify_skip: None,
         })
         .unwrap();
         assert!(j.stage_owners(&stage.id).unwrap().is_empty());
@@ -5505,7 +5993,10 @@ mod tests {
         let mut j = Journal::open_in_memory().unwrap();
         let attempt = StageAttempt {
             briefed_knowledge: Vec::new(),
+            start_commits: Vec::new(),
             cloud: None,
+            handover: None,
+            brief_sections: None,
             id: "attempt-1".into(),
             run_id: RunId("r1".into()),
             stage_id: StageId("s1".into()),
@@ -5565,10 +6056,12 @@ mod tests {
         let pane = Pane {
             sleeping: None,
             trust_accepted: None,
+            usage_limit: None,
             id: PaneId("p1".into()),
             run_id: RunId("r1".into()),
             title: "t".into(),
             restart: None,
+            account_move: None,
         };
         j.append(&Event::AgentSpawned { agent, pane }).unwrap();
         assert_eq!(j.agents().unwrap().len(), 1);
@@ -5597,6 +6090,7 @@ mod tests {
                 pane: Pane {
                     sleeping: None,
                     trust_accepted: None,
+                    usage_limit: None,
                     id: pane_id.clone(),
                     run_id: RunId("r1".into()),
                     title: "shell".into(),
@@ -5611,10 +6105,13 @@ mod tests {
                             skip_permissions: None,
                             permission_mode: None,
                             allowed_tools: Vec::new(),
+                            claude_account: None,
+                            claude_fork_from: None,
                         },
                         cols: 80,
                         rows: 24,
                     }),
+                    account_move: None,
                 },
             })
             .unwrap();
@@ -5655,6 +6152,8 @@ mod tests {
             risk_accepted: None,
             auto_added: false,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         };
         let order = |j: &Journal| {
             j.snapshot()
@@ -5701,6 +6200,7 @@ mod tests {
         j.append(&Event::StageRemoved {
             run_id: RunId("r1".into()),
             stage_id: StageId("c".into()),
+            verify_skip: None,
         })
         .unwrap();
         assert_eq!(order(&j), vec!["b", "a"]);
@@ -5744,17 +6244,24 @@ mod tests {
                 dir: "C:/plan".into(),
                 kind: CheckStepKind::Test,
                 remote: false,
+                unchanged_since: None,
+                knowledge: None,
                 limits: Default::default(),
+                inputs: Vec::new(),
+                light: false,
             }],
             skipped: Vec::new(),
             commit: Some("abc".into()),
             repo_commits: Vec::new(),
+            trees: Vec::new(),
+            full_requested: false,
             timeout_secs: 60,
             memory_limit: 0,
             log_path: "C:/logs/check-1.log".into(),
             started_at: "1".into(),
             started_by: "daemon".into(),
             waiting_for: None,
+            no_slot: None,
             host_wait: None,
             status: CheckState::Running,
             finished_at: None,
@@ -5763,6 +6270,7 @@ mod tests {
             last_lines: None,
             memory_limit_hit: None,
             checkout_changes: None,
+            not_reusable: None,
             results: Vec::new(),
             remote: None,
         };
@@ -5781,12 +6289,14 @@ mod tests {
             log_path: check.log_path.clone(),
             memory_limit_hit: None,
             checkout_changes: None,
+            not_reusable: None,
             results: vec![CheckStepResult {
                 index: 0,
                 status: CheckState::Fail,
                 duration_ms: 8,
                 detail: Some("exited with code 101".into()),
                 host: None,
+                peak_commit: None,
             }],
             remote: None,
         };

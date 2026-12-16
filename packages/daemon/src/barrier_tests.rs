@@ -50,6 +50,8 @@ fn add_stage(daemon: &mut Daemon, run_id: &RunId, id: &str, group: Option<&str>)
                 risk_accepted: None,
                 auto_added: false,
                 runs_on: None,
+                cloud_primary: None,
+                local_reason: None,
             },
             after: None,
         })
@@ -185,6 +187,7 @@ fn the_stage_after_a_group_starts_from_every_member_merge() {
             agent_id: agent_a,
             outcome: AttemptStatus::Succeeded,
             summary: "a done".into(),
+            handover: None,
         })
         .unwrap();
     assert_eq!(stage_status(daemon, &run_id, "member-a"), StageStatus::Done);
@@ -205,6 +208,7 @@ fn the_stage_after_a_group_starts_from_every_member_merge() {
             agent_id: agent_b,
             outcome: AttemptStatus::Succeeded,
             summary: "b done".into(),
+            handover: None,
         })
         .unwrap();
     assert_eq!(stage_status(daemon, &run_id, "member-b"), StageStatus::Done);

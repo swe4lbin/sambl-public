@@ -21,6 +21,8 @@ fn stop(f: &mut Fixture, run: &RunId, agent: &AgentId, message: &str) {
             event: "stop".into(),
             message: message.into(),
             context_tokens: None,
+            limit: None,
+            error: None,
         })
         .unwrap();
 }
@@ -139,6 +141,7 @@ fn agent_replies_of_a_worker_need_the_user_to_have_written_to_it() {
         .append(&Event::AttemptCreated {
             attempt: StageAttempt {
                 briefed_knowledge: Vec::new(),
+                start_commits: Vec::new(),
                 id: "attempt-w".into(),
                 run_id: run.clone(),
                 stage_id: StageId("stage-w".into()),
@@ -154,6 +157,8 @@ fn agent_replies_of_a_worker_need_the_user_to_have_written_to_it() {
                 setup: Vec::new(),
                 test_level: None,
                 cloud: None,
+                handover: None,
+                brief_sections: None,
             },
         })
         .unwrap();

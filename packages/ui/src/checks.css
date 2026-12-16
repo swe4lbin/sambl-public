@@ -55,7 +55,7 @@
 .check-steps li[data-state="fail"] small, .check-steps li[data-state="timeout"] small { color: var(--bad); }
 .check-steps .check-step-host { flex: none; color: var(--faint); font: 10px var(--mono); }
 .check-log { max-height: 220px; margin: 0; padding: var(--s2); overflow: auto; border-radius: var(--r-xs); color: var(--dim); background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); font: 11px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.check-path, .check-skipped, .check-checkout, .check-remote, .check-memory { color: var(--faint); font: 10px var(--mono); overflow-wrap: anywhere; white-space: normal; }
+.check-path, .check-skipped, .check-tree, .check-checkout, .check-no-slot, .check-remote, .check-memory { color: var(--faint); font: 10px var(--mono); overflow-wrap: anywhere; white-space: normal; }
 .check-memory, .check-remote[data-fallback] { color: var(--warn); }
 .check-error { color: var(--bad); font-size: var(--text-sm); }
 .check-keys { display: flex; gap: 4px; align-items: center; margin: 0; padding-left: 8px; font-size: 11px; }

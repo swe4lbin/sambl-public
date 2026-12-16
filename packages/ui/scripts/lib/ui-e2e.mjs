@@ -32,3 +32,23 @@ export async function gotoClosed(page, url, opts) {
   await page.waitForSelector('.hc-home, .side', { timeout: 20_000 });
   await closeOverview(page);
 }
+
+/**
+ * Phone (PhoneApp): open the Chat tab's conversation list (.ph-convs). Since run-200960 a tap on
+ * Chat opens a conversation (the Coordinator's, or the one opened last) and a second tap on Chat
+ * shows the list, which then stays (with no Coordinator the first tap already shows it). Works from
+ * any tab and when the list is already showing. Returns the list's locator.
+ */
+export async function openChatList(page, { timeout = 20_000 } = {}) {
+  const tab = page.locator('.ph-tabs [data-tab="chat"]');
+  const list = page.locator('.ph-convs');
+  if ((await tab.getAttribute('aria-selected')) !== 'true') {
+    await tab.click();
+    await page.locator('.ph-chat, .ph-convs').first().waitFor({ timeout });
+  }
+  // Tap again even when the list shows: until Chat is tapped on its own tab the list can still turn
+  // into the Coordinator's conversation once the Coordinator arrives in the snapshot.
+  await tab.click();
+  await list.waitFor({ timeout });
+  return list;
+}

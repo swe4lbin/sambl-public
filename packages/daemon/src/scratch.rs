@@ -521,6 +521,8 @@ mod tests {
             restart: None,
             sleeping: None,
             trust_accepted: None,
+            usage_limit: None,
+            account_move: None,
         }
     }
 
@@ -535,7 +537,10 @@ mod tests {
     fn attempt(id: &str, status: AttemptStatus, finished: Option<u64>) -> StageAttempt {
         StageAttempt {
             briefed_knowledge: Vec::new(),
+            start_commits: Vec::new(),
             cloud: None,
+            handover: None,
+            brief_sections: None,
             id: id.into(),
             run_id: RunId("run-1".into()),
             stage_id: StageId("stage-1".into()),

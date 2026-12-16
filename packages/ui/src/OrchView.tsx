@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { RoutedNote } from './RolesGroup';
 import { createPortal } from 'react-dom';
 import { TrustedChip } from './TrustedChip';
+import { AccountChip, PlanAccountChip, paneAccountId } from './AccountChip';
 import { EscalatedBriefs, PlanNeedsCallout } from './NeedsDrawer';
 import { mainView, useGroupStatus, usePlanStatus, usePool } from './store';
 import { LazyPaneView } from './terminals-lazy';
@@ -14,7 +15,7 @@ import { useWideSheet } from './WideSheet';
 import { PlanBriefs, planBriefsOf } from './PlanBriefs';
 import { PlanBriefSheet, revealFocusedCard, usePlanBriefSheet } from './PlanBriefSheet';
 import { BriefSheetContext } from './brief-sheet-context';
-import { PLAN_STATUS_LABEL, groupBreakdown, orchestratorStateLabel, waitLabel, waitReason } from './plan-status';
+import { PLAN_STATUS_LABEL, deskMessages, groupBreakdown, orchestratorStateLabel, waitLabel, waitReason } from './plan-status';
 import { Icon } from './icons';
 import { PlanSettingsPanel, planSettingsSummary } from './PlanSettingsPanel';
 import { PlanSliders } from './PlanSliders';
@@ -287,7 +288,7 @@ export function OrchView({ barSlot = null }: { barSlot?: HTMLElement | null } = 
   const launchedCli = orchestratorPane?.title.split('·').pop()?.trim() ?? '';
   const orchestratorCli = agentCliLabel(isAgentCli(launchedCli) ? launchedCli : effectiveAgentCli(run?.settings, globalSettings));
   const openPanes = allPanes.filter((pane) => pane.id !== orchestratorPaneId);
-  const messages = runId ? itemsOfRun(allMessages, runId) : [];
+  const messages = runId ? deskMessages(itemsOfRun(allMessages, runId)) : [];
   const plan = usePlanStatus(runId ?? '');
   const landPreview = useLandPreview(run ? run.id : null)?.preview;
   const railBranch = run ? railBranchText(run.branches ?? [], landPreview) : null;
@@ -538,6 +539,7 @@ export function OrchView({ barSlot = null }: { barSlot?: HTMLElement | null } = 
               <span>Agents</span><b>{summaryParts[0]}</b>
             </button>
           } />}
+          {run && <PlanAccountChip runId={run.id} onOpen={() => setSettingsOpen(true)} />}
           {run && <PlanBranchLine runId={run.id} preview={landPreview} />}
           {run && <KnowledgeReviewChip runId={run.id} shown={reviewShown} onToggle={() => setReviewShownFor(reviewShown ? null : run.id)} />}
           {run && <ForkedFrom run={run} />}
@@ -663,6 +665,7 @@ export function OrchView({ barSlot = null }: { barSlot?: HTMLElement | null } = 
                     <StatusMark kind={live ? 'running' : asleep ? 'asleep' : 'queued'} label={live ? 'Live' : asleep ? 'Sleeping' : 'Idle'} />
                     <b>{pane.title}</b>
                     <small>{asleep ? 'sleeping' : meta?.activityTitle ?? meta?.kind ?? 'terminal'}</small>
+                    <AccountChip accountId={paneAccountId(meta)} />
                     {meta?.trustAccepted && <TrustedChip trust={meta.trustAccepted} />}
                     <span className="orch-open" aria-hidden="true">Open</span>
                   </span>

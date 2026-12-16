@@ -4,8 +4,9 @@
  * (app-design, "Delivery state"). Each item has a client id (its identity in
  * the UI) and a request id (the `/cmd` idempotency key): a resend after a lost
  * answer, a dropped link or a daemon restart reuses the request id, so the
- * daemon applies it once. Only a retry the user asks for after a failure
- * takes a fresh one.
+ * daemon applies it once. Only a retry the user asks for after the daemon
+ * refused it takes a fresh one. One Send makes one item: the composer takes its
+ * text once (chat/Thread.tsx); the outbox never dedups by text.
  *
  * States: queued (in the outbox, not acknowledged yet), sending, sent
  * (journaled; the recipient may be asleep), delivered (typed into the
@@ -45,6 +46,8 @@ export interface OutboxItem {
   /** What `message-send` said: delivered, queued, not-running, journaled, routed, held. */
   delivery?: string;
   error?: string;
+  /** Failed because the daemon refused it (it applied nothing): a retry takes a fresh request id. */
+  refused?: boolean;
   /**
    * Not sent before this time (epoch ms): the Undo window of a brief answer. Queued until then;
    * Undo cancels it. Absent: it goes at once.
@@ -219,11 +222,17 @@ export class Outbox {
     if (changed) this.commit();
   }
 
-  /** A failed item goes again, under a fresh request id (the daemon kept no answer for a refusal). */
+  /**
+   * A failed item goes again. Under a fresh request id only when the daemon refused it (`refused`):
+   * nothing was applied, and the refusal it keeps for that id would come back. Any other failure
+   * may have been applied, so the retry keeps the id and the daemon answers it with the first
+   * try's answer instead of a second message.
+   */
   retry(clientId: string) {
     const item = this.find(clientId);
     if (item?.state !== 'failed') return;
-    this.update(clientId, { state: 'queued', requestId: this.newId(), error: undefined, messageId: undefined, delivery: undefined });
+    const requestId = item.refused ? this.newId() : item.requestId;
+    this.update(clientId, { state: 'queued', requestId, refused: undefined, error: undefined, messageId: undefined, delivery: undefined });
   }
 
   /** Drops an item that has not gone yet (queued or failed). */

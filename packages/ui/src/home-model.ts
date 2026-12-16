@@ -5,7 +5,7 @@
  * step and last sign of life.
  */
 import type { Stage } from './pipeline-model';
-import { waitingExcerpt } from './attention-model';
+import { USAGE_LIMIT, waitingExcerpt } from './attention-model';
 import { countsAsNeed, needsYouItems, parseTime, type NeedAttempt, type NeedItem, type NeedKind, type NeedMessage } from './plan-status';
 import { itemsOfRun } from './selectors';
 import { URGENCY_RANK, briefCreatedAt, briefForAttention, isOpenForUser, type Brief, type BriefUrgency } from './briefs-model';
@@ -35,7 +35,7 @@ export interface HomeNeedsInput {
   attention: readonly { id: string; label: string; runId?: string; kind?: string; waiting?: string; stageId?: string; agentId?: string }[];
   messages: readonly NeedMessage[];
   attempts: readonly NeedAttempt[];
-  /** Open sessions: their agents' waiting items show too (a question counts, a reply only shows). */
+  /** Open sessions: their agents' waiting items show too (a question counts, a reply only shows), and a usage-limit hit. */
   sessions?: readonly { id: string; title: string }[];
   /** Briefs: linked to the items they answer, open journaled briefs as items of their own. */
   briefs?: readonly Brief[];
@@ -62,6 +62,10 @@ export function homeNeeds(input: HomeNeedsInput): NeedItem[] {
   for (const session of input.sessions ?? []) {
     ids.add(session.id);
     for (const item of input.attention) {
+      if (item.runId === session.id && item.kind === USAGE_LIMIT) {
+        items.push({ key: `attention:${item.id}`, kind: 'attention', runId: session.id, title: item.label, attentionId: item.id });
+        continue;
+      }
       if (item.runId !== session.id || item.kind !== 'waiting') continue;
       const brief = briefForAttention(briefs, item.id);
       items.push({
@@ -108,10 +112,7 @@ export function needUrgency(item: Pick<NeedItem, 'kind' | 'urgency'>): BriefUrge
 /** One plan's (or session's) counted needs: how many, how many per urgency, and the most urgent. */
 export interface NeedTally { count: number; urgency: BriefUrgency; byUrgency: Record<BriefUrgency, number> }
 
-/**
- * Counted needs (countsAsNeed) per run, for the badges on Overview cards
- * (mergeTallies sums a plan with its subplans).
- */
+/** Counted needs (countsAsNeed) per run, for the Overview's urgency order and badges. */
 export function needsByRun(items: readonly NeedItem[]): Map<string, NeedTally> {
   const tallies = new Map<string, NeedTally>();
   for (const item of items) {
@@ -124,25 +125,6 @@ export function needsByRun(items: readonly NeedItem[]): Map<string, NeedTally> {
     tallies.set(item.runId, tally);
   }
   return tallies;
-}
-
-/** Several tallies as one (a plan card with its subplans). */
-export function mergeTallies(tallies: readonly (NeedTally | undefined)[]): NeedTally | undefined {
-  let merged: NeedTally | undefined;
-  for (const tally of tallies) {
-    if (!tally) continue;
-    if (!merged) { merged = { count: tally.count, urgency: tally.urgency, byUrgency: { ...tally.byUrgency } }; continue; }
-    merged.count += tally.count;
-    for (const urgency of ['blocking', 'soon', 'fyi'] as const) merged.byUrgency[urgency] += tally.byUrgency[urgency];
-    if (URGENCY_RANK[tally.urgency] < URGENCY_RANK[merged.urgency]) merged.urgency = tally.urgency;
-  }
-  return merged;
-}
-
-/** "3 need you: 1 blocking, 2 soon". FYIs never count (countsAsNeed), so never read as needing you. */
-export function tallyLabel(tally: NeedTally): string {
-  const parts = (['blocking', 'soon'] as const).filter((urgency) => tally.byUrgency[urgency]).map((urgency) => `${tally.byUrgency[urgency]} ${urgency}`);
-  return `${tally.count} need${tally.count === 1 ? 's' : ''} you${parts.length ? `: ${parts.join(', ')}` : ''}`;
 }
 
 export interface CurrentStep {

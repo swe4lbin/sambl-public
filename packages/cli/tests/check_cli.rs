@@ -98,6 +98,8 @@ fn start_plan(daemon: &mut Daemon, root: &Path) -> (String, String, String) {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })
         .unwrap();
     let stage_id = daemon

@@ -14,6 +14,11 @@ use sambl_natives::journal_path;
 use sambl_wire::{encode_frame, split_frames, RpcRequest};
 use std::io::{BufRead, IsTerminal, Write};
 
+/// The emergency reserve (`sambl_daemon::reserve`): a failed allocation
+/// frees it and is retried instead of aborting at once.
+#[global_allocator]
+static ALLOC: sambl_daemon::reserve::ReserveAlloc = sambl_daemon::reserve::ReserveAlloc;
+
 /// How often a background daemon checks its log's size.
 const LOG_ROTATE_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -40,6 +45,15 @@ fn main() {
     if let Some(log) = &log {
         std::env::remove_var(daemon_log::LOG_ENV);
         daemon_log::spawn_rotation(log.clone(), daemon_log::LOG_CAP, LOG_ROTATE_EVERY);
+    }
+    // The serving daemon holds the reserve; the supervisor stays small.
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("serve" | "serve-pipe" | "serve-http")
+    ) {
+        sambl_daemon::reserve::arm();
+        // Which git every daemon git call starts (never Git's launcher).
+        eprintln!("sambld: git {}", sambl_natives::git::program().display());
     }
     match args.get(1).map(String::as_str) {
         Some("serve") => cmd_serve(&args[2..]),

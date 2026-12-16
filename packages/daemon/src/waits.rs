@@ -247,6 +247,7 @@ pub(crate) fn needs_person(reason: &str) -> bool {
     reason.starts_with("no base branch")
         || reason.starts_with("disk space")
         || reason.starts_with("cloud: ")
+        || reason.starts_with("Claude account ")
 }
 
 /// What a wait is about, without details that change while it lasts (free

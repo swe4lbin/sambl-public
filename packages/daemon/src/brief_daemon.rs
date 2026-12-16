@@ -1133,6 +1133,9 @@ impl Daemon {
                     run_id: run.id.clone(),
                     repos: None,
                     expect,
+                    skip_verify: None,
+                    allow_failed: None,
+                    by: None,
                 }),
                 recommended: true,
             },
@@ -1308,6 +1311,8 @@ impl Daemon {
                             Command::PlanRemoveStage {
                                 run_id: run_id.clone(),
                                 stage_id,
+                                reason: None,
+                                by: None,
                             }
                         }
                     })
@@ -1327,6 +1332,16 @@ impl Daemon {
                     })
                     .collect()
             }
+            // A Claude account's login brief: "Open setup terminal".
+            Some(BRIEF_KIND_LOGIN) if crate::claude_setup::login_brief_account(brief).is_some() => {
+                brief
+                    .actions
+                    .iter()
+                    .find(|action| Some(action.id.as_str()) == answer.action.as_deref())
+                    .and_then(|action| action.command.clone())
+                    .into_iter()
+                    .collect()
+            }
             Some(BRIEF_KIND_ROLE_CLAIM | BRIEF_KIND_ROLE_CHARTER) => brief
                 .actions
                 .iter()
@@ -1336,6 +1351,9 @@ impl Daemon {
                 .collect(),
             Some(BRIEF_KIND_APPROVAL) if crate::cloud::is_push_approval(brief) => {
                 crate::cloud::approval_effects(brief, answer.action.as_deref())
+            }
+            Some(BRIEF_KIND_APPROVAL) if crate::cloud_mailbox::is_repo_approval(brief) => {
+                crate::cloud_mailbox::repo_approval_effects(brief, answer.action.as_deref())
             }
             Some(BRIEF_KIND_RELEASE) => match answer.action.as_deref() {
                 Some("push") => brief
@@ -1414,6 +1432,9 @@ impl Daemon {
             && answer.action.as_deref() != Some("push")
         {
             seqs.extend(self.release_declined(brief)?);
+        }
+        if brief.kind.as_deref() == Some(BRIEF_KIND_MEMORY_WAIT) {
+            seqs.extend(self.answer_memory_wait(answer.action.as_deref())?);
         }
         Ok(seqs)
     }

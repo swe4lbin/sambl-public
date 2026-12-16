@@ -95,6 +95,13 @@ supervisor's daemon `/health` stalled list (`background.rs` beats on
 | daemon `setup.rs:300` setup logs (14 days), `scratch.rs:342` `%TEMP%` test folders (24 h, process gone) | log and test-folder retention | real retention; nothing alive uses them |
 | daemon `scratch.rs:104` worker scratch kept 2 h after its attempt settles | deletes the settled attempt's scratch | **ambiguous**: an attempt settled just before a sleep loses its scratch at the first sweep after the wake. Scratch is documented as gone 2 h after settling, and a follow-up worker gets a fresh one; kept on wall time, listed for a decision |
 | cli `scratch/legacy_clean.rs:119` `--older-than` | file age | calendar time by definition |
+| daemon `usage_limit.rs` `check_usage_limits` | a pane's Claude usage-limit hit (and its stall-nudge hold) ends at `resets_at` | the reset is Anthropic's wall-clock instant; a sleep does not move it |
+
+### Added later (awake time)
+
+| Where | What it limits | On firing |
+|---|---|---|
+| daemon `cloud_push_retry.rs` `retry_cloud_pushes` (run-444338) | next try of a cloud push that failed transiently (1, 2, 5, 10, 20, then every 30 min) | the step is dispatched again and pushes; `deadline_passed`, so a try due while the PC slept waits its whole delay after the wake. The "next try at" time shown is wall time |
 
 ### Display wrinkle of the awake-time brief timeout
 

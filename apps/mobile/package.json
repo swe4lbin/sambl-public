@@ -19,8 +19,7 @@
     "gen:terminal": "node scripts/gen-terminal-page.mjs",
     "deps:check": "expo install --check",
     "web:export": "node scripts/gen-terminal-page.mjs && expo export --platform web --output-dir dist-web",
-    "e2e": "node scripts/verify-mobile-web-e2e.mjs",
-    "postinstall": "node scripts/gen-terminal-page.mjs"
+    "e2e": "node scripts/verify-mobile-web-e2e.mjs"
   },
   "dependencies": {
     "@expo/metro-runtime": "~58.0.17",

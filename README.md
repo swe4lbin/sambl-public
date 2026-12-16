@@ -139,6 +139,7 @@ macOS (experimental, non-blocking), with the Rust 1.95.0 pinned in
 
 ## Documentation
 
+- [docs/how-sambl-works.md](docs/how-sambl-works.md): how Sambl works and verifies work, start here
 - [docs/c4.md](docs/c4.md): architecture overview (context and containers)
 - [docs/adr](docs/adr): architecture decision records
 - [docs/daemon-ops.md](docs/daemon-ops.md): running the daemon, logs, security model, checks

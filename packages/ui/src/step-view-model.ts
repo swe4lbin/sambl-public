@@ -5,7 +5,7 @@
  * store's records, so the component and the tests share them.
  */
 import type { OrchestrationMessage, StageAttempt } from './wire/snapshot';
-import { parseTime } from './plan-status';
+import { deskMessages, parseTime } from './plan-status';
 
 /** The message type of a worker's report (`sambl worker done`). */
 export const WORKER_DONE = 'worker_done';
@@ -31,7 +31,7 @@ const byTime = (a: OrchestrationMessage, b: OrchestrationMessage) => (parseTime(
 export function stepHistory(attempts: readonly StageAttempt[], messages: readonly OrchestrationMessage[], runId: string | null, stageId: string): StepHistory {
   const own = attempts.filter((attempt) => attempt.run_id === runId && attempt.stage_id === stageId);
   const ids = new Set(own.map((attempt) => attempt.id));
-  const related = messages.filter((message) => message.run_id === runId && (message.stage_id === stageId || (!!message.attempt_id && ids.has(message.attempt_id)))).sort(byTime);
+  const related = deskMessages(messages).filter((message) => message.run_id === runId && (message.stage_id === stageId || (!!message.attempt_id && ids.has(message.attempt_id)))).sort(byTime);
   const entries = own.map((attempt) => {
     const mine = related.filter((message) => message.attempt_id === attempt.id);
     // The last report counts (a worker may report again after a retry of its merge).

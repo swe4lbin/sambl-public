@@ -10,7 +10,7 @@ import type { HomeChat } from '@/chat/model';
 import type { Status } from '@/components/StatusMark';
 import { journalAt } from '@/sync/time';
 import { orderPlans } from './order';
-import type { AppAgentCard, AppCheckCard, AppPlanCard, AppPlanDetail, Brief, Check, CheckState, Stage, StageAttempt } from '@/wire/app';
+import type { AppAgentCard, AppCheckCard, AppClaudeAccount, AppPlanCard, AppPlanDetail, Brief, Check, CheckState, ClaudeAccountSource, Stage, StageAttempt, UserContact, UserContactKind } from '@/wire/app';
 import type { Command } from '@/wire/command';
 
 /** A status mark (StatusMark), with "done" as the grey tick. */
@@ -42,6 +42,39 @@ export const since = (at: string | number | null | undefined, now: number): stri
   return t > 0 ? duration(now - t) : null;
 };
 
+// ------------------------------------------------------------ last user contact
+
+/** How the user last contacted a plan, in words (as `sambl plan list` and the desktop say it). */
+export const CONTACT_KIND_LABEL: Record<UserContactKind, string> = { pane_input: 'pane input', chat: 'chat', brief_answer: 'brief answer' };
+
+/**
+ * A plan's last user contact: `text` is the row's small muted hint, `detail` the plan screen's line
+ * (and VoiceOver's) with its kind. Recorded contact is "talked 3d ago", one found in older journal
+ * entries "backfilled 20d ago". No contact, or a time that does not read, is "no recorded contact":
+ * never a made-up time. The detail tells never (recorded since the plan began) from unknown (a plan
+ * from before contact was recorded).
+ */
+export interface ContactHint {
+  state: 'talked' | 'backfilled' | 'never' | 'unknown';
+  text: string;
+  detail: string;
+}
+
+export function contactHint(contact: UserContact | null | undefined, recorded: boolean | undefined, now: number): ContactHint {
+  const at = contact ? journalAt(contact.at) : 0;
+  if (!contact || at <= 0) {
+    return recorded
+      ? { state: 'never', text: 'no recorded contact', detail: 'No recorded contact since the plan began' }
+      : { state: 'unknown', text: 'no recorded contact', detail: 'No recorded contact: unknown, the plan is from before contact was recorded' };
+  }
+  // The coarse unit only: "3d", "5h", "12m".
+  const ago = now - at < 60_000 ? 'just now' : `${duration(now - at).split(' ')[0]} ago`;
+  const kind = CONTACT_KIND_LABEL[contact.kind] ?? contact.kind;
+  return contact.backfilled
+    ? { state: 'backfilled', text: `backfilled ${ago}`, detail: `Last contact ${ago} (${kind}), backfilled: found in older journal entries, not recorded live` }
+    : { state: 'talked', text: `talked ${ago}`, detail: `Last contact ${ago} (${kind})` };
+}
+
 // ------------------------------------------------------------ the plan list
 
 export interface PlanRow {
@@ -67,6 +100,10 @@ export interface PlanRow {
   paused?: boolean;
   /** A subplan, indented under its plan as on the desktop. */
   nested?: boolean;
+  /** The user's last contact: the muted hint at the end of the second line. */
+  contact: ContactHint;
+  /** The user's keep pin: a pin mark after the title. */
+  kept: boolean;
 }
 
 export interface PlanSection {
@@ -127,6 +164,8 @@ export function planRow(homeId: string, homeName: string, card: AppPlanCard, now
     now: nowLine(card, now),
     paused: !!card.paused,
     nested,
+    contact: contactHint(card.last_user_contact, card.contact_recorded, now),
+    kept: !!card.kept,
   };
 }
 
@@ -224,6 +263,8 @@ export function stepWaits(stage: Stage, ordered: readonly Stage[], detail: Pick<
   if (stage.status === 'running') {
     if (attempt?.stalled_since) return `Stalled for ${since(attempt.stalled_since, now) ?? 'a while'}`;
     const check = detail.checks.find((c) => c.stage_id === stage.id && c.status === 'running');
+    // Memory, not a slot: checks of light commands only ever wait for that.
+    if (check?.waiting_for?.startsWith('waiting: memory')) return 'Its check waits for memory';
     if (check?.waiting_for || check?.host_wait) return 'Its check waits for a check slot';
     if (check) return `Check running: ${currentCommand(check) ?? check.id}`;
     if (brief) return `Asked you: ${brief.title}`;
@@ -497,6 +538,8 @@ export interface AgentRow {
   homeName: string;
   /** The agent CLI ("claude", "omp"), when the daemon says. */
   cli: string | null;
+  /** The label of the Claude account its pane runs under; the daemon names it only while several are enabled. */
+  account: string | null;
 }
 
 export interface AgentGroup {
@@ -553,7 +596,23 @@ export function agentRow(homeId: string, agent: AppAgentCard, briefs: readonly B
     runTitle: agent.run_title,
     homeName,
     cli: typeof agent.cli === 'string' ? agent.cli : null,
+    account: typeof agent.claude_account === 'string' && agent.claude_account ? agent.claude_account : null,
   };
+}
+
+const ACCOUNT_SOURCE: Record<ClaudeAccountSource, string> = {
+  plan: 'set on this plan',
+  'parent-plan': 'from parent plan',
+  workspace: 'from workspace',
+  global: 'from global default',
+  default: 'default account',
+};
+
+/** The plan screen's account line: "Claude account: Work (from workspace) · stays on it"; null when the daemon names none (one account enabled). */
+export function accountLine(account: AppClaudeAccount | null | undefined): string | null {
+  if (!account) return null;
+  const source = ACCOUNT_SOURCE[account.source] ?? account.source;
+  return `Claude account: ${account.label || account.id} (${source})${account.stay ? ' · stays on it' : ''}`;
 }
 
 const ROLE_ORDER: Record<AppAgentCard['role'], number> = { orchestrator: 0, worker: 1, coordinator: 2, session: 3 };
@@ -613,8 +672,9 @@ export const agentCount = (groups: readonly AgentGroup[]) => groups.reduce((n, g
 
 /**
  * What this device may do (docs/remote-access.md, "What a phone may do"): any paired phone accepts
- * or rejects a proposed step and opens a land brief; Pause, check Cancel and Rerun, Sleep and Wake
- * are terminal-level and show only with "Allow terminal input" on. Nothing while not live.
+ * or rejects a proposed step, opens a land brief and sets the keep pin; Pause, check Cancel and
+ * Rerun, Sleep and Wake are terminal-level and show only with "Allow terminal input" on. Nothing
+ * while not live.
  */
 export interface Allowed {
   accept: boolean;
@@ -623,15 +683,20 @@ export interface Allowed {
   pause: boolean;
   checks: boolean;
   panes: boolean;
+  keep: boolean;
 }
 
 export function allowed(terminal: boolean, live: boolean): Allowed {
-  return { accept: live, reject: live, land: true, pause: live && terminal, checks: live && terminal, panes: live && terminal };
+  return { accept: live, reject: live, land: true, pause: live && terminal, checks: live && terminal, panes: live && terminal, keep: live };
 }
 
 export const acceptStep = (runId: string, stageId: string): Command => ({ kind: 'plan-accept-proposed', run_id: runId, stage_id: stageId });
 export const rejectStep = (runId: string, stageId: string): Command => ({ kind: 'plan-remove-stage', run_id: runId, stage_id: stageId });
 export const setPaused = (runId: string, paused: boolean): Command => ({ kind: 'run-set-paused', run_id: runId, paused });
+/** The keep pin (`run-set-kept`, phone-level: archives and deletes nothing, so any paired phone may set it). */
+export const setKept = (runId: string, kept: boolean): Command => ({ kind: 'run-set-kept', run_id: runId, kept });
+/** What the keep pin does, for the pin mark and the toggle. */
+export const KEPT_HINT = 'Kept: archive suggestions and automatic cleanup skip this plan';
 export const cancelCheck = (checkId: string): Command => ({ kind: 'check-cancel', check_id: checkId });
 export const rerunCheck = (checkId: string): Command => ({ kind: 'check-rerun', check_id: checkId });
 export const sleepPane = (paneId: string): Command => ({ kind: 'pane-sleep', pane_id: paneId });

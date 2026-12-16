@@ -15,11 +15,11 @@ const POLL: Duration = Duration::from_secs(1);
 const HEARTBEAT: Duration = Duration::from_secs(60);
 
 pub(crate) const CHECK_USAGE: &[&str] = &[
-    "  sambl check run [--level <hotfix|change-only|affected|full>] [--final] [--commands '<cmd>']... [--timeout <secs>] [--no-output-minutes <m>] [--command-limit-minutes <m>] [--where auto|local|remote] [--no-wait] [common]  (from a worker: Sambl runs the level's test commands from the workspace's test-commands knowledge (default: your stage's level), the final verification's with --final, or the ones you give, one after another in your checkout, as a daemon job outside your session: memory-capped, killed at the time limit (the level's budget times the over-budget multiple). Each command is also stopped once it printed nothing for the no-output limit (testing setting no_output_minutes, default 20) or ran for the command limit (command_limit_minutes, default off); --no-output-minutes and --command-limit-minutes (0 = off) set them for the --commands given, and a command's own leading [sambl no-output=<m> command-limit=<m>] beats both. Checks of all plans take turns (one at a time by default, setting max_heavy_jobs): one started while the slot is taken is queued, printing who holds it, and a running one gives the slot up between its commands while another waits; its time limit runs only while it runs. Blocks, printing progress, until it ends; exit 0 = pass, 1 = anything else. Running it again with the same commands while it runs attaches to it. --where, when the workspace uses the check host (sambl check-host): auto (default) runs its commands there and here when it cannot be reached, local runs every command here, remote fails instead of running here; the result names the host each command ran on. Each command gets SAMBL_CHECK_ID, VERIFY_OUT (an output folder of its own) and, per repo, SAMBL_BASE_<REPO> (its workspace-relative path in upper case, other characters as _: acme-booking -> SAMBL_BASE_ACME_BOOKING): the merge-base of the checked commit and the plan's base branch, so `git diff $SAMBL_BASE_<REPO>..HEAD` lists the plan's changes here and on the check host alike; also as SAMBL_BASE with a single repo or a command of one repo; unset, not empty, when no base is known)",
+    "  sambl check run [--level <hotfix|change-only|affected|full>] [--final] [--commands '<cmd>']... [--timeout <secs>] [--no-output-minutes <m>] [--command-limit-minutes <m>] [--where auto|local|remote] [--no-reuse] [--no-wait] [--run <id>] [--attempt <id>] [--agent <id>] [common]  (from a worker: Sambl runs the level's test commands from the workspace's test-commands knowledge (default: your stage's level), the final verification's with --final, or the ones you give, one after another in your checkout, as a daemon job outside your session: memory-capped, killed at the time limit (the level's budget times the over-budget multiple). Each command is also stopped once it printed nothing for the no-output limit (testing setting no_output_minutes, default 20) or ran for the command limit (command_limit_minutes, default off); --no-output-minutes and --command-limit-minutes (0 = off) set them for the --commands given, and a command's own leading [sambl no-output=<m> command-limit=<m>] beats both. Checks of all plans take turns (one at a time by default, setting max_heavy_jobs; the check host has its own slots): one started while the slot is taken is queued, printing who holds it; a started one keeps its slot until its last command, and when its next command runs in the other place (here or on the check host) it queues there ahead of checks that have not started; its time limit runs only while it runs. Blocks, printing progress, until it ends; exit 0 = pass, 1 = anything else. Running it again with the same commands while it runs attaches to it. A command an earlier check of the workspace (any plan, here or on the check host) passed at the same trees, the same test-commands version and the same or a higher level is not run: its step reads \"unchanged since check-N (passed at <level>, <when>)\", and a check none of whose commands run takes no slot. The trees are your checkout's as it is, uncommitted and untracked files included; a command at the workspace root reads every repo's. --no-reuse runs every command. --where, when the workspace uses the check host (sambl check-host): auto (default) runs its commands there and here when it cannot be reached, local runs every command here, remote runs every command there or fails before running it, naming the command and why (the host cannot be reached, the command is on the workspace's local-only list: sambl workspace check-host show, or the workspace uses no check host) and never runs one here; the result names the host each command ran on. Each command gets SAMBL_CHECK_ID, VERIFY_OUT (an output folder of its own) and, per repo, SAMBL_BASE_<REPO> (its workspace-relative path in upper case, other characters as _: acme-booking -> SAMBL_BASE_ACME_BOOKING): the merge-base of the checked commit and the plan's base branch, so `git diff $SAMBL_BASE_<REPO>..HEAD` lists the plan's changes here and on the check host alike; also as SAMBL_BASE with a single repo or a command of one repo; unset, not empty, when no base is known)",
     "  sambl check status [--check <id>] [--run <id>] [--wait] [--json] [common]  (a check with its progress; default: your attempt's newest; --wait blocks until it ends)",
     "  sambl check log [--check <id>] [--bytes <n>] [--follow] [common]  (the check's log: its last n bytes (default 64 KiB); --follow prints it as it grows until the check ends)",
     "  sambl check cancel --check <id> [common]  (stop a running check: its commands' process trees are killed)",
-    "  sambl check rerun --check <id> [common]  (run a Verify plan or after-landing check again; a worker reruns its own with check run)",
+    "  sambl check rerun --check <id> [--full] [common]  (run a Verify plan or after-landing check again, a passed Verify plan too; a worker reruns its own with check run. A Verify plan run after a pass skips the commands of repos whose tree that pass tested (incremental; off with plan testing --final-verification-scope full); --full runs every command, and the stage stays full until a full run passes)",
     "  sambl check fix --check <id> --target this-plan|new-plan [common]  (after a failed check after landing: propose the fix stage in the landed plan (land again once done) or in a new plan, as the user chose)",
 ];
 
@@ -89,19 +89,39 @@ pub(crate) fn queued_line(check_id: &str, check: &serde_json::Value) -> Option<S
             human_ms(wait["probe_every_secs"].as_u64().unwrap_or(120) * 1000)
         ));
     }
+    // Memory, not a slot: the reason says when it starts.
+    if holder.starts_with(MEMORY_WAIT) {
+        return Some(format!(
+            "[{check_id}] queued: {}. Its time limit runs only while it runs.",
+            holder.trim_end_matches('.')
+        ));
+    }
     Some(format!(
-        "[{check_id}] queued: {holder}. Checks take turns, a command at a time while others wait; it carries on by itself when a slot is free, and its time limit runs only while it does."
+        "[{check_id}] queued: {holder}. Checks take turns: a started check keeps its slot until its last command; this one starts by itself when a slot is free, and its time limit runs only while it runs."
     ))
 }
 
+/// How the daemon's memory waits start (`Check::waiting_for`).
+const MEMORY_WAIT: &str = "waiting: memory";
+
 /// Where a check of a workspace with a check host ran (`Check::remote`):
-/// `host: <host>`, and why steps placed there ran here instead.
+/// `host: <host>`, and why steps placed there ran here instead (or, with
+/// --where remote, why the check failed without running them here); why a
+/// check of light commands takes no heavy-job slot (`Check::no_slot`).
 pub(crate) fn remote_lines(check: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
+    if let Some(why) = check["no_slot"].as_str() {
+        out.push(format!("light: {why}"));
+    }
     if let Some(host) = check["remote"]["host"].as_str() {
         out.push(format!("host: {host}"));
-        if let Some(fallback) = check["remote"]["fallback"].as_str() {
-            out.push(format!("ran here instead: {fallback}"));
+        match check["remote"]["fallback"].as_str() {
+            // A refused --where remote check: nothing ran here.
+            Some(fallback) if fallback.starts_with("--where remote: ") => {
+                out.push(format!("not run: {fallback}"))
+            }
+            Some(fallback) => out.push(format!("ran here instead: {fallback}")),
+            None => {}
         }
     }
     out
@@ -243,6 +263,11 @@ fn wait(common: &Common, id: &str, heartbeat: Option<&serde_json::Value>) -> ser
                         "[{id}] still queued for {} ({} in)",
                         if status["check"]["host_wait"].is_object() {
                             "the check host"
+                        } else if shown_queue
+                            .as_deref()
+                            .is_some_and(|why| why.starts_with(MEMORY_WAIT))
+                        {
+                            "memory"
                         } else {
                             "a heavy-job slot"
                         },
@@ -318,11 +343,15 @@ pub(crate) fn cmd_check(args: &[String]) -> ! {
         }
         "rerun" => {
             let id = take_flag(&rest, "--check", true).unwrap_or_default();
+            let full = has_flag(&rest, "--full");
             rpc_result(
                 &common,
-                serde_json::json!({"kind": "check-rerun", "check_id": id}),
+                serde_json::json!({"kind": "check-rerun", "check_id": id, "full": full}),
             );
-            println!("{id}: running again (see `sambl check status --run <plan>`)");
+            println!(
+                "{id}: running again{} (see `sambl check status --run <plan>`)",
+                if full { ", every command" } else { "" }
+            );
             std::process::exit(0);
         }
         "fix" => {
@@ -415,6 +444,9 @@ fn cmd_check_run(common: &Common, rest: &[String]) -> ! {
     if !limits.is_unset() {
         params["limits"] = serde_json::to_value(limits).unwrap();
     }
+    if has_flag(rest, "--no-reuse") {
+        params["no_reuse"] = true.into();
+    }
     let started = try_rpc(common, params).unwrap_or_else(|error| fail(&format!("daemon: {error}")));
     let id = started["check_id"].as_str().unwrap_or_default().to_string();
     let status = rpc_result(
@@ -441,6 +473,9 @@ fn cmd_check_run(common: &Common, rest: &[String]) -> ! {
         for skipped in check["skipped"].as_array().cloned().unwrap_or_default() {
             println!("  not run: {}", skipped.as_str().unwrap_or_default());
         }
+        for line in reused_lines(check) {
+            println!("  {line}");
+        }
         // Waiting, the queue line comes from `wait`.
         if let Some(line) = queued_line(&id, check).filter(|_| has_flag(rest, "--no-wait")) {
             println!("{line}");
@@ -454,6 +489,24 @@ fn cmd_check_run(common: &Common, rest: &[String]) -> ! {
     }
     let done = wait(common, &id, heartbeat_params().as_ref());
     finish(common, &done)
+}
+
+/// The commands of `check` an earlier pass stands for: "not run, unchanged
+/// since check-12: `cargo test`".
+fn reused_lines(check: &serde_json::Value) -> Vec<String> {
+    check["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|step| step["kind"].as_str().is_none_or(|kind| kind == "test"))
+        .filter_map(|step| {
+            let since = step["unchanged_since"].as_str()?;
+            Some(format!(
+                "not run, unchanged since {since}: `{}`",
+                step["command"].as_str().unwrap_or_default()
+            ))
+        })
+        .collect()
 }
 
 fn cmd_check_status(common: &Common, rest: &[String]) -> ! {
@@ -590,10 +643,41 @@ mod tests {
         });
         assert_eq!(
             queued_line("check-8", &queued).unwrap(),
-            "[check-8] queued: the heavy-job slot of this PC (max_heavy_jobs 1) is in use (check-7: stage 'Build' (stage-3) of plan \"Shop\" (run-2)). Checks take turns, a command at a time while others wait; it carries on by itself when a slot is free, and its time limit runs only while it does."
+            "[check-8] queued: the heavy-job slot of this PC (max_heavy_jobs 1) is in use (check-7: stage 'Build' (stage-3) of plan \"Shop\" (run-2)). Checks take turns: a started check keeps its slot until its last command; this one starts by itself when a slot is free, and its time limit runs only while it runs."
         );
         let running = serde_json::json!({"id": "check-8", "status": "running"});
         assert_eq!(queued_line("check-8", &running), None);
+    }
+
+    #[test]
+    fn a_check_of_light_commands_says_it_takes_no_slot_and_waits_only_for_memory() {
+        let light = serde_json::json!({
+            "id": "check-9", "status": "running",
+            "no_slot": "its one command that runs is light ([sambl light]): it takes no heavy-job slot and only waits for memory",
+            "waiting_for": "waiting: memory, 2.0 GiB free, 2.5 GiB needed (1.5 GiB commit floor + 1.0 GiB for a light check); it starts by itself once that is free",
+        });
+        assert_eq!(
+            queued_line("check-9", &light).unwrap(),
+            "[check-9] queued: waiting: memory, 2.0 GiB free, 2.5 GiB needed (1.5 GiB commit floor + 1.0 GiB for a light check); it starts by itself once that is free. Its time limit runs only while it runs."
+        );
+        assert_eq!(
+            remote_lines(&light),
+            ["light: its one command that runs is light ([sambl light]): it takes no heavy-job slot and only waits for memory"]
+        );
+        let held = serde_json::json!({
+            "id": "check-8", "status": "running",
+            "waiting_for": "waiting: memory, 3.0 GiB free, 6.0 GiB needed (2.0 GiB heavy floor + 4.0 GiB for a check); it starts by itself once that is free",
+        });
+        assert_eq!(
+            queued_line("check-8", &held).unwrap(),
+            "[check-8] queued: waiting: memory, 3.0 GiB free, 6.0 GiB needed (2.0 GiB heavy floor + 4.0 GiB for a check); it starts by itself once that is free. Its time limit runs only while it runs."
+        );
+        assert!(format_result(&serde_json::json!({
+            "id": "check-9", "status": "pass", "duration_ms": 1000,
+            "no_slot": "its one command that runs is light ([sambl light]): it takes no heavy-job slot and only waits for memory",
+            "log_path": "x.log",
+        }))
+        .contains("\nlight: its one command that runs is light"));
     }
 
     #[test]
@@ -696,6 +780,17 @@ mod tests {
             [
                 "host: sambl@51.15.1.2",
                 "ran here instead: sambl@51.15.1.2 cannot be reached (timeout): ran here",
+            ]
+        );
+        let refused = serde_json::json!({"remote": {
+            "host": "sambl@51.15.1.2",
+            "fallback": "--where remote: `cargo test -- x` cannot run on the check host: it is on the workspace's local-only list; nothing ran",
+        }});
+        assert_eq!(
+            remote_lines(&refused),
+            [
+                "host: sambl@51.15.1.2",
+                "not run: --where remote: `cargo test -- x` cannot run on the check host: it is on the workspace's local-only list; nothing ran",
             ]
         );
         assert!(remote_lines(&serde_json::json!({"id": "check-6"})).is_empty());

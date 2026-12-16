@@ -4,7 +4,7 @@ import { emptyData, pageKey, type SyncState } from '@/sync/types';
 import type { AppChatLine, AppConversation, Brief } from '@/wire/app';
 import { blocks, folded, folds } from './ChatText';
 import { newWhileAway, PINNED, pinAfterScroll, PIN_SLOP } from './hooks';
-import { chatList, dayLabel, GROUP_MS, listTime, NEW_DIVIDER_MIN, threadItems, totalUnread, unreadCount, unreadLabel, type ThreadItem } from './model';
+import { chatList, dayLabel, GROUP_MS, isLateCommit, listTime, NEW_DIVIDER_MIN, threadItems, totalUnread, unreadCount, unreadLabel, type ThreadItem } from './model';
 
 const T0 = new Date(2026, 10, 30, 14, 0).getTime();
 const MIN = 60_000;
@@ -195,5 +195,23 @@ describe('reply text', () => {
     expect(folds(long)).toBe(true);
     expect(folded(long).split('\n')).toHaveLength(14);
     expect(folded('word '.repeat(300)).length).toBeLessThanOrEqual(701);
+  });
+});
+
+describe('a late keyboard commit after Send (run-450575)', () => {
+  it('is the composed word completing the sent text, or the sent text again', () => {
+    expect(isLateCommit('Cloud plan do', 'Done')).toBe(true);
+    expect(isLateCommit('a dedicated place where it’s determ', 'Determine')).toBe(true);
+    expect(isLateCommit('a dedicated place where it’s determ', 'Determine ')).toBe(true);
+    expect(isLateCommit('Cloud plan do', 'Cloud plan done')).toBe(true);
+    expect(isLateCommit('Cloud plan do', 'cloud plan do')).toBe(true);
+  });
+
+  it('is not the user typing a new message', () => {
+    expect(isLateCommit('Cloud plan do', 'D')).toBe(false);
+    expect(isLateCommit('Cloud plan do', 'Next one')).toBe(false);
+    expect(isLateCommit('Cloud plan do', 'Yes')).toBe(false);
+    expect(isLateCommit('Cloud plan done?', 'Deploy')).toBe(false);
+    expect(isLateCommit('', 'Done')).toBe(false);
   });
 });

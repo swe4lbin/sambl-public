@@ -27,6 +27,8 @@ export interface ComposerProps {
   value: string;
   onChange: (text: string) => void;
   onSend: () => void;
+  /** A Send is being taken: the button is disabled until the box shows it went. */
+  sending?: boolean;
   placeholder: string;
   /** Nobody to write to (a session without a live agent). */
   disabled?: boolean;
@@ -43,6 +45,13 @@ export interface ComposerProps {
 
 export interface ComposerHandle {
   focus(): void;
+  /**
+   * Ends the keyboard's composition (the word predictive text, autocorrect or dictation still
+   * holds) so it is committed into the field now; the keyboard stays up.
+   */
+  endComposition(): void;
+  /** Empties the native field (with the value): what Send took does not stay behind. */
+  clear(): void;
 }
 
 function MicIcon() {
@@ -62,10 +71,24 @@ function SendIcon() {
   );
 }
 
-export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer({ value, onChange, onSend, placeholder, disabled, terminalInput, pending = [], onPick, onRemove, notice }, ref) {
+export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer({ value, onChange, onSend, sending, placeholder, disabled, terminalInput, pending = [], onPick, onRemove, notice }, ref) {
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const [choosing, setChoosing] = useState(false);
-  useImperativeHandle(ref, () => ({ focus: () => input.current?.focus() }), []);
+  useImperativeHandle(
+    ref,
+    () => ({
+      focus: () => input.current?.focus(),
+      endComposition: () => {
+        const field = input.current;
+        // Leaving the field commits it; focusing again in the same tick keeps the keyboard.
+        if (!field?.isFocused?.()) return;
+        field.blur();
+        field.focus();
+      },
+      clear: () => input.current?.clear?.(),
+    }),
+    [],
+  );
   const text = value.trim();
   const warn = !!text && needsTerminalInput(text) && !terminalInput;
   const sendable = !!text || pending.length > 0;
@@ -107,7 +130,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           style={styles.input}
         />
         {sendable ? (
-          <Pressable testID="composer-send" onPress={onSend} disabled={disabled} accessibilityRole="button" accessibilityLabel="Send" hitSlop={6} style={({ pressed }) => [styles.send, pressed && styles.pressed]}>
+          <Pressable testID="composer-send" onPress={onSend} disabled={disabled || sending} accessibilityRole="button" accessibilityLabel="Send" hitSlop={6} style={({ pressed }) => [styles.send, pressed && styles.pressed]}>
             <SendIcon />
           </Pressable>
         ) : (

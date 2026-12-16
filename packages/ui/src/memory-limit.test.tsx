@@ -85,15 +85,18 @@ describe('pane memory limit', () => {
       memoryLimits: {
         total_ram: 14 * GiB, commit_limit: 40 * GiB, pane_limit: 8 * GiB, worker_limit: 8 * GiB, budget: 30 * GiB,
         default_pane_limit: 14 * GiB, default_worker_limit: 10 * GiB, default_budget: 30 * GiB,
+        commit_floor: 1.5 * GiB, agent_commit_reserve: 1.75 * GiB,
+        leaked_tokens: 1612345, leaked_token_bytes: 4.2 * GiB, token_leak_warn: 1500000,
       },
     });
     act(() => root.render(<SettingsModal />));
+    expect(host.textContent).toContain('Windows kernel token leak: 1,612,345 tokens, ~4.2 GiB of paged pool (only a restart of Windows frees them; a brief warns at 1,500,000).');
     const field = (label: string) => [...host.querySelectorAll('label')].find((item) => item.textContent?.startsWith(label))!.querySelector('select')!;
     expect(field('Memory limit per pane').options[0]?.textContent).toBe('Automatic (14.0 GiB)');
     // A worker's automatic cap never exceeds the pane cap set above.
     expect(field('Memory limit per worker').selectedOptions[0]?.textContent).toBe('Automatic (8.0 GiB)');
     expect(field('Memory budget for all panes').selectedOptions[0]?.textContent).toBe('Automatic (30.0 GiB)');
-    expect(host.textContent).toContain('Now in effect: 8.0 GiB per pane, 8.0 GiB per worker, 30.0 GiB for all together.');
+    expect(host.textContent).toContain('Now in effect: 8.0 GiB per pane, 8.0 GiB per worker, 30.0 GiB for all together; heavy work stops at 3.3 GiB free, agents at 1.5 GiB.');
     await choose(field('Memory limit per worker'), '4096');
     expect(settingsSets().at(-1)).toMatchObject({ kind: 'settings-set', settings: { memory_limit_mb: 8192, worker_memory_limit_mb: 4096 } });
     await choose(field('Memory budget for all panes'), '16384');
@@ -114,6 +117,20 @@ describe('pane memory limit', () => {
     expect(field('Memory a starting worker needs').selectedOptions[0]?.textContent).toBe('Automatic (4.0 GiB)');
     await choose(field('Memory a starting worker needs'), '4096');
     expect(settingsSets().at(-1)).toMatchObject({ kind: 'settings-set', settings: { worker_memory_estimate_mb: 4096 } });
+    // The commit floors: the daemon's, and what heavy work leaves to agents.
+    expect(field('Commit kept for the daemon').selectedOptions[0]?.textContent).toBe('Automatic (1.5 GiB)');
+    await choose(field('Commit kept for the daemon'), '0');
+    expect(settingsSets().at(-1)).toMatchObject({ kind: 'settings-set', settings: { commit_floor_mb: 0 } });
+    expect(field('Commit heavy work leaves to agents').selectedOptions[0]?.textContent).toBe('Automatic (1.8 GiB now)');
+    await choose(field('Commit heavy work leaves to agents'), '2048');
+    expect(settingsSets().at(-1)).toMatchObject({ kind: 'settings-set', settings: { agent_commit_reserve_mb: 2048 } });
+    // Heavy work's estimate and the late memory-wait brief.
+    expect(field('Memory a check or setup command needs').selectedOptions[0]?.textContent).toBe('Automatic (from its last runs, else 2 GiB)');
+    await choose(field('Memory a check or setup command needs'), '0');
+    expect(settingsSets().at(-1)).toMatchObject({ kind: 'settings-set', settings: { check_memory_estimate_mb: 0 } });
+    expect(field('Brief after waiting for memory').selectedOptions[0]?.textContent).toBe('Automatic (45 min)');
+    await choose(field('Brief after waiting for memory'), '0');
+    expect(settingsSets().at(-1)).toMatchObject({ kind: 'settings-set', settings: { memory_wait_brief_minutes: 0 } });
     expect(field('Heavy jobs at once').selectedOptions[0]?.textContent).toBe('1 (one at a time)');
     await choose(field('Heavy jobs at once'), '0');
     expect(settingsSets().at(-1)).toMatchObject({ kind: 'settings-set', settings: { max_heavy_jobs: 0 } });

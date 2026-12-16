@@ -55,12 +55,18 @@ fn in_repos(set: &CommandSet, command: &str) -> String {
         Ok((own, bare)) => (own, bare),
         Err(_) => (sambl_wire::CommandLimits::default(), command),
     };
+    let (bare, cut) = sambl_wire::shown_command(bare);
     let mut notes = Vec::new();
     if !set.repos.is_empty() {
         notes.push(format!("in {}", set.repos.join(", ")));
     }
     if !own.is_unset() {
         notes.push(format!("own limits: {}", own.describe()));
+    }
+    if let Some(length) = cut {
+        notes.push(format!(
+            "cut here from {length} characters; `sambl check run --level` runs it whole, `sambl workspace knowledge show --section test-commands` shows it"
+        ));
     }
     if notes.is_empty() {
         format!("`{bare}`")
@@ -151,6 +157,10 @@ pub(crate) fn testing_section(
                     .into(),
             );
         }
+        out.push(format!(
+            "`sambl check run` gives each command SAMBL_CHECK_LEVEL={}.",
+            at.as_str()
+        ));
     }
     let e2e: Vec<String> = sets
         .iter()
@@ -299,6 +309,24 @@ pub(crate) fn with_check_host(section: &str, destination: &str) -> String {
     lines.join("\n")
 }
 
+/// The command sets of `entries` (those with test commands).
+pub(crate) fn command_sets(entries: &[KnowledgeEntry]) -> Vec<CommandSet<'_>> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            entry.test_commands.as_ref().map(|commands| CommandSet {
+                repos: &entry.repos,
+                commands,
+                notes: &entry.body,
+            })
+        })
+        .collect()
+}
+
+/// What [`Daemon::testing_inputs`] reads: the plan, its testing, the level
+/// and the `test-commands` entries that apply.
+type TestingInputs = (Run, EffectiveTesting, AttemptTestLevel, Vec<KnowledgeEntry>);
+
 impl Daemon {
     /// The active `test-commands` entries of `run`'s workspace that apply to
     /// `stage` (in a multi-repo workspace: entries of its repos, and those
@@ -327,6 +355,28 @@ impl Daemon {
             .collect()
     }
 
+    /// What a testing section of `attempt` of `stage` is built from: its
+    /// plan, the plan's testing, the level (`level`, else the attempt's
+    /// recorded one, else the one it starts at) and the `test-commands`
+    /// entries that apply. `None` when the plan can't be read.
+    pub(crate) fn testing_inputs(
+        &self,
+        attempt: &StageAttempt,
+        stage: &Stage,
+        level: Option<AttemptTestLevel>,
+    ) -> Result<Option<TestingInputs>, DaemonError> {
+        let snapshot = self.journal.lean_snapshot()?;
+        let Some(run) = family::find_run(&snapshot.runs, &attempt.run_id).cloned() else {
+            return Ok(None);
+        };
+        let testing = self.effective_testing_of(&run)?;
+        let level = level
+            .or_else(|| attempt.test_level.clone())
+            .unwrap_or_else(|| AttemptTestLevel::of(stage, &testing));
+        let entries = self.test_command_entries(&snapshot, &run, stage);
+        Ok(Some((run, testing, level, entries)))
+    }
+
     /// The testing section for `attempt` of `stage` at `level` (default:
     /// the attempt's recorded level, else the level it starts at). Empty
     /// when the plan can't be read.
@@ -336,25 +386,11 @@ impl Daemon {
         stage: &Stage,
         level: Option<AttemptTestLevel>,
     ) -> Result<String, DaemonError> {
-        let snapshot = self.journal.lean_snapshot()?;
-        let Some(run) = family::find_run(&snapshot.runs, &attempt.run_id).cloned() else {
+        let Some((run, testing, level, entries)) = self.testing_inputs(attempt, stage, level)?
+        else {
             return Ok(String::new());
         };
-        let testing = self.effective_testing_of(&run)?;
-        let level = level
-            .or_else(|| attempt.test_level.clone())
-            .unwrap_or_else(|| AttemptTestLevel::of(stage, &testing));
-        let entries = self.test_command_entries(&snapshot, &run, stage);
-        let sets: Vec<CommandSet> = entries
-            .iter()
-            .filter_map(|entry| {
-                entry.test_commands.as_ref().map(|commands| CommandSet {
-                    repos: &entry.repos,
-                    commands,
-                    notes: &entry.body,
-                })
-            })
-            .collect();
+        let sets = command_sets(&entries);
         let section = testing_section(&level, &testing, &sets, &stage.spec);
         let settings = self.workspace_settings_of(&run);
         let global = self.journal.global_settings()?;

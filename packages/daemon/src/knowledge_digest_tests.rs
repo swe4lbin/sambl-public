@@ -15,6 +15,8 @@ fn profile(name: &str, binary: &str) -> AgentProfile {
         args: Vec::new(),
         profile: String::new(),
         native_session: None,
+        claude_account: None,
+        claude_fork_from: None,
     }
 }
 

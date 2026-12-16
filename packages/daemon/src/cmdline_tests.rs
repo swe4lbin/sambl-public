@@ -78,7 +78,8 @@ fn run_of(daemon: &Daemon, run_id: &RunId) -> Run {
 fn orchestrator_argv(daemon: &Daemon, run: &Run, cli: AgentCli) -> Vec<String> {
     let snapshot = daemon.journal.snapshot().unwrap();
     let ctx = daemon.plan_context(&snapshot, run);
-    let context = orchestrator_context_prompt(&run.id, &run.title, &run.root, run.settings, &ctx);
+    let context =
+        orchestrator_context_prompt(&run.id, &run.title, &run.root, run.settings.clone(), &ctx);
     agent_cli_argv(
         cli,
         SessionRole::Orchestrator,
@@ -110,7 +111,7 @@ fn fits_bare_with_headroom(program: &str, argv: &[String], full: &str, bare: &st
 }
 
 /// Every entry id of the orchestrator's knowledge is somewhere in `text`:
-/// in full or in the index.
+/// in full or in the index (a worker block has no index).
 fn all_ids_in(text: &str, rendered: &Rendered) {
     for row in &rendered.entries {
         assert!(
@@ -145,6 +146,7 @@ fn cmdline_omp_orchestrator_context_loses_knowledge_bodies_not_the_index() {
         &mut argv,
         &dir,
         Some((&render, KNOWLEDGE_ORCHESTRATOR_CAP)),
+        &[],
     )
     .unwrap();
     // omp reads no file for --system-prompt: the knowledge bodies shrink.
@@ -172,7 +174,7 @@ fn cmdline_omp_orchestrator_context_loses_knowledge_bodies_not_the_index() {
     assert!(context.contains(&now.text));
     all_ids_in(context, &full);
     assert!(
-        fit.summary().contains("only in the index"),
+        fit.summary().contains("no longer in full"),
         "{}",
         fit.summary()
     );
@@ -187,7 +189,16 @@ fn cmdline_claude_orchestrator_context_goes_to_a_system_prompt_file() {
     let flag = sambl_harness_claude::SYSTEM_PROMPT_FLAG;
     let context = argv[argv.iter().position(|arg| arg == flag).unwrap() + 1].clone();
     let dir = std::env::temp_dir().join(format!("sambl-cmdline-claude-{}", std::process::id()));
-    let fit = fit_command_line(AgentCli::Claude, false, "claude", &mut argv, &dir, None).unwrap();
+    let fit = fit_command_line(
+        AgentCli::Claude,
+        false,
+        "claude",
+        &mut argv,
+        &dir,
+        None,
+        &[],
+    )
+    .unwrap();
     assert!(
         fit.before > COMMAND_LINE_SAFE_MAX && fit.after < 2_000,
         "{fit:?}"
@@ -207,7 +218,9 @@ fn cmdline_claude_orchestrator_context_goes_to_a_system_prompt_file() {
 
 #[test]
 fn cmdline_claude_worker_brief_loses_knowledge_bodies() {
-    let (fixture, child) = family("cmdline-worker", 8_000);
+    // Notes sized so the brief fits once the bodies go, but not with them
+    // (a worker brief has no index: 1,200 more than with one).
+    let (fixture, child) = family("cmdline-worker", 9_200);
     let daemon = &fixture.daemon;
     let attempt = daemon.journal.attempt("attempt-child").unwrap().unwrap();
     let stage = daemon
@@ -250,6 +263,7 @@ fn cmdline_claude_worker_brief_loses_knowledge_bodies() {
         &mut argv,
         &dir,
         Some((&render, KNOWLEDGE_WORKER_CAP)),
+        &[],
     )
     .unwrap();
     assert!(
@@ -258,11 +272,22 @@ fn cmdline_claude_worker_brief_loses_knowledge_bodies() {
     );
     assert!(fit.after <= COMMAND_LINE_SAFE_MAX, "{fit:?}");
     let cut = fit.knowledge.expect("cut");
-    assert_eq!(full.full - render(cut.cap).full, cut.entries.len());
-    all_ids_in(argv.last().unwrap(), &full);
+    let now = render(cut.cap);
+    for id in &cut.entries {
+        assert!(full.entries.iter().any(|row| row.id == *id && row.full));
+        assert!(now.entries.iter().any(|row| row.id == *id && !row.full));
+    }
+    // The entries cut are counted by the search line, not listed.
+    let brief_now = argv.last().unwrap();
+    assert!(brief_now.contains(&now.text));
+    assert!(brief_now.contains(&format!(
+        "\n{}\n",
+        crate::knowledge::worker_more_line(now.unlisted)
+    )));
+    assert!(!brief_now.contains("Index of the other"));
     // omp takes the brief as an @file first message instead.
     let mut omp = vec!["--model".to_string(), "default".into(), brief.clone()];
-    let fit = fit_command_line(AgentCli::Omp, true, "omp", &mut omp, &dir, None).unwrap();
+    let fit = fit_command_line(AgentCli::Omp, true, "omp", &mut omp, &dir, None, &[]).unwrap();
     assert_eq!(fit.relocated[0].what, "first prompt");
     assert_eq!(omp[2], format!("@{}", fit.relocated[0].file.display()));
     assert_eq!(
@@ -294,6 +319,7 @@ fn cmdline_notes_alone_over_the_limit_go_to_a_file_to_read() {
         &mut argv,
         &dir,
         Some((&render, KNOWLEDGE_ORCHESTRATOR_CAP)),
+        &[],
     )
     .unwrap();
     assert!(fit.after <= COMMAND_LINE_SAFE_MAX, "{fit:?}");
@@ -307,6 +333,168 @@ fn cmdline_notes_alone_over_the_limit_go_to_a_file_to_read() {
     )));
     assert_eq!(std::fs::read_to_string(&moved.file).unwrap(), context);
     assert_eq!(moved.chars, context.chars().count());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A fresh worker of `family(tag, notes)`'s child plan whose brief carries
+/// a full earlier-handover section (three 1500-char handovers: two shown,
+/// one left out) and a full plan branch file list. Its brief, argv
+/// (Claude Code) and earlier-work sections.
+fn worker_with_earlier_work(
+    tag: &str,
+    notes: usize,
+) -> (
+    Fixture,
+    RunId,
+    Vec<String>,
+    crate::earlier_work::EarlierWork,
+) {
+    use crate::earlier_work_tests::{add_done_stage, add_next_stage};
+    let (mut fixture, child) = family(tag, notes);
+    let daemon = &mut fixture.daemon;
+    let mut after = "stage-child".to_string();
+    for n in 1..=3u64 {
+        let id = format!("stage-done-{n}");
+        let handover = format!("Step {n}: ").repeat(MAX_HANDOVER_CHARS / 8 + 1);
+        add_done_stage(
+            daemon,
+            &child,
+            &after,
+            &id,
+            n * 100,
+            &handover[..MAX_HANDOVER_CHARS],
+        );
+        after = id;
+    }
+    let (attempt, stage) = add_next_stage(daemon, &child, &after, "stage-last");
+    let files: String = (0..crate::earlier_work::FILES_MAX_LINES)
+        .map(|n| format!(" web/src/app/feature-{n:02}/component.ts | +12 -3\n"))
+        .collect::<String>()
+        .chars()
+        .take(crate::earlier_work::FILES_MAX_CHARS - 20)
+        .collect::<String>()
+        + " +9 more files\n";
+    daemon.set_changed_files(&attempt.id, Some(files));
+    let work = daemon.local_earlier_work(&attempt, &stage).unwrap();
+    assert_eq!((work.handover_stages, work.handover_left_out), (2, 1));
+    assert!(
+        work.handover.chars().count() > crate::earlier_work::HANDOVER_SECTION_MAX - 1_000,
+        "a full section"
+    );
+    let brief = daemon.worker_brief(&attempt, &stage).unwrap();
+    assert!(brief.contains(&work.text()));
+    let argv = agent_cli_argv(
+        AgentCli::Claude,
+        SessionRole::Worker,
+        false,
+        true,
+        false,
+        None,
+        &[],
+        "",
+        "session-1",
+        vec![brief],
+    );
+    (fixture, child, argv, work)
+}
+
+#[test]
+fn cmdline_claude_worker_brief_with_earlier_work_drops_it_before_relocating() {
+    // The notes of `cmdline_claude_worker_brief_loses_knowledge_bodies`:
+    // with the earlier work on top, cutting knowledge bodies is not enough.
+    let (fixture, child, mut argv, work) = worker_with_earlier_work("cmdline-earlier", 9_200);
+    let daemon = &fixture.daemon;
+    let run = run_of(daemon, &child);
+    let render = |cap: usize| {
+        daemon
+            .launch_knowledge(&run, SessionRole::Worker, Some("attempt-stage-last-1"), cap)
+            .unwrap()
+    };
+    let optional = daemon.launch_optional("attempt-stage-last-1");
+    assert_eq!(optional, work.optional(&child));
+    let dir = std::env::temp_dir().join(format!("sambl-cmdline-earlier-{}", std::process::id()));
+    let fit = fit_command_line(
+        AgentCli::Claude,
+        true,
+        "claude",
+        &mut argv,
+        &dir,
+        Some((&render, KNOWLEDGE_WORKER_CAP)),
+        &optional,
+    )
+    .unwrap();
+    assert!(fit.relocated.is_empty(), "no brief file: {fit:?}");
+    assert!(fit.after <= COMMAND_LINE_SAFE_MAX, "{fit:?}");
+    assert!(
+        fit.knowledge.is_some(),
+        "knowledge bodies go first: {fit:?}"
+    );
+    assert_eq!(fit.dropped.first(), Some(&"earlier handovers"), "{fit:?}");
+    let brief = argv.last().unwrap();
+    assert!(!brief.contains(&work.handover));
+    assert!(brief.contains(&format!(
+        "Earlier steps' handovers left out (command-line limit): `sambl plan status --run {}` shows them.",
+        child.0
+    )));
+    assert!(
+        fit.summary().contains("earlier handovers left out"),
+        "{}",
+        fit.summary()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cmdline_claude_worker_brief_keeps_earlier_work_when_knowledge_cuts_suffice() {
+    // Notes 3,200 shorter (in the plan and its parent): over the limit,
+    // but cutting knowledge bodies alone fits it.
+    let (fixture, child, mut argv, work) = worker_with_earlier_work("cmdline-earlier-kept", 6_000);
+    let daemon = &fixture.daemon;
+    let run = run_of(daemon, &child);
+    let render = |cap: usize| {
+        daemon
+            .launch_knowledge(&run, SessionRole::Worker, Some("attempt-stage-last-1"), cap)
+            .unwrap()
+    };
+    let before = command_line_chars("claude", &argv);
+    assert!(before > COMMAND_LINE_SAFE_MAX, "{before}");
+    let dir = std::env::temp_dir().join(format!("sambl-cmdline-kept-{}", std::process::id()));
+    let fit = fit_command_line(
+        AgentCli::Claude,
+        true,
+        "claude",
+        &mut argv,
+        &dir,
+        Some((&render, KNOWLEDGE_WORKER_CAP)),
+        &work.optional(&child),
+    )
+    .unwrap();
+    assert!(fit.relocated.is_empty(), "{fit:?}");
+    assert!(fit.dropped.is_empty(), "{fit:?}");
+    assert!(fit.knowledge.is_some(), "{fit:?}");
+    assert!(argv.last().unwrap().contains(&work.text()));
+    // omp takes the whole brief, earlier work included, as an @file.
+    let (_fixture, omp_child, argv, work) = worker_with_earlier_work("cmdline-earlier-omp", 6_000);
+    let mut omp = vec![
+        "--model".to_string(),
+        "default".into(),
+        argv.last().unwrap().clone(),
+    ];
+    let fit = fit_command_line(
+        AgentCli::Omp,
+        true,
+        "omp",
+        &mut omp,
+        &dir,
+        None,
+        &work.optional(&omp_child),
+    )
+    .unwrap();
+    assert_eq!(fit.relocated[0].what, "first prompt");
+    assert!(fit.dropped.is_empty(), "{fit:?}");
+    assert!(std::fs::read_to_string(&fit.relocated[0].file)
+        .unwrap()
+        .contains(&work.text()));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -351,7 +539,7 @@ fn cmdline_role_wake_brief_with_a_full_state_file_goes_to_a_file() {
     for (cli, program, args) in role_clis() {
         let mut argv = role_argv(cli, &context, args, &brief);
         let dir = guard.join(program);
-        let fit = fit_command_line(cli, true, program, &mut argv, &dir, None).unwrap();
+        let fit = fit_command_line(cli, true, program, &mut argv, &dir, None, &[]).unwrap();
         assert!(fit.before > COMMAND_LINE_SAFE_MAX, "{program}: {fit:?}");
         assert!(fit.after <= COMMAND_LINE_SAFE_MAX, "{program}: {fit:?}");
         let moved = fit
@@ -432,7 +620,7 @@ fn cmdline_coordinator_context_names_its_duties_and_a_first_wake_fits() {
     for (cli, program, args) in role_clis() {
         let mut argv = role_argv(cli, &context, args, &brief);
         let dir = guard.join(program);
-        let fit = fit_command_line(cli, true, program, &mut argv, &dir, None).unwrap();
+        let fit = fit_command_line(cli, true, program, &mut argv, &dir, None, &[]).unwrap();
         assert!(fit.relocated.is_empty(), "{program}: {fit:?}");
         assert!(fit.after <= COMMAND_LINE_SAFE_MAX, "{program}: {fit:?}");
     }

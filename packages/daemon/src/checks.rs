@@ -15,11 +15,14 @@
 //! the checkout (`CheckJob::out_dir`), and `checkout_guard` restores or
 //! names what the commands changed in the checkout anyway.
 //!
-//! Checks take turns on the heavy-job slots (`max_heavy_jobs`): one started
-//! while they are taken waits in a queue. A running check gives its slot up
-//! between two commands while another waits, and queues again at the back,
-//! so a 2-second lint never waits out a whole suite of builds; its time
-//! limit counts only the time it runs.
+//! Checks take turns on the heavy-job slots (`max_heavy_jobs`) and a check
+//! host's remote slots: one started while they are taken waits in a queue.
+//! A started check keeps its slot from its first command to its last, so it
+//! never waits behind newer checks (booking's check-370960 waited 56 min
+//! for 17 min of work while it gave its slot up after every command). Only
+//! when its next command runs in the other pool (here or on the check host)
+//! does it give its slot up, and it queues there ahead of every check that
+//! has not started yet. Its time limit counts only the time it runs.
 //!
 //! Three kinds use it:
 //! - `sambl check run` for a worker's attempt: its level's test commands (or
@@ -50,9 +53,11 @@ use sambl_wire::*;
 use crate::awake::{self, AwakeClock, Deadline, Spent, Stopwatch};
 use crate::check_base::{self, Base, BaseRef};
 use crate::check_host;
+use crate::check_inputs;
 use crate::checkout_guard::{self, Guard};
-use crate::memory::START_MEMORY_WAIT;
-use crate::{multirepo, setup, worktrees, Daemon, DaemonError};
+use crate::memory::{LightBy, START_MEMORY_WAIT};
+use crate::warm_build::{self, Warm};
+use crate::{multirepo, setup, verify_reuse, worktrees, Daemon, DaemonError};
 
 /// How often a running command is checked for its exit, timeout or stop.
 const POLL: Duration = Duration::from_millis(100);
@@ -67,6 +72,10 @@ const LOG_READ_MAX: u64 = 1024 * 1024;
 /// Most commands a worker may give one check, and their longest.
 const GIVEN_COMMANDS_MAX: usize = 30;
 const GIVEN_COMMAND_CHARS: usize = 2000;
+
+/// How `CheckRemote::fallback` starts when a `--where remote` check failed
+/// rather than run a command here: nothing of it ran on this PC.
+pub(crate) const WHERE_REMOTE_REFUSED: &str = "--where remote: ";
 
 /// A step's progress, shared with its thread.
 #[derive(Default)]
@@ -83,17 +92,109 @@ pub(crate) enum Pool {
     Local,
     /// A check host, by `check_host::host_id`.
     Host(String),
+    /// This PC without a heavy-job slot: a light check, whose every command
+    /// that runs here is light (`Daemon::step_light`: marked `[sambl
+    /// light]`, or expected to commit at most `memory::LIGHT_COMMAND_PEAK`).
+    /// No limit: its queue waits only for memory at the commit floor
+    /// (`Daemon::start_light_checks`), and a reserve holds it too.
+    Light,
+}
+
+impl Pool {
+    /// Its commands run on this PC, so it waits for memory here too.
+    fn is_here(&self) -> bool {
+        !matches!(self, Pool::Host(_))
+    }
+}
+
+/// Why a check of `steps` takes no heavy-job slot, for people
+/// (`Check::no_slot`): every command that runs here is light (`light`, by
+/// step: why, else `None`). Either all its commands that run are light and
+/// run here, or (check host) those that stay here are light and the rest
+/// run on the host. `None` when one that runs here is not light (a setup
+/// step is light only by its expected peak), or nothing runs here.
+fn light_only(steps: &[CheckCommand], light: &[Option<LightBy>]) -> Option<String> {
+    let runs =
+        |step: &CheckCommand| step.kind != CheckStepKind::Merge && step.unchanged_since.is_none();
+    let here: Vec<Option<LightBy>> = steps
+        .iter()
+        .zip(light.iter().copied().chain(std::iter::repeat(None)))
+        .filter(|(step, _)| runs(step) && !step.remote)
+        .map(|(_, by)| by)
+        .collect();
+    let remote = steps
+        .iter()
+        .filter(|step| runs(step) && step.remote)
+        .count();
+    if here.is_empty() || here.iter().any(Option::is_none) {
+        return None;
+    }
+    let marked = here.iter().filter(|by| **by == Some(LightBy::Mark)).count();
+    let peak = format!(
+        "expected to commit at most {}",
+        crate::memory::size(crate::memory::LIGHT_COMMAND_PEAK)
+    );
+    let tag = match marked {
+        0 => peak,
+        all if all == here.len() => "[sambl light]".to_string(),
+        _ => format!("[sambl light] or {peak}"),
+    };
+    if remote > 0 {
+        let what = match here.len() {
+            1 => "its one command that runs here is light".to_string(),
+            count => format!("its {count} commands that run here are all light"),
+        };
+        return Some(format!(
+            "{what} ({tag}): here it takes no heavy-job slot and only waits for memory; the other {remote} run on the check host in its slot"
+        ));
+    }
+    let reused = steps
+        .iter()
+        .filter(|step| step.kind == CheckStepKind::Test && step.unchanged_since.is_some())
+        .count();
+    let what = match here.len() {
+        1 => "its one command that runs is light".to_string(),
+        count => format!("its {count} commands that run are all light"),
+    };
+    let others = match reused {
+        0 => String::new(),
+        1 => " (the other is unchanged since an earlier pass)".to_string(),
+        count => format!(" (the other {count} are unchanged since an earlier pass)"),
+    };
+    Some(format!(
+        "{what}{others} ({tag}): it takes no heavy-job slot and only waits for memory"
+    ))
+}
+
+/// The pool a step of a check whose commands here take `here` runs in on
+/// this PC: a remote step run here after a fallback is not light, so it
+/// queues for the heavy-job slot.
+fn local_pool(here: &Pool, step: &CheckCommand) -> Pool {
+    if *here == Pool::Light && !step.remote {
+        Pool::Light
+    } else {
+        Pool::Local
+    }
 }
 
 /// What the daemon and the check threads share about the slot queues.
 #[derive(Default)]
 struct Turns {
-    /// Pools a check waits in: a running holder gives its slot up after
-    /// its current command.
-    contended: Mutex<std::collections::HashSet<Pool>>,
-    /// Checks that gave their slot up, and the pool they queue for next,
-    /// for `pump_heavy_jobs`.
+    /// Checks that gave their slot up because their next command runs in
+    /// another pool, and that pool, for `pump_heavy_jobs`.
     yielded: Mutex<Vec<(String, Pool)>>,
+    /// Checks whose command just failed here, with how often each was
+    /// retried for memory already and whether this command was:
+    /// `pump_heavy_jobs` answers in `oom_answers` whether the machine's
+    /// memory was the cause (`memory::env_oom`), so the check waits for
+    /// memory and runs it again, or fails for the environment.
+    oom_asks: Mutex<Vec<(String, u32, bool)>>,
+    oom_answers: Mutex<HashMap<String, crate::memory::OomAnswer>>,
+    /// Checks about to run a command here (by step index) that needs at
+    /// least the given bytes (0: its estimate): `pump_heavy_jobs` answers
+    /// in `memory_answers` whether it fits now (`None`) or why it waits.
+    memory_asks: Mutex<Vec<(String, usize, u64)>>,
+    memory_answers: Mutex<HashMap<String, Option<String>>>,
     /// Checks whose remote steps run here after all (`Check::remote`), and
     /// whether the host's key changed, for `pump_heavy_jobs` to journal.
     placed: Mutex<Vec<(String, CheckRemote, bool)>>,
@@ -102,16 +203,7 @@ struct Turns {
     waits: Mutex<Vec<(String, Option<CheckHostWait>)>>,
 }
 
-impl Turns {
-    fn contended(&self, pool: &Pool) -> bool {
-        self.contended
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(pool)
-    }
-}
-
-/// Where a check that gave its slot up waits for it again.
+/// Where a check that switches pools waits for a slot of the other one.
 #[derive(Default)]
 struct Gate {
     open: Mutex<bool>,
@@ -149,8 +241,8 @@ struct CheckJob {
     steps: Vec<CheckCommand>,
     timeout: Duration,
     log_path: PathBuf,
-    /// The slot queue, when the check may give its slot up between commands
-    /// (`None` inline: nothing else could take it meanwhile).
+    /// The slot queue, when the check may switch pools between commands
+    /// (`None` inline: nothing else could take a slot meanwhile).
     turns: Option<Arc<Turns>>,
     /// Where it posts placements (`Turns::placed`), inline too.
     board: Arc<Turns>,
@@ -176,19 +268,52 @@ struct CheckJob {
     /// The no-output watchdog and per-command limit of its commands, here
     /// or remote, resolved from the testing settings; a command's own
     /// (`CheckCommand::limits`) go on top (`step_limits`).
-    limits: check_host::StepLimits,
+    limits: crate::step_watch::StepLimits,
     /// The pool whose slot it holds when its thread starts.
     pool: Pool,
+    /// The pool of its commands that run on this PC: `Pool::Light` for a
+    /// light check (`light_only`), else `Pool::Local`.
+    here: Pool,
     /// What `Check::remote` says when it starts.
     placed: Option<CheckRemote>,
     /// Its repos' plan bases, resolved when it starts (`check_base`).
     bases: Vec<BaseRef>,
+    /// What its commands get as `SAMBL_CHECK_LEVEL`: `Check::level`, else
+    /// full (Verify plan and after-landing checks run the full level).
+    level: TestLevel,
+    /// Its repos' last releases (`SAMBL_RELEASED_<REPO>`).
+    released: Vec<check_base::Released>,
+    /// A check of a stage attempt: the attempt, and each repo's commit it
+    /// started from (`SAMBL_STAGE_BASE_<REPO>`); `None` for the others.
+    stage: Option<(String, Vec<Base>)>,
+    /// Its repo trees (`Check::trees`), as they were when it started.
+    trees: Vec<CheckedTree>,
+    /// What its steps that are not run say of their evidence
+    /// (`verify_reuse::Decided::evidence`).
+    evidence: HashMap<String, String>,
+    /// Repos (rel, where the check reads it) whose work trees are hashed
+    /// again once it ends: one that moved meanwhile makes its passes no
+    /// evidence (`Check::not_reusable`).
+    recheck: Vec<(String, PathBuf)>,
+    /// Where `recheck` keeps its temporary index.
+    tree_scratch: PathBuf,
+    /// The warm Rust build its commands run here get (`warm_build`),
+    /// resolved when it gets its slot.
+    warm: Warm,
 }
 
 impl CheckJob {
     /// The no-output watchdog and own limit of `step`.
-    fn step_limits(&self, step: &CheckCommand) -> check_host::StepLimits {
+    fn step_limits(&self, step: &CheckCommand) -> crate::step_watch::StepLimits {
         self.limits.with_own(&step.limits)
+    }
+
+    /// The stage base variables of `step` (`SAMBL_STAGE_BASE[_<REPO>]`).
+    fn stage_vars(&self, step: &CheckCommand) -> Vec<check_base::BaseVar> {
+        match &self.stage {
+            Some((_, bases)) => check_base::stage_vars(bases, &step.repo, Path::new(&step.dir)),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -204,6 +329,8 @@ struct Outcome {
     remote: Option<CheckRemote>,
     /// A remote command hit its memory cap.
     memory_hit: Option<String>,
+    /// `Check::not_reusable`.
+    not_reusable: Option<String>,
 }
 
 struct Finished {
@@ -218,7 +345,7 @@ struct Live {
     /// The agent whose attempt started it: a running check is progress.
     agent: Option<String>,
     cancelled_by: Option<String>,
-    /// Opened when a check that gave its slot up gets one again.
+    /// Opened when a check that switches pools gets a slot of the other.
     gate: Arc<Gate>,
 }
 
@@ -233,17 +360,131 @@ struct Waiting {
 enum Queued {
     /// Not started: its thread starts once it has a slot.
     New(Box<Waiting>),
-    /// Gave its slot up between commands: its thread waits at its gate.
+    /// Started, and gave its slot up because its next command runs in this
+    /// pool: its thread waits at its gate. Granted before any `New`.
     Paused(String),
+    /// Started, and lent this PC's slot while its next command waits for
+    /// memory (check-409289 held the only one 94 min for that): its thread
+    /// keeps asking (`answer_memory_asks`), and `fits` says its memory
+    /// fits now, so it waits only for a slot. First in the queue.
+    Lent { id: String, fits: bool },
 }
 
 impl Queued {
     fn id(&self) -> &str {
         match self {
             Queued::New(waiting) => &waiting.job.id,
-            Queued::Paused(id) => id,
+            Queued::Paused(id) | Queued::Lent { id, .. } => id,
         }
     }
+}
+
+/// What a queued check gets in a round of `pump_heavy_jobs` (`queue_turns`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// A slot, now.
+    Start,
+    /// It waits for memory for itself: why.
+    Memory(String),
+    /// A lent check whose next command still waits for memory: its own
+    /// answer says why (`answer_memory_asks`).
+    Lent,
+    /// Every slot is taken.
+    Slot,
+    /// The first check waiting for memory holds the reserve.
+    Reserve,
+}
+
+/// The reserve of a pool's first check waiting for memory (`queue_turns`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reserve<'a> {
+    /// Checks that fit pass it (backfill).
+    Off,
+    /// This check waited past `check_reserve_minutes`: none passes it.
+    Of(&'a str),
+    /// `check_reserve_minutes` 0: none ever passes a check waiting for memory.
+    Always,
+}
+
+/// Who of a pool's queue gets a slot this round, in queue order. `queue`
+/// holds each check (light ones queue in `Pool::Light`, not here) with `Some(fits)` for a lent one;
+/// `free` slots are free; `fits` asks whether a check's memory fits now
+/// (`None`) or why it waits, and is asked only of checks a slot could go
+/// to. First come, first served, except that a check waiting for memory
+/// lets later ones that fit pass it (backfill) until it holds the reserve.
+pub(crate) fn queue_turns<E>(
+    queue: &[(String, Option<bool>)],
+    mut free: usize,
+    reserve: Reserve<'_>,
+    mut fits: impl FnMut(&str) -> Result<Option<String>, E>,
+) -> Result<Vec<Turn>, E> {
+    let mut turns = Vec::with_capacity(queue.len());
+    // The first check that waits for memory, once seen.
+    let mut blocked = false;
+    for (id, lent) in queue {
+        let reserved = blocked
+            && match reserve {
+                Reserve::Off => false,
+                Reserve::Of(head) => head != id.as_str(),
+                Reserve::Always => true,
+            };
+        let turn = if *lent == Some(false) {
+            Turn::Lent
+        } else if free == 0 {
+            Turn::Slot
+        } else if reserved {
+            Turn::Reserve
+        } else if lent.is_some() {
+            Turn::Start
+        } else {
+            match fits(id)? {
+                None => Turn::Start,
+                Some(why) => Turn::Memory(why),
+            }
+        };
+        match turn {
+            Turn::Start => free -= 1,
+            Turn::Memory(_) | Turn::Lent => blocked = true,
+            _ => {}
+        }
+        turns.push(turn);
+    }
+    Ok(turns)
+}
+
+/// A pool's first check waiting for memory, and since when (`Reserve`).
+#[derive(Debug, Clone)]
+struct Blocked {
+    id: String,
+    /// Awake ms (`CheckRunner::awake`): what the reserve counts.
+    since: u64,
+    /// Epoch ms, for people ("reserved since 18:57 UTC").
+    at: u64,
+}
+
+/// What a waiting reason of the reserve's own check ends with.
+const RESERVED: &str = "no new checks pass it";
+
+/// How the waiting reason of a check behind a reserve starts.
+const RESERVE_WAIT: &str = "waiting: the reserve of";
+
+/// The memory wait `why` of the reserve's own check, reserved since
+/// epoch ms `at`: "waiting: memory, 5.1 GiB free, 5.3 GiB needed (…); it
+/// starts by itself once that is free; reserved since 18:57 UTC, no new
+/// checks pass it".
+fn reserved_text(why: &str, at: u64) -> String {
+    format!(
+        "{why}; reserved since {}, {RESERVED}",
+        crate::restart_notice::clock_time(at)
+    )
+}
+
+/// Why a check waits behind `head`'s reserve (since epoch ms `at`).
+fn reserve_text(head: &str, at: u64) -> String {
+    format!(
+        "{RESERVE_WAIT} {head}, which waits for memory: reserved since {}, no new check passes it until it starts",
+        crate::restart_notice::clock_time(at)
+    )
 }
 
 /// One pool's slots.
@@ -252,19 +493,30 @@ struct SlotPool {
     /// Checks holding a slot, oldest first. In memory only: a restart
     /// frees every slot.
     holding: Vec<String>,
-    /// Checks waiting for a slot, first come first served.
+    /// Checks waiting for a slot: started (`Paused`) ones first, then new
+    /// ones, each first come first served.
     waiting: VecDeque<Queued>,
     /// A host's slots (`CheckHost::slots`); the local pool reads
     /// `GlobalSettings::max_heavy_jobs`.
     slots: u32,
     /// A host's destination ("sambl@1.2.3.4"); empty for the local pool.
     label: String,
+    /// Its first check waiting for memory, kept while it is queued.
+    blocked: Option<Blocked>,
 }
 
 /// Checks in flight.
 #[derive(Default)]
 pub(crate) struct CheckRunner {
     live: HashMap<String, Live>,
+    /// What each check that runs commands on this PC is expected to
+    /// commit (its heaviest command's estimate), for its memory gate;
+    /// `None` = it never waits for memory.
+    estimates: HashMap<String, Option<u64>>,
+    /// Light checks (`light_only`, `Pool::Light`): they take no heavy-job
+    /// slot, wait only for the commit floor plus their small estimate, and
+    /// their jobs keep their caps instead of a heavy share.
+    light: std::collections::HashSet<String>,
     /// Filled by the check threads, drained by `apply_check_results`.
     finished: Arc<Mutex<Vec<Finished>>>,
     /// The heavy-job slots of this PC (`GlobalSettings::max_heavy_jobs`)
@@ -282,18 +534,31 @@ pub(crate) struct CheckRunner {
     pub(crate) boot_poll: Option<Duration>,
     /// Tests: how often a check waiting for its host probes it.
     pub(crate) wait_poll: Option<Duration>,
+    /// Tests: how long a remote step tries to reach its host again
+    /// (`check_host::RECONNECT_FOR`), and its first wait.
+    pub(crate) reconnect_for: Option<Duration>,
+    pub(crate) reconnect_poll: Option<Duration>,
     /// When the maintenance thread last looked at check host power.
     pub(crate) power_round_at: Option<Instant>,
     /// When the maintenance thread looks for a check host trim again
     /// (`check_host::trim`).
     pub(crate) trim_at: Option<Instant>,
+    /// Plans whose next Verify plan check the user asked to run in full
+    /// (`CheckRerun` with `full`); the check records it
+    /// (`Check::full_requested`).
+    pub(crate) full_requested: std::collections::HashSet<RunId>,
     /// The clock check and setup time limits count: awake time, so a
     /// sleeping PC does not time them out (tests replace it).
     pub(crate) awake: AwakeClock,
     /// Tests: a check command's no-output watchdog and own limit instead
     /// of the testing settings' (scaled down to seconds); a command's own
     /// limits still go on top.
-    pub(crate) step_limits: Option<check_host::StepLimits>,
+    pub(crate) step_limits: Option<crate::step_watch::StepLimits>,
+    /// The passes later checks may reuse (`verify_reuse`).
+    pub(crate) passes: verify_reuse::PassIndex,
+    /// A stage check's work trees, hashed outside the lock for the
+    /// `CheckStart` being handled (`Daemon::set_check_trees`).
+    staged_trees: Option<CheckTrees>,
 }
 
 impl CheckRunner {
@@ -338,46 +603,54 @@ impl CheckRunner {
     }
 
     /// Whether any check runs its commands on this PC (the memory gate:
-    /// remote commands hold no memory here).
+    /// remote commands hold no memory here), light ones included.
     pub(crate) fn running_any(&self) -> bool {
-        self.pools
-            .get(&Pool::Local)
-            .is_some_and(|pool| !pool.holding.is_empty())
+        [Pool::Local, Pool::Light].iter().any(|here| {
+            self.pools
+                .get(here)
+                .is_some_and(|pool| !pool.holding.is_empty())
+        })
     }
 
     /// Whether another check may take a slot of `pool`; `max_local` is the
     /// local limit (0 = none).
     fn slot_free(&self, pool: &Pool, max_local: u32) -> bool {
+        self.free_slots(pool, max_local) > 0
+    }
+
+    /// How many more checks may take a slot of `pool` (`usize::MAX`: no
+    /// limit).
+    fn free_slots(&self, pool: &Pool, max_local: u32) -> usize {
         let Some(slots) = self.pools.get(pool) else {
-            return true;
+            return usize::MAX;
         };
         let max = match pool {
             Pool::Local => max_local,
             Pool::Host(_) => slots.slots.max(1),
+            Pool::Light => 0,
         };
-        max == 0 || slots.holding.len() < max as usize
+        if max == 0 {
+            return usize::MAX;
+        }
+        (max as usize).saturating_sub(slots.holding.len())
     }
 
-    /// Tell running checks which pools have a check waiting (call after a
-    /// queue changes).
-    fn queue_changed(&self) {
-        let waited: std::collections::HashSet<Pool> = self
-            .pools
-            .iter()
-            .filter(|(_, pool)| !pool.waiting.is_empty())
-            .map(|(key, _)| key.clone())
-            .collect();
-        *self
-            .turns
-            .contended
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = waited;
-    }
-
-    /// Whether `pump_heavy_jobs` has work: a queue, a check that just gave
-    /// its slot up, or a placement to journal.
+    /// Whether `pump_heavy_jobs` has work: a queue, a check that just
+    /// switched pools, or a placement to journal.
     fn has_turns(&self) -> bool {
         self.pools.values().any(|pool| !pool.waiting.is_empty())
+            || !self
+                .turns
+                .oom_asks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+            || !self
+                .turns
+                .memory_asks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
             || !self
                 .turns
                 .yielded
@@ -419,7 +692,9 @@ enum Remote {
     None,
     /// Not synced yet: the first remote step makes sure the host is up and
     /// syncs the checkout.
+    #[cfg(sambl_check_host)]
     Pending(check_host::RemoteJob),
+    #[cfg(sambl_check_host)]
     Ready {
         job: check_host::RemoteJob,
         synced: Vec<check_host::sync::SyncedRepo>,
@@ -427,20 +702,46 @@ enum Remote {
         _claim: check_host::CheckoutClaim,
     },
     /// The host cannot be used: its steps run here.
+    #[cfg(sambl_check_host)]
     Here(check_host::RemoteJob),
 }
 
 impl Remote {
+    #[cfg(sambl_check_host)]
     fn job(&self) -> Option<&check_host::RemoteJob> {
         match self {
             Remote::None => None,
             Remote::Pending(job) | Remote::Here(job) | Remote::Ready { job, .. } => Some(job),
         }
     }
+
+    /// Synced to the host: its steps run there.
+    fn is_ready(&self) -> bool {
+        #[cfg(sambl_check_host)]
+        return matches!(self, Remote::Ready { .. });
+        #[cfg(not(sambl_check_host))]
+        return false;
+    }
+
+    /// The setup command of `repo` for this PC when its remote setup step
+    /// runs here: `Some(None)` = none (only the host's checkout needs one);
+    /// `None` = the check has no check host.
+    fn local_setup(&self, repo: &str) -> Option<Option<String>> {
+        #[cfg(sambl_check_host)]
+        return self
+            .job()
+            .map(|job| job.local_setup.get(repo).cloned().flatten());
+        #[cfg(not(sambl_check_host))]
+        {
+            let _ = repo;
+            None
+        }
+    }
 }
 
 /// Make sure `job`'s host is up and sync the checkout there. `Err` = why
 /// the host cannot be used (and whether its key changed).
+#[cfg(sambl_check_host)]
 fn connect(
     job: check_host::RemoteJob,
     check_id: &str,
@@ -522,6 +823,7 @@ fn run_job(job: &CheckJob) -> Outcome {
                 checkout: None,
                 remote: None,
                 memory_hit: None,
+                not_reusable: None,
             }
         }
     };
@@ -529,8 +831,12 @@ fn run_job(job: &CheckJob) -> Outcome {
     let mut failing = None;
     let mut placed = job.placed.clone();
     let mut memory_hit = None;
+    #[cfg_attr(not(sambl_check_host), allow(unused_mut))]
     let mut remote = match &job.remote {
+        #[cfg(sambl_check_host)]
         Some(remote) => Remote::Pending(remote.clone()),
+        #[cfg(not(sambl_check_host))]
+        Some(remote) => match *remote {},
         None => Remote::None,
     };
     // The checkouts as they are before any command runs (after the Verify
@@ -553,6 +859,20 @@ fn run_job(job: &CheckJob) -> Outcome {
         "{}",
         check_base::describe(&job.bases, &local_bases, &notes)
     );
+    let _ = write!(log, "{}", check_base::describe_level(job.level.as_str()));
+    let _ = write!(log, "{}", check_base::describe_released(&job.released));
+    if let Some((attempt, bases)) = &job.stage {
+        let _ = write!(log, "{}", check_base::describe_stage(bases, attempt));
+    }
+    // Only where cargo could use it: a command run here that names cargo.
+    if job.steps.iter().any(|step| {
+        step.kind != CheckStepKind::Merge
+            && step.unchanged_since.is_none()
+            && !step.remote
+            && step.command.contains("cargo")
+    }) {
+        let _ = write!(log, "{}", job.warm.describe());
+    }
     // The same for the commits synced to the check host.
     let mut remote_bases: Vec<Base> = Vec::new();
     let total = job
@@ -561,14 +881,50 @@ fn run_job(job: &CheckJob) -> Outcome {
         .filter(|step| step.kind != CheckStepKind::Merge)
         .count();
     let mut ran = 0;
+    let mut oom_retries = 0;
+    // Awake time spent waiting for memory between commands: at most the
+    // check's time limit (`wait_for_memory`).
+    let mut memory_waited = Duration::ZERO;
+    // The slot was given with memory for the check's heaviest command:
+    // its first command here starts without asking again.
+    let mut admitted = true;
     let mut pool = job.pool.clone();
-    'steps: for (index, step) in job.steps.iter().enumerate() {
+    // A step to run again: here, after its host could not be reached.
+    let redo = std::cell::Cell::new(None::<usize>);
+    let mut next = 0;
+    let order = std::iter::from_fn(|| {
+        redo.take().or_else(|| {
+            next += 1;
+            (next <= job.steps.len()).then_some(next - 1)
+        })
+    });
+    'steps: for index in order {
+        let step = &job.steps[index];
         if step.kind == CheckStepKind::Merge {
+            continue;
+        }
+        // An earlier pass stands for it: no slot, no host, no process.
+        if let Some(since) = &step.unchanged_since {
+            let detail = verify_reuse::detail(step, since, &job.evidence);
+            let _ = writeln!(
+                log,
+                "\n$ {}\n# in {}\n# not run: {detail}",
+                step.command, step.dir
+            );
+            results.push(CheckStepResult {
+                index: index as u32,
+                status: CheckState::Pass,
+                duration_ms: 0,
+                detail: Some(detail),
+                host: None,
+                peak_commit: None,
+            });
             continue;
         }
         // The first remote step: the host up and the checkout synced, or
         // the remote steps run here, or (fallback wait) the check waits
         // until the host answers.
+        #[cfg(sambl_check_host)]
         if step.remote && matches!(remote, Remote::Pending(_)) && !job.stop.load(Ordering::SeqCst) {
             if let Remote::Pending(pending) = std::mem::replace(&mut remote, Remote::None) {
                 // Waiting for the host holds its slot, not this PC's.
@@ -576,7 +932,7 @@ fn run_job(job: &CheckJob) -> Outcome {
                     let host_pool = Pool::Host(pending.target.host_id.clone());
                     if let Some(turns) = job.turns.as_deref() {
                         if pool != host_pool {
-                            paused += give_turn(job, turns, &mut log, ran, total, &host_pool, true);
+                            paused += give_turn(job, turns, &mut log, ran, total, &host_pool);
                             pool = host_pool;
                         }
                     }
@@ -684,6 +1040,7 @@ fn run_job(job: &CheckJob) -> Outcome {
                             duration_ms: 0,
                             detail: Some("cancelled while waiting for the check host".into()),
                             host: None,
+                            peak_commit: None,
                         });
                         status = CheckState::Cancelled;
                         break 'steps;
@@ -702,7 +1059,10 @@ fn run_job(job: &CheckJob) -> Outcome {
                     let record = CheckRemote {
                         host: pending.target.destination.clone(),
                         fallback: Some(if strict {
-                            format!("{} (--where remote: not run here)", why.reason)
+                            format!(
+                                "{WHERE_REMOTE_REFUSED}{}; nothing ran on this PC",
+                                why.reason
+                            )
                         } else {
                             format!("{}: ran here", why.reason)
                         }),
@@ -720,6 +1080,7 @@ fn run_job(job: &CheckJob) -> Outcome {
                             duration_ms: 0,
                             detail: Some(why.reason.clone()),
                             host: Some(pending.target.destination.clone()),
+                            peak_commit: None,
                         });
                         status = CheckState::Fail;
                         failing = Some(step.command.clone());
@@ -746,136 +1107,291 @@ fn run_job(job: &CheckJob) -> Outcome {
                 }
             }
         }
-        let on_host = step.remote && matches!(remote, Remote::Ready { .. });
+        let on_host = step.remote && remote.is_ready();
         let want = match (&remote, on_host) {
+            #[cfg(sambl_check_host)]
             (Remote::Ready { job: remote, .. }, true) => Pool::Host(remote.target.host_id.clone()),
-            _ => Pool::Local,
+            _ => local_pool(&job.here, step),
         };
+        // It keeps its slot until its last command; only a command in the
+        // other pool makes it give the slot up (and queue there first).
         if let Some(turns) = job.turns.as_deref() {
-            if !job.stop.load(Ordering::SeqCst) {
-                if want != pool {
-                    paused += give_turn(job, turns, &mut log, ran, total, &want, true);
-                    pool = want;
-                } else if ran > 0 && turns.contended(&pool) {
-                    paused += give_turn(job, turns, &mut log, ran, total, &pool, false);
-                }
+            if !job.stop.load(Ordering::SeqCst) && want != pool {
+                paused += give_turn(job, turns, &mut log, ran, total, &want);
+                // A local slot is given only with memory for the check.
+                admitted = want == Pool::Local;
+                pool = want;
             }
         }
+        // Each command run here waits for memory for itself, not only the
+        // check's first: what was free when the check started may be gone.
+        let skipped_here = !on_host
+            && step.remote
+            && step.kind == CheckStepKind::Setup
+            && remote
+                .local_setup(&step.repo)
+                .is_some_and(|setup| setup.is_none());
+        if !on_host && !skipped_here {
+            if let (Some(turns), false) = (job.turns.as_deref(), admitted) {
+                match wait_for_memory(job, turns, &mut log, index, 0, &mut memory_waited) {
+                    Ok(waited) => paused += waited,
+                    Err((waited, why)) => {
+                        paused += waited;
+                        let _ = writeln!(
+                            log,
+                            "\n$ {}\n# in {}\n\n# not run: {why}",
+                            step.command, step.dir
+                        );
+                        results.push(CheckStepResult {
+                            index: index as u32,
+                            status: CheckState::Fail,
+                            duration_ms: 0,
+                            detail: Some(why.clone()),
+                            host: None,
+                            peak_commit: None,
+                        });
+                        memory_hit = Some(why);
+                        status = CheckState::Fail;
+                        failing = Some(step.command.clone());
+                        break 'steps;
+                    }
+                }
+            }
+            admitted = false;
+        }
         ran += 1;
-        // The limit counts awake run time: no slot or host waits, and not
-        // the PC asleep.
-        let deadline = job.awake.deadline(
-            job.timeout
-                .saturating_sub(started.awake().saturating_sub(paused.awake)),
-        );
-        job.progress.step.store(index, Ordering::SeqCst);
-        job.progress.step_started.store(now_ms(), Ordering::SeqCst);
-        let step_started = Instant::now();
-        let mut host = None;
-        let (state, detail) = match &remote {
-            Remote::Ready {
-                job: remote_job,
-                synced,
-                memory_mb,
-                ..
-            } if on_host => {
-                let target = &remote_job.target;
-                host = Some(target.destination.clone());
-                let dir = remote_job.rel_dir(&step.dir).unwrap_or_else(|| ".".into());
+        // Why the machine's memory failed this command, when it did.
+        let mut env_failure: Option<String> = None;
+        // This command was run again for memory already.
+        let mut step_retried = false;
+        // Its host could not be reached: why, and it runs here instead.
+        let mut fall_back: Option<String> = None;
+        // Run again when it ran out of memory through the machine's fault.
+        let (state, mut detail, mut peak, host, step_started) = loop {
+            // The limit counts awake run time: no slot or host waits, and not
+            // the PC asleep.
+            let deadline = job.awake.deadline(
+                job.timeout
+                    .saturating_sub(started.awake().saturating_sub(paused.awake)),
+            );
+            job.progress.step.store(index, Ordering::SeqCst);
+            job.progress.step_started.store(now_ms(), Ordering::SeqCst);
+            let step_started = Instant::now();
+            let mut host = None;
+            let mut peak = None;
+            let (state, detail) = match &remote {
+                #[cfg(sambl_check_host)]
+                Remote::Ready {
+                    job: remote_job,
+                    synced,
+                    memory_mb,
+                    ..
+                } if on_host => {
+                    let target = &remote_job.target;
+                    host = Some(target.destination.clone());
+                    let dir = remote_job.rel_dir(&step.dir).unwrap_or_else(|| ".".into());
+                    let _ = writeln!(
+                        log,
+                        "\n$ {}\n# on {} in {}\n",
+                        step.command, target.destination, dir
+                    );
+                    let repo = synced.iter().find(|repo| repo.rel == step.repo);
+                    // A setup step: skipped while the lockfiles and the
+                    // command are what the last passing setup there had.
+                    let setup_state =
+                        repo.filter(|_| step.kind == CheckStepKind::Setup)
+                            .map(|repo| {
+                                let lockfiles =
+                                    repo.lockfile_key.clone().unwrap_or_else(|| "none".into());
+                                let unchanged = repo.setup_state.as_deref().and_then(|state| {
+                                    let mut parts = state.splitn(3, '\t');
+                                    let (lock, check, command) =
+                                        (parts.next()?, parts.next()?, parts.next()?);
+                                    (lock == lockfiles && command == step.command)
+                                        .then(|| check.to_string())
+                                });
+                                let value = format!("{lockfiles}\t{}\t{}", job.id, step.command);
+                                (repo.slug.clone(), value, unchanged)
+                            });
+                    match setup_state {
+                        Some((_, _, Some(since))) => (
+                            CheckState::Pass,
+                            Some(format!("dependencies unchanged since {since}")),
+                        ),
+                        setup_state => {
+                            let end = check_host::run_step(
+                                &check_host::RemoteStep {
+                                    job: remote_job,
+                                    check_id: &job.id,
+                                    index,
+                                    dir,
+                                    command: &step.command,
+                                    memory_mb: *memory_mb,
+                                    setup_state: setup_state.map(|(slug, value, _)| (slug, value)),
+                                    out_dir: job.out_dir.join(index.to_string()),
+                                    bases: check_base::step_vars(
+                                        &remote_bases,
+                                        &step.repo,
+                                        Path::new(&step.dir),
+                                    ),
+                                    level: job.level,
+                                    released: check_base::released_vars(
+                                        &job.released,
+                                        &step.repo,
+                                        Path::new(&step.dir),
+                                    ),
+                                    stage_bases: job.stage_vars(step),
+                                    limits: job.step_limits(step),
+                                    waits: Some(&job.board.waits),
+                                    awake: &job.awake,
+                                },
+                                &log,
+                                &deadline,
+                                &job.stop,
+                                &|| format!("timed out after {}", setup::human(job.timeout)),
+                            );
+                            if end.lost {
+                                let why = end.detail.as_deref().unwrap_or("the connection broke");
+                                remote_job.states.mark_down(&target.host_id, why);
+                            }
+                            // Unreachable for the whole reconnect window: the
+                            // rest runs here when the host allows it, else the
+                            // check fails with why.
+                            let mut end = end;
+                            if end.unreachable {
+                                let why = end.detail.clone().unwrap_or_default();
+                                if !remote_job.wait && remote_job.place != CheckWhere::Remote {
+                                    fall_back = Some(why);
+                                } else {
+                                    end.detail = Some(format!(
+                                        "{why}; {}",
+                                        if remote_job.place == CheckWhere::Remote {
+                                            "--where remote: nothing runs on this PC instead"
+                                        } else {
+                                            "the host's fallback is wait: its commands do not run on this PC instead"
+                                        }
+                                    ));
+                                }
+                            }
+                            if end.memory_hit.is_some() {
+                                memory_hit = end.memory_hit;
+                            }
+                            (end.status, end.detail)
+                        }
+                    }
+                }
+                _ => {
+                    // A remote setup step that runs here after a fallback: the
+                    // workspace's own setup command, or nothing.
+                    let local_setup = if step.remote && step.kind == CheckStepKind::Setup {
+                        remote.local_setup(&step.repo)
+                    } else {
+                        None
+                    };
+                    match local_setup {
+                        Some(None) => {
+                            let _ = writeln!(log, "\n$ {}\n# in {}\n", step.command, step.dir);
+                            (
+                                CheckState::Pass,
+                                Some(
+                                    "not run here: only the check host's checkout needs it".into(),
+                                ),
+                            )
+                        }
+                        Some(Some(command)) => {
+                            let _ = writeln!(log, "\n$ {command}\n# in {}\n", step.dir);
+                            let here = CheckCommand {
+                                command,
+                                ..step.clone()
+                            };
+                            run_step(job, index, &here, &log, &deadline, &local_bases, &mut peak)
+                        }
+                        None => {
+                            let _ = writeln!(log, "\n$ {}\n# in {}\n", step.command, step.dir);
+                            run_step(job, index, step, &log, &deadline, &local_bases, &mut peak)
+                        }
+                    }
+                }
+            };
+            // Refused memory near the commit floor: not the code's fault, so it
+            // waits until memory is free for long enough and runs again (once
+            // per command, at most `MAX_OOM_RETRIES` per check); refused
+            // again, it fails for the environment.
+            if state == CheckState::Fail && host.is_none() {
+                if let Some(turns) = job.turns.as_deref() {
+                    match machine_ran_out(job, turns, oom_retries, step_retried) {
+                        crate::memory::OomAnswer::Code => {}
+                        crate::memory::OomAnswer::Environment(why) => env_failure = Some(why),
+                        crate::memory::OomAnswer::Retry { at_least } => {
+                            oom_retries += 1;
+                            step_retried = true;
+                            let _ = writeln!(
+                                log,
+                                "\n# {} ({}): a process was refused memory while the machine was near its commit floor, so this check waits until the free commit covers the heavy floor plus {} for this command, long enough to hold, and runs it again (retry {oom_retries} of {})",
+                                detail.as_deref().unwrap_or("failed"),
+                                setup::human(step_started.elapsed()),
+                                crate::memory::size(at_least),
+                                crate::memory::MAX_OOM_RETRIES
+                            );
+                            match wait_for_memory(
+                                job,
+                                turns,
+                                &mut log,
+                                index,
+                                at_least,
+                                &mut memory_waited,
+                            ) {
+                                Ok(waited) => {
+                                    paused += waited;
+                                    if !job.stop.load(Ordering::SeqCst) {
+                                        let _ = writeln!(log, "# running it again");
+                                        continue;
+                                    }
+                                }
+                                Err((waited, why)) => {
+                                    paused += waited;
+                                    env_failure = Some(why);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break (state, detail, peak, host, step_started);
+        };
+        if let Some(why) = fall_back {
+            #[cfg(sambl_check_host)]
+            if let Remote::Ready {
+                job: remote_job, ..
+            } = std::mem::replace(&mut remote, Remote::None)
+            {
                 let _ = writeln!(
                     log,
-                    "\n$ {}\n# on {} in {}\n",
-                    step.command, target.destination, dir
+                    "\n# {why}; the commands placed there run here from this one on"
                 );
-                let repo = synced.iter().find(|repo| repo.rel == step.repo);
-                // A setup step: skipped while the lockfiles and the
-                // command are what the last passing setup there had.
-                let setup_state = repo
-                    .filter(|_| step.kind == CheckStepKind::Setup)
-                    .map(|repo| {
-                        let lockfiles = repo.lockfile_key.clone().unwrap_or_else(|| "none".into());
-                        let unchanged = repo.setup_state.as_deref().and_then(|state| {
-                            let mut parts = state.splitn(3, '\t');
-                            let (lock, check, command) =
-                                (parts.next()?, parts.next()?, parts.next()?);
-                            (lock == lockfiles && command == step.command)
-                                .then(|| check.to_string())
-                        });
-                        let value = format!("{lockfiles}\t{}\t{}", job.id, step.command);
-                        (repo.slug.clone(), value, unchanged)
-                    });
-                match setup_state {
-                    Some((_, _, Some(since))) => (
-                        CheckState::Pass,
-                        Some(format!("dependencies unchanged since {since}")),
-                    ),
-                    setup_state => {
-                        let end = check_host::run_step(
-                            &check_host::RemoteStep {
-                                job: remote_job,
-                                check_id: &job.id,
-                                index,
-                                dir,
-                                command: &step.command,
-                                memory_mb: *memory_mb,
-                                setup_state: setup_state.map(|(slug, value, _)| (slug, value)),
-                                out_dir: job.out_dir.join(index.to_string()),
-                                bases: check_base::step_vars(
-                                    &remote_bases,
-                                    &step.repo,
-                                    Path::new(&step.dir),
-                                ),
-                                limits: job.step_limits(step),
-                                awake: &job.awake,
-                            },
-                            &log,
-                            &deadline,
-                            &job.stop,
-                            &|| format!("timed out after {}", setup::human(job.timeout)),
-                        );
-                        if end.lost {
-                            let why = end.detail.as_deref().unwrap_or("the connection broke");
-                            remote_job.states.mark_down(&target.host_id, why);
-                        }
-                        if end.memory_hit.is_some() {
-                            memory_hit = end.memory_hit;
-                        }
-                        (end.status, end.detail)
-                    }
-                }
-            }
-            _ => {
-                // A remote setup step that runs here after a fallback: the
-                // workspace's own setup command, or nothing.
-                let local_setup = match remote.job() {
-                    Some(remote_job) if step.remote && step.kind == CheckStepKind::Setup => {
-                        Some(remote_job.local_setup.get(&step.repo).cloned().flatten())
-                    }
-                    _ => None,
+                let record = CheckRemote {
+                    host: remote_job.target.destination.clone(),
+                    fallback: Some(format!("{why}: ran here from this command on")),
                 };
-                match local_setup {
-                    Some(None) => {
-                        let _ = writeln!(log, "\n$ {}\n# in {}\n", step.command, step.dir);
-                        (
-                            CheckState::Pass,
-                            Some("not run here: only the check host's checkout needs it".into()),
-                        )
-                    }
-                    Some(Some(command)) => {
-                        let _ = writeln!(log, "\n$ {command}\n# in {}\n", step.dir);
-                        let here = CheckCommand {
-                            command,
-                            ..step.clone()
-                        };
-                        run_step(job, index, &here, &log, &deadline, &local_bases)
-                    }
-                    None => {
-                        let _ = writeln!(log, "\n$ {}\n# in {}\n", step.command, step.dir);
-                        run_step(job, index, step, &log, &deadline, &local_bases)
-                    }
-                }
+                placed = Some(record.clone());
+                job.board
+                    .placed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push((job.id.clone(), record, false));
+                remote = Remote::Here(remote_job);
+                ran -= 1;
+                redo.set(Some(index));
+                continue 'steps;
             }
-        };
+        }
+        // The machine's memory, not the code: say so with the numbers. The
+        // peak of a command refused memory is no estimate for its next run.
+        if let Some(why) = env_failure {
+            detail = Some(format!("{}; {why}", detail.as_deref().unwrap_or("failed")));
+            peak = None;
+            memory_hit = Some(why);
+        }
         let _ = writeln!(
             log,
             "\n# {} ({})",
@@ -888,6 +1404,7 @@ fn run_job(job: &CheckJob) -> Outcome {
             duration_ms: step_started.elapsed().as_millis() as u64,
             detail,
             host,
+            peak_commit: peak,
         });
         if state != CheckState::Pass {
             status = state;
@@ -898,6 +1415,24 @@ fn run_job(job: &CheckJob) -> Outcome {
     // Frees the remote checkout for the next check of it.
     drop(remote);
     let ran_for = started.elapsed().saturating_sub(paused.wall);
+    // A checkout that moved while its commands ran: what passed is not
+    // evidence for its trees.
+    let ran_any = results.iter().any(|result| {
+        result.status == CheckState::Pass
+            && job
+                .steps
+                .get(result.index as usize)
+                .is_some_and(|step| step.unchanged_since.is_none())
+    });
+    let not_reusable = (ran_any && !job.recheck.is_empty())
+        .then(|| {
+            let after = work_trees(&job.recheck, &format!("{}-end", job.id), &job.tree_scratch);
+            verify_reuse::moved(&job.trees, &after)
+        })
+        .flatten();
+    if let Some(note) = &not_reusable {
+        let _ = writeln!(log, "\n# {note}");
+    }
     let checkout = before.and_then(|(guard, before)| checkout_guard::settle(&before, guard));
     if let Some(note) = &checkout {
         let _ = writeln!(log, "\n# checkout: {note}");
@@ -960,14 +1495,226 @@ fn run_job(job: &CheckJob) -> Outcome {
         checkout,
         remote: placed,
         memory_hit,
+        not_reusable,
     }
 }
 
-/// Give the slot up until `pump_heavy_jobs` hands over one of pool `to`
-/// (or the check is stopped): while another check waits for this one's
-/// slot, or (`switching`) when the next command runs in another pool, on
-/// the check host or here. How long it waited.
-#[allow(clippy::too_many_arguments)]
+/// Whether the command that just failed here ran out of memory through
+/// the machine's fault (the check retried `retries` times already, this
+/// command once if `step_retried`): once the memory watch has read what
+/// the command's jobs posted, `pump_heavy_jobs` decides
+/// (`Daemon::answer_oom_asks`). The code's failure without a memory job,
+/// when stopped, or without an answer within half a minute.
+fn machine_ran_out(
+    job: &CheckJob,
+    turns: &Turns,
+    retries: u32,
+    step_retried: bool,
+) -> crate::memory::OomAnswer {
+    use crate::memory::OomAnswer;
+    let Some(memory) = job.memory.as_ref() else {
+        return OomAnswer::Code;
+    };
+    if !memory.settle(Duration::from_secs(5)) {
+        tracing::warn!(check = %job.id, "the memory watch lags: a cap hit may go unnoticed");
+    }
+    turns
+        .oom_answers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&job.id);
+    turns
+        .oom_asks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((job.id.clone(), retries, step_retried));
+    let deadline = job.awake.deadline(Duration::from_secs(30));
+    loop {
+        if let Some(answer) = turns
+            .oom_answers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&job.id)
+        {
+            return answer;
+        }
+        if job.stop.load(Ordering::SeqCst) || deadline.passed() {
+            return OomAnswer::Code;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// How often a check waiting for memory before a command asks again.
+const MEMORY_ASK_EVERY: Duration = Duration::from_secs(1);
+
+/// Before command `index` runs here (after a memory kill: needing at
+/// least `at_least`), wait until the daemon says it fits
+/// (`Daemon::answer_memory_asks`: the free commit covered the heavy floor
+/// plus its estimate for the settle time), keeping the slot, and log why
+/// it waits once. How long it waited; `Err` with the environment reason
+/// once the check's memory waits (`waited`, awake time) reach its time
+/// limit. Stopped, it returns at once (the command then sees the stop).
+fn wait_for_memory(
+    job: &CheckJob,
+    turns: &Turns,
+    log: &mut std::fs::File,
+    index: usize,
+    at_least: u64,
+    waited: &mut Duration,
+) -> Result<Spent, (Spent, String)> {
+    let since = awake::stopwatch(&job.awake);
+    let mut last: Option<String> = None;
+    loop {
+        if job.stop.load(Ordering::SeqCst) {
+            let spent = since.spent();
+            *waited += spent.awake;
+            return Ok(spent);
+        }
+        match ask_memory(job, turns, index, at_least) {
+            // It fit at its first ask: the round trip is no wait (nor a
+            // pause the check's last line names).
+            Some(None) if last.is_none() => return Ok(Spent::default()),
+            Some(None) => {
+                let spent = since.spent();
+                *waited += spent.awake;
+                let _ = writeln!(
+                    log,
+                    "# memory free for long enough after {}: starting",
+                    setup::human(spent.wall)
+                );
+                return Ok(spent);
+            }
+            Some(Some(reason)) => {
+                if last.is_none() {
+                    let _ = writeln!(log, "\n# {reason}");
+                }
+                last = Some(reason);
+            }
+            // The daemon did not answer: ask again.
+            None => {}
+        }
+        let spent = since.spent();
+        if waited.saturating_add(spent.awake) >= job.timeout {
+            *waited += spent.awake;
+            let why = format!(
+                "not enough memory on this PC (the machine's, not the code's): waited {} for memory before this command, as long as the check's time limit{}",
+                setup::human(spent.wall),
+                last.as_deref()
+                    .map(|reason| format!("; last {reason}"))
+                    .unwrap_or_default()
+            );
+            let _ = writeln!(log, "# {why}");
+            return Err((spent, why));
+        }
+        std::thread::sleep(MEMORY_ASK_EVERY);
+    }
+}
+
+/// Ask the daemon whether command `index` may start here now: `None`
+/// without an answer within half a minute (or when stopped), else its
+/// answer (`None`: it fits; else why it waits).
+fn ask_memory(
+    job: &CheckJob,
+    turns: &Turns,
+    index: usize,
+    at_least: u64,
+) -> Option<Option<String>> {
+    turns
+        .memory_answers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&job.id);
+    turns
+        .memory_asks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((job.id.clone(), index, at_least));
+    let deadline = job.awake.deadline(Duration::from_secs(30));
+    loop {
+        if let Some(answer) = turns
+            .memory_answers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&job.id)
+        {
+            return Some(answer);
+        }
+        if job.stop.load(Ordering::SeqCst) || deadline.passed() {
+            return None;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The work trees of `dirs` (rel, where a check reads it) as Git would
+/// commit them (`work_tree::work_tree`), each `None` when Git cannot
+/// say. Runs Git: never under the daemon lock while serving.
+pub(crate) fn work_trees(
+    dirs: &[(String, PathBuf)],
+    tag: &str,
+    scratch: &Path,
+) -> Vec<verify_reuse::RepoNow> {
+    dirs.iter()
+        .map(|(repo, dir)| verify_reuse::RepoNow {
+            repo: repo.clone(),
+            tree: crate::work_tree::work_tree(dir, tag, scratch)
+                .map(|found| found.tree)
+                .map_err(|error| {
+                    tracing::info!(repo = %repo, dir = %dir.display(), %error, "no work tree for check reuse");
+                })
+                .ok(),
+            merged: None,
+            entries: None,
+        })
+        .collect()
+}
+
+/// A stage check's work trees, hashed before the daemon lock is taken
+/// (`Daemon::check_trees_job`, `http`).
+pub(crate) struct CheckTrees {
+    attempt_id: String,
+    dirs: Vec<(String, PathBuf)>,
+    scratch: PathBuf,
+    /// List every path of each tree too: a test command of the workspace
+    /// declares inputs (`check_inputs`).
+    list: bool,
+    repos: Vec<verify_reuse::RepoNow>,
+}
+
+impl CheckTrees {
+    /// Hash them (and list them): Git, outside the lock.
+    pub(crate) fn run(mut self) -> Self {
+        self.repos = work_trees(
+            &self.dirs,
+            &format!("start-{}", self.attempt_id),
+            &self.scratch,
+        );
+        if self.list {
+            check_inputs::list_repos(&mut self.repos, &self.dirs);
+        }
+        self
+    }
+}
+
+/// Whether a test command of `entries` declares inputs.
+fn declares_inputs(entries: &[KnowledgeEntry]) -> bool {
+    entries.iter().any(|entry| {
+        entry.test_commands.as_ref().is_some_and(|commands| {
+            commands.lists().iter().any(|(_, list)| {
+                list.iter().any(|command| {
+                    split_command_annotation(command)
+                        .is_ok_and(|(_, declared, _)| !declared.is_empty())
+                })
+            })
+        })
+    })
+}
+
+/// The next command runs in pool `to` (on the check host or here): give
+/// the slot up and wait until `pump_heavy_jobs` hands over one of `to`,
+/// ahead of checks that have not started (or until the check is stopped).
+/// How long it waited.
 fn give_turn(
     job: &CheckJob,
     turns: &Turns,
@@ -975,7 +1722,6 @@ fn give_turn(
     done: usize,
     total: usize,
     to: &Pool,
-    switching: bool,
 ) -> Spent {
     let since = awake::stopwatch(&job.awake);
     job.gate.set(false);
@@ -987,28 +1733,28 @@ fn give_turn(
     let (slot, place) = match to {
         Pool::Local => ("heavy-job slot", "here"),
         Pool::Host(_) => ("remote slot", "on the check host"),
+        Pool::Light => (
+            "turn for memory",
+            "here (light commands, no heavy-job slot)",
+        ),
     };
-    let _ = match (switching, done) {
-        (true, 0) => writeln!(
+    let _ = if done == 0 {
+        writeln!(
             log,
             "\n# the first command runs {place}: queueing for a {slot}"
-        ),
-        (true, _) => writeln!(
+        )
+    } else {
+        writeln!(
             log,
-            "\n# {done}/{total} commands done; the next one runs {place}: this check gives its slot up and queues for a {slot}"
-        ),
-        (false, _) => writeln!(
-            log,
-            "\n# {done}/{total} commands done; another check waits for a {slot}: this one gives its slot up and queues again"
-        ),
+            "\n# {done}/{total} commands done; the next one runs {place}: queueing for a {slot}, ahead of checks that have not started"
+        )
     };
     job.gate.wait(&job.stop);
     let waited = since.spent();
     if !job.stop.load(Ordering::SeqCst) {
         let _ = writeln!(
             log,
-            "# {slot} {} after {}: carrying on",
-            if switching { "free" } else { "back" },
+            "# {slot} free after {}: carrying on",
             setup::human(waited.wall)
         );
     }
@@ -1023,6 +1769,7 @@ fn run_step(
     log: &std::fs::File,
     deadline: &Deadline,
     bases: &[Base],
+    peak: &mut Option<u64>,
 ) -> (CheckState, Option<String>) {
     if job.stop.load(Ordering::SeqCst) {
         return (CheckState::Cancelled, Some("cancelled".into()));
@@ -1032,7 +1779,7 @@ fn run_step(
         return (CheckState::Timeout, Some(timed_out()));
     }
     // The output comes through pipes the step copies into the log, so the
-    // no-output watchdog sees it (`check_host::watch`).
+    // no-output watchdog sees it (`step_watch`).
     let (out_log, err_log) = match (log.try_clone(), log.try_clone()) {
         (Ok(out_log), Ok(err_log)) => (out_log, err_log),
         (Err(error), _) | (_, Err(error)) => {
@@ -1053,9 +1800,23 @@ fn run_step(
     for var in check_base::step_vars(bases, &step.repo, Path::new(&step.dir)) {
         command.env(var.name, var.commit);
     }
+    for var in check_base::released_vars(&job.released, &step.repo, Path::new(&step.dir)) {
+        command.env(var.name, var.commit);
+    }
+    for var in job.stage_vars(step) {
+        command.env(var.name, var.commit);
+    }
+    // A sccache server of its own, in this command's job (`warm_build`).
+    let port = matches!(job.warm, Warm::On(_))
+        .then(warm_build::free_port)
+        .flatten();
+    for (name, value) in job.warm.vars(port) {
+        command.env(name, value);
+    }
     let mut child = match command
         .current_dir(&step.dir)
         .env("SAMBL_CHECK_ID", &job.id)
+        .env(check_base::LEVEL_VAR, job.level.as_str())
         .env("VERIFY_OUT", &out)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1082,8 +1843,8 @@ fn run_step(
     if let Some(tree) = &tree {
         let _ = tree.adopt(child.id());
     }
-    let limits = check_host::watch::Running::start(&job.step_limits(step), &job.awake, deadline);
-    let watch = Arc::new(check_host::watch::Watch::new(&job.awake));
+    let limits = crate::step_watch::Running::start(&job.step_limits(step), &job.awake, deadline);
+    let watch = Arc::new(crate::step_watch::Watch::new(&job.awake));
     let copiers = [
         child
             .stdout
@@ -1116,6 +1877,8 @@ fn run_step(
             Err(error) => break Err((CheckState::Fail, format!("wait: {error}"))),
         }
     };
+    // Its tree's peak commit, for the command's next estimate.
+    *peak = tree.as_ref().and_then(|tree| tree.peak_commit());
     // Whatever the command left running dies with it, which also closes
     // the pipes those processes hold.
     if let Some(tree) = &tree {
@@ -1148,10 +1911,10 @@ fn run_step(
         ),
         Err((state, detail)) => match stopped_at {
             Some(lines) => {
-                let _ = (&*log).write_all(check_host::watch::stopped_tail(&lines).as_bytes());
+                let _ = (&*log).write_all(crate::step_watch::stopped_tail(&lines).as_bytes());
                 (
                     state,
-                    Some(check_host::watch::with_last_line(detail, &lines)),
+                    Some(crate::step_watch::with_last_line(detail, &lines)),
                 )
             }
             None => (state, Some(detail)),
@@ -1164,7 +1927,7 @@ fn run_step(
 fn copy_output(
     mut from: impl std::io::Read + Send + 'static,
     mut log: std::fs::File,
-    watch: &Arc<check_host::watch::Watch>,
+    watch: &Arc<crate::step_watch::Watch>,
 ) -> std::thread::JoinHandle<()> {
     let watch = Arc::clone(watch);
     std::thread::spawn(move || {
@@ -1222,6 +1985,95 @@ fn ms(text: &str) -> u64 {
     text.parse().unwrap_or(0)
 }
 
+/// The check log's lines on which commands run and which an earlier pass
+/// stands for, per repo tree (`verify_reuse::decide`).
+fn reuse_preamble(trees: &[CheckedTree], steps: &[CheckCommand]) -> String {
+    if trees.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n# which commands run (an earlier pass at the same trees stands for the others):\n",
+    );
+    for tree in trees {
+        let name = if tree.repo.is_empty() {
+            "the checkout"
+        } else {
+            &tree.repo
+        };
+        out.push_str(&format!("#   {name}: {}\n", tree.reason));
+    }
+    let kept = steps
+        .iter()
+        .filter(|step| step.kind == CheckStepKind::Test && step.unchanged_since.is_some())
+        .count();
+    let tests = steps
+        .iter()
+        .filter(|step| step.kind == CheckStepKind::Test)
+        .count();
+    if kept > 0 {
+        out.push_str(&format!(
+            "#   {kept} of {tests} commands are not run{}\n",
+            if kept == tests {
+                ": the check takes no slot"
+            } else {
+                ""
+            }
+        ));
+    }
+    out.push_str(&inputs_unread(steps));
+    out
+}
+
+/// The log lines on commands whose declared inputs could not be read (an
+/// area not in `check_inputs::AREAS_FILE`, a tree Git could not list): they
+/// key on whole trees.
+fn inputs_unread(steps: &[CheckCommand]) -> String {
+    steps
+        .iter()
+        .filter(|step| {
+            step.kind == CheckStepKind::Test
+                && !step.inputs.is_empty()
+                && !check_inputs::by_inputs(step)
+        })
+        .map(|step| {
+            let paths: Vec<&str> = step
+                .inputs
+                .iter()
+                .map(|input| input.path.as_str())
+                .collect();
+            format!(
+                "#   `{}`: its inputs ({}) could not all be read, so it keys on whole trees\n",
+                step.command,
+                paths.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// What a step names as the test-commands entry it comes from
+/// (`CheckCommand::knowledge`): "kn-79372 v10".
+fn knowledge_version(entry: &KnowledgeEntry) -> String {
+    format!("{} v{}", entry.id.0, entry.version)
+}
+
+/// The test-commands entry among `entries` that lists `command` (bare, at
+/// any level or list), in its version, with the inputs and the light mark
+/// the listing declares: for a command given with `--commands`.
+fn knowledge_listing(
+    entries: &[KnowledgeEntry],
+    command: &str,
+) -> Option<(String, CommandAnnotation)> {
+    entries.iter().find_map(|entry| {
+        let commands = entry.test_commands.as_ref()?;
+        commands.lists().iter().find_map(|(_, list)| {
+            list.iter().find_map(|listed| {
+                let (marks, bare) = parse_command_annotation(listed).ok()?;
+                (bare.trim() == command).then(|| (knowledge_version(entry), marks))
+            })
+        })
+    })
+}
+
 /// Longest `text` that ends on a whole UTF-8 character.
 fn whole_chars(bytes: &[u8]) -> usize {
     let len = bytes.len();
@@ -1252,6 +2104,8 @@ pub(crate) fn summary_line(check: &Check) -> String {
     let mut line = format!("{} {}{after}", check.id, check.status.as_str());
     if let Some(remote) = &check.remote {
         match &remote.fallback {
+            // A refused `--where remote` check ran nothing here.
+            Some(fallback) if fallback.starts_with(WHERE_REMOTE_REFUSED) => {}
             Some(_) => line.push_str(" on this PC"),
             None if check.results.iter().any(|result| result.host.is_some()) => {
                 line.push_str(&format!(" on {}", remote.host))
@@ -1316,6 +2170,17 @@ pub(crate) fn report(check: &Check) -> String {
     for skipped in &check.skipped {
         out.push(format!("- not run: {skipped}"));
     }
+    let trees = check.tree_lines();
+    if !trees.is_empty() {
+        out.push(format!(
+            "Repos (incremental final verification):\n{}",
+            trees
+                .iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
     if let Some(remote) = &check.remote {
         out.push(match &remote.fallback {
             Some(fallback) => format!("Check host {}: {fallback}", remote.host),
@@ -1354,6 +2219,10 @@ pub(crate) struct NewCheck {
     pub commit: Option<String>,
     /// Each repo's commit, in a multi-repo checkout.
     pub repo_commits: Vec<CheckedCommit>,
+    /// A Verify plan check's repo trees (`verify_reuse`).
+    pub trees: Vec<CheckedTree>,
+    /// The user asked for this Verify plan check to run in full.
+    pub full_requested: bool,
     pub timeout: Duration,
     pub started_by: String,
     /// Results of steps the daemon already did (the merge).
@@ -1372,6 +2241,10 @@ pub(crate) struct NewCheck {
     /// What each repo's commit is compared with for `SAMBL_BASE_<REPO>`
     /// (`check_base`).
     pub bases: Vec<BaseRef>,
+    /// `CheckJob::evidence`.
+    pub evidence: HashMap<String, String>,
+    /// `CheckJob::recheck`.
+    pub recheck: Vec<(String, PathBuf)>,
 }
 
 /// Where a check's steps run (`Daemon::place_check`).
@@ -1380,6 +2253,42 @@ struct Placement {
     record: Option<CheckRemote>,
     /// The pool of its first step.
     pool: Pool,
+    /// The check host is known down and the check may run here: its
+    /// remote commands will run on this PC (so they are not light).
+    falls_back: bool,
+    /// `--where remote`: the step that cannot run on the check host, and
+    /// why. The check fails before running anything.
+    refused: Option<(usize, String)>,
+}
+
+/// The first step of `new` that would run: not a merge, no earlier pass
+/// standing for it.
+/// `--where remote` without a host: refused before anything runs.
+fn no_host(new: &NewCheck, here: Placement, place: CheckWhere, why: &str) -> Placement {
+    Placement {
+        refused: first_to_run(new)
+            .filter(|_| place == CheckWhere::Remote)
+            .map(|index| refusal(new, index, why)),
+        ..here
+    }
+}
+
+fn first_to_run(new: &NewCheck) -> Option<usize> {
+    new.commands
+        .iter()
+        .position(|step| step.kind != CheckStepKind::Merge && step.unchanged_since.is_none())
+}
+
+/// `--where remote`'s refusal of `new`'s step `index`: why it cannot run on
+/// the check host (`Placement::refused`).
+fn refusal(new: &NewCheck, index: usize, why: &str) -> (usize, String) {
+    (
+        index,
+        format!(
+            "{WHERE_REMOTE_REFUSED}`{}` cannot run on the check host: {why}; nothing ran",
+            new.commands[index].command
+        ),
+    )
 }
 
 /// The directory of `repo`'s commands: `root` for "", else its checkout.
@@ -1395,7 +2304,10 @@ fn repo_dir_in(root: &Path, repos: &[(String, PathBuf)], repo: &str) -> Option<P
 
 /// The HEAD a check starts on: of `root` alone, or of each repo checkout
 /// (the first is also the check's `commit`).
-fn commits_at(root: &Path, repos: &[(String, PathBuf)]) -> (Option<String>, Vec<CheckedCommit>) {
+pub(crate) fn commits_at(
+    root: &Path,
+    repos: &[(String, PathBuf)],
+) -> (Option<String>, Vec<CheckedCommit>) {
     if repos.is_empty() {
         return (worktrees::rev_parse(root, "HEAD").ok(), Vec::new());
     }
@@ -1413,18 +2325,39 @@ fn commits_at(root: &Path, repos: &[(String, PathBuf)]) -> (Option<String>, Vec<
 }
 
 /// A repo a landing moved: its base branch went from `from` to `tip`.
-struct Landed {
-    repo: String,
-    base: String,
-    from: String,
-    tip: String,
+pub(crate) struct Landed {
+    pub(crate) repo: String,
+    pub(crate) base: String,
+    pub(crate) from: String,
+    pub(crate) tip: String,
+}
+
+/// What a cloud session of an after-landing check left to this PC or the
+/// check host (`cloud_verify`): only `only` runs, under `preamble`.
+pub(crate) struct AfterLandingRemainder {
+    pub(crate) only: Vec<String>,
+    pub(crate) preamble: String,
+    pub(crate) started_by: String,
 }
 
 /// Commands to run, from test-commands entries: where they run and what was
 /// left out.
-struct Planned {
-    commands: Vec<CheckCommand>,
-    skipped: Vec<String>,
+pub(crate) struct Planned {
+    pub commands: Vec<CheckCommand>,
+    pub skipped: Vec<String>,
+}
+
+/// What Verify plan's merge of the base into the plan branches came to
+/// (`Daemon::verification_merges`).
+pub(crate) struct VerifyMerges {
+    /// The merge steps, one per plan repo tried.
+    pub steps: Vec<CheckCommand>,
+    pub done: Vec<CheckStepResult>,
+    pub preamble: String,
+    /// A merge failed: why.
+    pub failed: Option<String>,
+    /// Each plan repo's tree before the merge, when the merge ran.
+    pub merged_from: HashMap<String, Option<String>>,
 }
 
 /// A cloud attempt's intake check (`Daemon::start_cloud_intake_check`).
@@ -1466,12 +2399,227 @@ impl Daemon {
             .join(format!("{id}-out"))
     }
 
+    /// Where hashing a check's work trees keeps its temporary index files
+    /// (`work_tree::work_tree`).
+    fn check_tree_scratch(&self) -> PathBuf {
+        self.worktree_root
+            .join("sambl-checks")
+            .join(&self.instance_id)
+            .join("tree-index")
+    }
+
+    /// Every repo of `run`'s workspace and where a check in `root` reads
+    /// it: a repo checkout of the check's (`repos`), else the repo's place
+    /// under the root (a link to the plan worktree or the user's checkout).
+    /// A single-repo workspace's one repo, "", is the root itself.
+    fn check_tree_dirs(
+        run: &Run,
+        root: &Path,
+        repos: &[(String, PathBuf)],
+    ) -> Vec<(String, PathBuf)> {
+        let workspace: Vec<String> = run.workspace_repos.clone().unwrap_or_default();
+        if workspace.is_empty() && repos.is_empty() {
+            return vec![(String::new(), root.to_path_buf())];
+        }
+        let mut dirs: Vec<(String, PathBuf)> = repos.to_vec();
+        // Repos of a multi-repo root not discovered yet: the root itself
+        // stands for them, and has no tree, so a command there always runs.
+        if workspace.is_empty() {
+            dirs.push((String::new(), root.to_path_buf()));
+        }
+        for rel in workspace {
+            if !dirs.iter().any(|(known, _)| *known == rel) {
+                let dir = multirepo::join_rel(root, &rel);
+                dirs.push((rel, dir));
+            }
+        }
+        dirs.sort();
+        dirs
+    }
+
+    /// Where an attempt's checks run: its checkout and that checkout's
+    /// repos (rel, path; empty for a single repo), else the plan's cwd.
+    fn attempt_check_checkout(
+        &self,
+        run_id: &RunId,
+        attempt: &StageAttempt,
+    ) -> (PathBuf, Vec<(String, PathBuf)>) {
+        match &attempt.worktree {
+            Some(checkout) => (
+                PathBuf::from(&checkout.path),
+                checkout
+                    .repos
+                    .iter()
+                    .map(|repo| (repo.repo.clone(), PathBuf::from(&repo.path)))
+                    .collect(),
+            ),
+            None => (PathBuf::from(self.cwd_for_run(run_id)), Vec::new()),
+        }
+    }
+
+    /// `CheckStart`: what the work trees of the attempt's checkout are
+    /// hashed from, so `http` hashes them before taking the lock. `None`
+    /// when the attempt or its plan is unknown (`start_attempt_check` says
+    /// why).
+    pub(crate) fn check_trees_job(&self, run_id: &RunId, attempt_id: &str) -> Option<CheckTrees> {
+        let attempt = self.journal.attempt(attempt_id).ok()??;
+        let run = self.run_by_id(run_id)?;
+        let (root, repos) = self.attempt_check_checkout(run_id, &attempt);
+        let list = self
+            .test_command_sets(&run, None)
+            .is_ok_and(|entries| declares_inputs(&entries));
+        Some(CheckTrees {
+            attempt_id: attempt_id.to_string(),
+            dirs: Self::check_tree_dirs(&run, &root, &repos),
+            scratch: self.check_tree_scratch(),
+            list,
+            repos: Vec::new(),
+        })
+    }
+
+    /// The work trees `check_trees_job` hashed, for the `CheckStart` about
+    /// to be handled; `None` after it.
+    pub(crate) fn set_check_trees(&mut self, trees: Option<CheckTrees>) {
+        self.checks.staged_trees = trees;
+    }
+
+    /// The pass index, loaded from the journal's recent checks the first
+    /// time (`verify_reuse::LOAD_CHECKS_MAX` at most, none older than
+    /// `MAX_AGE_MS`); every check that ends since is added as it ends.
+    fn load_pass_index(&mut self) -> Result<(), DaemonError> {
+        if self.checks.passes.loaded {
+            return Ok(());
+        }
+        let workspaces: HashMap<RunId, String> = self
+            .journal
+            .runs()?
+            .into_iter()
+            .map(|run| {
+                let workspace = workspace_key(&run.root, &run.id);
+                (run.id, workspace)
+            })
+            .collect();
+        let now = Self::now_millis();
+        let passes = &mut self.checks.passes;
+        let mut seen = 0;
+        self.journal.visit_checks_newest_first(|check| {
+            seen += 1;
+            let started: u64 = check.started_at.parse().unwrap_or(0);
+            if seen > verify_reuse::LOAD_CHECKS_MAX
+                || now.saturating_sub(started) > verify_reuse::MAX_AGE_MS
+            {
+                return false;
+            }
+            if let Some(workspace) = workspaces.get(&check.run_id) {
+                passes.add(workspace, &check);
+            }
+            true
+        })?;
+        passes.loaded = true;
+        Ok(())
+    }
+
+    /// The last release of each repo of `workspace` whose releasing check
+    /// passed: evidence for its commands while the repo's tree is the
+    /// released one (`verify_reuse::ReleaseEvidence`).
+    fn release_evidence(
+        &self,
+        workspace: &str,
+    ) -> Result<Vec<verify_reuse::ReleaseEvidence>, DaemonError> {
+        let mut out = Vec::new();
+        for record in self.last_releases(workspace, None)? {
+            let Some(check_id) = &record.check_id else {
+                continue;
+            };
+            if let Some(check) = self.journal.check(check_id)? {
+                out.extend(verify_reuse::ReleaseEvidence::of(&record, &check));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The last release of each repo of a check (`bases`: its repos and
+    /// their checkouts), for `SAMBL_RELEASED_<REPO>`.
+    fn check_released(
+        &self,
+        run: Option<&Run>,
+        bases: &[BaseRef],
+    ) -> Result<Vec<check_base::Released>, DaemonError> {
+        let Some(run) = run else {
+            return Ok(Vec::new());
+        };
+        let records = self.last_releases(&workspace_key(&run.root, &run.id), None)?;
+        let now = Self::now_millis();
+        Ok(bases
+            .iter()
+            .filter_map(|base| {
+                let record = records.iter().find(|record| record.repo == base.repo)?;
+                Some(check_base::Released {
+                    repo: base.repo.clone(),
+                    dir: base.dir.clone(),
+                    commit: record.commit.clone(),
+                    note: format!(
+                        "{}, {}",
+                        record.label(),
+                        verify_reuse::ago(record.at.parse().unwrap_or(0), now)
+                    ),
+                })
+            })
+            .collect())
+    }
+
+    /// A check of a stage attempt: the attempt and, per repo of the check,
+    /// the commit the attempt started from (`SAMBL_STAGE_BASE_<REPO>`).
+    /// `None` for Verify plan, after-landing and checks without an attempt.
+    fn check_stage_bases(
+        &self,
+        new: &NewCheck,
+    ) -> Result<Option<(String, Vec<Base>)>, DaemonError> {
+        let Some(attempt_id) = new.attempt_id.as_deref() else {
+            return Ok(None);
+        };
+        if new.purpose != CheckPurpose::Attempt {
+            return Ok(None);
+        }
+        let Some(attempt) = self.journal.attempt(attempt_id)? else {
+            return Ok(None);
+        };
+        if self
+            .journal
+            .stage(&attempt.run_id, &attempt.stage_id)?
+            .is_some_and(|stage| Self::is_auto_verify(&stage))
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            attempt.id.clone(),
+            check_base::stage_bases(&new.bases, &attempt.start_commits),
+        )))
+    }
+
+    /// Add the passes of `check`, which just ended, to the index (once it
+    /// is loaded; loading reads them from the journal anyway).
+    fn record_passes(&mut self, check: &Check) {
+        if !self.checks.passes.loaded {
+            return;
+        }
+        if let Some(run) = self.run_by_id(&check.run_id) {
+            let workspace = workspace_key(&run.root, &run.id);
+            self.checks.passes.add(&workspace, check);
+        }
+    }
+
     /// What each repo of a check in `root` (`repos`: rel, checkout; empty
     /// for a single repo) is compared with for `SAMBL_BASE_<REPO>`: the
     /// plan's base branch of that repo (its plan branch's, else the
     /// configured one; with neither, none: its variable stays unset). No
     /// Git here: the check's thread resolves them.
-    fn check_bases(&self, run: &Run, root: &Path, repos: &[(String, PathBuf)]) -> Vec<BaseRef> {
+    pub(crate) fn check_bases(
+        &self,
+        run: &Run,
+        root: &Path,
+        repos: &[(String, PathBuf)],
+    ) -> Vec<BaseRef> {
         let base_of = |rel: &str| {
             run.branches
                 .iter()
@@ -1505,7 +2653,7 @@ impl Daemon {
 
     /// Time limit of a check at `level` (`None` = final verification): the
     /// budget times the over-budget multiple.
-    fn check_timeout(testing: &EffectiveTesting, level: Option<TestLevel>) -> Duration {
+    pub(crate) fn check_timeout(testing: &EffectiveTesting, level: Option<TestLevel>) -> Duration {
         let minutes = match level {
             Some(level) => testing.budgets.level(level).value,
             None => testing.budgets.final_verification.value,
@@ -1566,8 +2714,10 @@ impl Daemon {
             for command in list(commands) {
                 // A command's own limits come off before anything else
                 // reads it; entries refuse a bad annotation when written.
-                let (own, command) = match split_command_limits(&command) {
-                    Ok((own, bare)) => (own, bare.to_string()),
+                let (own, declared, light, command) = match parse_command_annotation(&command) {
+                    Ok((marks, bare)) => {
+                        (marks.limits, marks.inputs, marks.light, bare.to_string())
+                    }
                     Err(error) => {
                         let note = format!("`{command}` ({error})");
                         if !planned.skipped.contains(&note) {
@@ -1598,9 +2748,23 @@ impl Daemon {
                         dir: dir.to_string_lossy().into_owned(),
                         kind: CheckStepKind::Test,
                         remote: false,
+                        unchanged_since: None,
+                        knowledge: Some(knowledge_version(entry)),
                         limits: own,
+                        inputs: check_inputs::resolve_inputs(
+                            &declared,
+                            &dir.join(check_inputs::AREAS_FILE),
+                        ),
+                        light,
                     };
-                    if !planned.commands.contains(&step) {
+                    // The first entry that lists it names its version.
+                    let same = |known: &CheckCommand| {
+                        CheckCommand {
+                            knowledge: step.knowledge.clone(),
+                            ..known.clone()
+                        } == step
+                    };
+                    if !planned.commands.iter().any(same) {
                         planned.commands.push(step);
                     }
                 }
@@ -1612,7 +2776,7 @@ impl Daemon {
     /// The final verification's commands for `run` in `mode`: every suite
     /// (the full level), plus the e2e scripts for `full-suites-e2e`, plus
     /// the real-agent checks unless the plan never runs them.
-    fn final_commands(
+    pub(crate) fn final_commands(
         &self,
         run: &Run,
         testing: &EffectiveTesting,
@@ -1649,7 +2813,7 @@ impl Daemon {
 
     /// The workspace setup commands of the repos `planned` runs in, as
     /// steps before them, for a checkout that may lack dependencies.
-    fn setup_steps(
+    pub(crate) fn setup_steps(
         &self,
         run: &Run,
         root: &Path,
@@ -1675,7 +2839,11 @@ impl Daemon {
                     dir: dir.to_string_lossy().into_owned(),
                     kind: CheckStepKind::Setup,
                     remote: false,
+                    unchanged_since: None,
+                    knowledge: None,
                     limits: CommandLimits::default(),
+                    inputs: Vec::new(),
+                    light: false,
                 })
             })
             .collect()
@@ -1709,7 +2877,8 @@ impl Daemon {
                 };
                 let (no_output, command) =
                     (testing.no_output_minutes, testing.command_limit_minutes);
-                let limits = check_host::StepLimits::from_minutes(no_output.value, command.value);
+                let limits =
+                    crate::step_watch::StepLimits::from_minutes(no_output.value, command.value);
                 let text = |limit: Option<Duration>, source: TestingSource| match limit {
                     Some(limit) => format!("{} ({})", setup::human(limit), source.as_str()),
                     None => format!("off ({})", source.as_str()),
@@ -1730,13 +2899,113 @@ impl Daemon {
                 remote: None,
                 record: None,
                 pool: Pool::Local,
+                falls_back: false,
+                refused: None,
             }
         };
+        // --where remote refused a command: the check fails at once.
+        let mut refused_command = None;
+        if let Some((index, reason)) = &placement.refused {
+            // With a host, its line below says it.
+            if placement.record.is_none() {
+                new.preamble.push_str(&format!("# {reason}\n"));
+            }
+            refused_command = new.commands.get(*index).map(|step| step.command.clone());
+            new.done.push(CheckStepResult {
+                index: *index as u32,
+                status: CheckState::Fail,
+                duration_ms: 0,
+                detail: Some(reason.clone()),
+                host: None,
+                peak_commit: None,
+            });
+            new.failed = Some(reason.clone());
+        }
         // This PC's `max_heavy_jobs` slots and a check host's `slots`: the
         // rest wait in turn, behind any check already waiting.
         let max = self.journal.global_settings()?.max_heavy_jobs;
-        let pool = placement.pool.clone();
-        let waiting_for = if new.failed.is_none()
+        // A check whose every step an earlier pass stands for runs nothing:
+        // it never waits for a slot or for memory.
+        let runs_any = new
+            .commands
+            .iter()
+            .any(|step| step.kind != CheckStepKind::Merge && step.unchanged_since.is_none());
+        // Only light commands run here (`Daemon::step_light`: marked
+        // `[sambl light]` or a small expected peak): no heavy-job slot, and
+        // only the commit floor plus their estimate to wait for (a check
+        // that mixes light and heavy commands here takes the slot as a
+        // whole); its commands on the check host keep their slot. A host
+        // known down: its remote commands run here too, so they count as
+        // commands here (not light).
+        let runs = |step: &CheckCommand| {
+            step.kind != CheckStepKind::Merge && step.unchanged_since.is_none()
+        };
+        let mut light_steps = Vec::with_capacity(new.commands.len());
+        for step in &new.commands {
+            light_steps.push(
+                if new.failed.is_none() && !placement.falls_back && runs(step) && !step.remote {
+                    self.step_light(&new.run_id, step, memory_limit)?
+                } else {
+                    None
+                },
+            );
+        }
+        let bys: Vec<Option<LightBy>> = light_steps
+            .iter()
+            .map(|light| light.map(|(by, _)| by))
+            .collect();
+        let no_slot = light_only(&new.commands, &bys);
+        let pool = if no_slot.is_some() && placement.pool == Pool::Local {
+            Pool::Light
+        } else {
+            placement.pool.clone()
+        };
+        // Its heaviest command's estimate: what its memory gate waits for
+        // (a light check: its light commands here, the rest run on the host).
+        let estimate = if no_slot.is_some() {
+            light_steps
+                .iter()
+                .flatten()
+                .map(|(_, estimate)| *estimate)
+                .max()
+                .flatten()
+        } else {
+            let commands: Vec<&str> = new
+                .commands
+                .iter()
+                .filter(|step| runs(step))
+                .map(|step| step.command.as_str())
+                .collect();
+            self.commands_estimate(
+                &new.run_id,
+                &commands,
+                new.purpose == CheckPurpose::FinalVerification,
+                memory_limit,
+            )?
+        };
+        self.checks.estimates.insert(new.id.clone(), estimate);
+        if no_slot.is_some() {
+            self.checks.light.insert(new.id.clone());
+        }
+        // A check that waits for memory here holds the reserve: nothing new
+        // passes it (`grant_slots`), light checks included.
+        let reserve = if pool.is_here() && runs_any && new.failed.is_none() {
+            self.local_reserve()?
+        } else {
+            None
+        };
+        let waiting_for = if let Some(blocked) = reserve {
+            Some(reserve_text(&blocked.id, blocked.at))
+        } else if pool == Pool::Light {
+            self.start_light_memory_hold(
+                &new.id,
+                &new.run_id,
+                new.attempt_id.as_deref(),
+                "a light check",
+                estimate,
+            )?
+        } else if new.failed.is_none()
+            && runs_any
             && !(self.checks.slot_free(&pool, max)
                 && self
                     .checks
@@ -1745,16 +3014,23 @@ impl Daemon {
                     .is_none_or(|slots| slots.waiting.is_empty()))
         {
             Some(self.slot_holder_text(&pool)?)
-        } else if new.failed.is_none() && pool == Pool::Local {
+        } else if new.failed.is_none() && runs_any && pool == Pool::Local {
             // A slot is free, but its commands would run here: not while
             // they would not fit in memory (`pump_heavy_jobs` retries).
-            self.start_memory_hold(&new.id, &new.run_id, new.attempt_id.as_deref(), "a check")?
+            self.start_memory_hold(
+                &new.id,
+                &new.run_id,
+                new.attempt_id.as_deref(),
+                "a check",
+                estimate,
+            )?
         } else {
             None
         };
         let check = Check {
             waiting_for: waiting_for.clone(),
             host_wait: None,
+            no_slot: no_slot.clone(),
             id: new.id.clone(),
             run_id: new.run_id.clone(),
             purpose: new.purpose,
@@ -1766,6 +3042,8 @@ impl Daemon {
             skipped: new.skipped.clone(),
             commit: new.commit.clone(),
             repo_commits: new.repo_commits.clone(),
+            trees: new.trees.clone(),
+            full_requested: new.full_requested,
             timeout_secs: new.timeout.as_secs(),
             memory_limit,
             log_path: log_path.to_string_lossy().into_owned(),
@@ -1778,6 +3056,7 @@ impl Daemon {
             last_lines: None,
             memory_limit_hit: None,
             checkout_changes: None,
+            not_reusable: None,
             results: Vec::new(),
             remote: placement.record.clone(),
         };
@@ -1801,7 +3080,7 @@ impl Daemon {
                         log,
                         "# command {} `{}` has its own: {}",
                         index + 1,
-                        check_host::watch::short(&step.command),
+                        crate::step_watch::short(&step.command),
                         limits.with_own(&step.limits).describe()
                     );
                 }
@@ -1822,7 +3101,9 @@ impl Daemon {
                                 .filter(|step| step.kind != CheckStepKind::Merge)
                                 .count(),
                             match &placement.remote {
+                                #[cfg(sambl_check_host)]
                                 Some(job) if job.wait => "; while it cannot be used, this check waits for it (fallback wait)".to_string(),
+                                #[cfg(sambl_check_host)]
                                 Some(job) if job.target.fallback == CheckHostFallback::Wait && job.place == CheckWhere::Auto => match new.level {
                                     Some(level) => format!(
                                         "; at level {} this check runs here if it cannot be used (fallback wait covers levels above {})",
@@ -1837,8 +3118,11 @@ impl Daemon {
                     }
                 );
             }
+            if let Some(why) = &no_slot {
+                let _ = writeln!(log, "# {why}");
+            }
             if let Some(holder) = &waiting_for {
-                if holder.starts_with(START_MEMORY_WAIT) {
+                if holder.starts_with(START_MEMORY_WAIT) || holder.starts_with(RESERVE_WAIT) {
                     let _ = writeln!(log, "# queued: {holder}");
                 } else {
                     let _ = writeln!(log, "# queued: {holder}; starts once a slot is free");
@@ -1850,11 +3134,12 @@ impl Daemon {
             check: check.clone(),
         })?];
         if let Some(failed) = new.failed {
-            let failing = new
-                .commands
-                .iter()
-                .find(|step| step.kind == CheckStepKind::Merge)
-                .map(|step| step.command.clone());
+            let failing = refused_command.or_else(|| {
+                new.commands
+                    .iter()
+                    .find(|step| step.kind == CheckStepKind::Merge)
+                    .map(|step| step.command.clone())
+            });
             let finish = CheckFinish {
                 check_id: check.id.clone(),
                 status: CheckState::Fail,
@@ -1865,6 +3150,7 @@ impl Daemon {
                 log_path: check.log_path.clone(),
                 memory_limit_hit: None,
                 checkout_changes: None,
+                not_reusable: None,
                 results: new.done,
                 remote: None,
             };
@@ -1879,6 +3165,8 @@ impl Daemon {
         let stop = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Progress::default());
         let gate = Arc::new(Gate::default());
+        let released = self.check_released(run.as_ref(), &new.bases)?;
+        let stage = self.check_stage_bases(&new)?;
         self.checks.live.insert(
             check.id.clone(),
             Live {
@@ -1912,9 +3200,22 @@ impl Daemon {
                 remote: placement.remote,
                 awake: self.checks.awake.clone(),
                 limits,
+                here: if no_slot.is_some() {
+                    Pool::Light
+                } else {
+                    Pool::Local
+                },
                 pool: pool.clone(),
                 placed: placement.record,
                 bases: new.bases,
+                level: new.level.unwrap_or(TestLevel::Full),
+                released,
+                stage,
+                trees: new.trees,
+                evidence: new.evidence,
+                recheck: new.recheck,
+                tree_scratch: self.check_tree_scratch(),
+                warm: Warm::Off(String::new()),
             },
             memory_limit,
             done: new.done,
@@ -1925,8 +3226,9 @@ impl Daemon {
                 .pool(&pool)
                 .waiting
                 .push_back(Queued::New(Box::new(waiting)));
-            self.checks.queue_changed();
         } else {
+            // A light check holds no slot, but its pool's holders count as
+            // running here (`running_any`).
             self.checks.pool(&pool).holding.push(check.id.clone());
             self.launch_check(waiting)?;
         }
@@ -1945,7 +3247,11 @@ impl Daemon {
             done,
         } = waiting;
         job.budget = self.memory_budget()?;
-        job.memory = self.memory.check_job(&job.id, memory_limit);
+        let light = self.checks.light.contains(&job.id);
+        job.memory = self.memory.check_job(&job.id, memory_limit, light);
+        job.warm = self.warm_build(&self.journal.global_settings()?);
+        // A heavy job: it gets its share of the commit above the floor.
+        self.resize_heavy_jobs();
         let name = format!("sambl-{}", job.id);
         let finished = Arc::clone(&self.checks.finished);
         let work = move || {
@@ -1960,6 +3266,7 @@ impl Daemon {
                         checkout: None,
                         remote: None,
                         memory_hit: None,
+                        not_reusable: None,
                     });
             let mut results = done;
             results.append(&mut outcome.results);
@@ -1991,6 +3298,12 @@ impl Daemon {
     fn slot_holder_text(&self, pool: &Pool) -> Result<String, DaemonError> {
         let slots = self.checks.pools.get(pool);
         let (max, slot, place) = match pool {
+            // No slot: only memory holds a light check.
+            Pool::Light => {
+                return Ok(format!(
+                    "{START_MEMORY_WAIT} (light checks take no heavy-job slot)"
+                ))
+            }
             Pool::Local => {
                 let max = self.journal.global_settings()?.max_heavy_jobs;
                 (
@@ -2129,13 +3442,16 @@ impl Daemon {
         Ok(seqs)
     }
 
-    /// Free the slots of checks that ended or gave theirs up (queueing
-    /// those again, last, in the pool they asked for), end waiting checks
+    /// Free the slots of checks that ended or switched pools (queueing
+    /// those in the pool they asked for, ahead of every check that has not
+    /// started, behind started ones queued before them), end waiting checks
     /// that were stopped (their attempt ended, a cancel) as cancelled, and
     /// start or resume waiting checks while a slot of their pool is free;
     /// the rest name the holder.
     fn pump_heavy_jobs(&mut self) -> Result<Vec<u64>, DaemonError> {
         let mut seqs = self.journal_placements()?;
+        seqs.extend(self.answer_oom_asks()?);
+        seqs.extend(self.answer_memory_asks()?);
         let yielded = std::mem::take(
             &mut *self
                 .checks
@@ -2148,8 +3464,13 @@ impl Daemon {
             for pool in self.checks.pools.values_mut() {
                 pool.holding.retain(|holder| *holder != id);
             }
-            tracing::info!(check = %id, pool = ?to, "check gave its slot up between commands");
-            self.checks.pool(&to).waiting.push_back(Queued::Paused(id));
+            tracing::info!(check = %id, pool = ?to, "check switches pools between commands");
+            let waiting = &mut self.checks.pool(&to).waiting;
+            let first_new = waiting
+                .iter()
+                .position(|queued| matches!(queued, Queued::New(_)))
+                .unwrap_or(waiting.len());
+            waiting.insert(first_new, Queued::Paused(id));
         }
         let live = &self.checks.live;
         let mut stopped = Vec::new();
@@ -2189,108 +3510,324 @@ impl Daemon {
                         checkout: None,
                         remote: None,
                         memory_hit: None,
+                        not_reusable: None,
                     },
                 });
         }
+        seqs.extend(self.start_light_checks()?);
         let max = self.journal.global_settings()?.max_heavy_jobs;
         let pools: Vec<Pool> = self.checks.pools.keys().cloned().collect();
-        // The first check of this PC's queue, held for memory with a slot free.
-        let mut memory_held: Option<String> = None;
-        for pool in &pools {
-            while self.checks.slot_free(pool, max) {
-                let Some(front) = self.checks.pool(pool).waiting.front() else {
-                    break;
-                };
-                let id = front.id().to_string();
-                if *pool == Pool::Local {
-                    if let Some(mut check) = self.journal.check(&id)? {
-                        let held = self.start_memory_hold(
-                            &id,
-                            &check.run_id,
-                            check.attempt_id.as_deref(),
-                            "a check",
-                        )?;
-                        if let Some(wait) = held {
-                            // The first numbers stay: no event per round.
-                            let shown = check
-                                .waiting_for
-                                .as_deref()
-                                .is_some_and(|shown| shown.starts_with(START_MEMORY_WAIT));
-                            if check.status == CheckState::Running && !shown {
-                                append_log(
-                                    Path::new(&check.log_path),
-                                    &format!("\n# queued: {wait}"),
-                                );
-                                check.waiting_for = Some(wait);
-                                seqs.push(self.journal.append(&Event::CheckStarted { check })?);
-                            }
-                            memory_held = Some(id);
-                            break;
-                        }
-                    }
-                }
-                let Some(queued) = self.checks.pool(pool).waiting.pop_front() else {
-                    break;
-                };
-                let Some(mut check) = self.journal.check(&id)? else {
-                    continue;
-                };
-                self.checks.pool(pool).holding.push(id.clone());
-                tracing::info!(check = %id, pool = ?pool, "check got a slot");
-                check.waiting_for = None;
-                seqs.push(self.journal.append(&Event::CheckStarted { check })?);
-                match queued {
-                    Queued::New(waiting) => {
-                        append_log(
-                            &waiting.job.log_path,
-                            match pool {
-                                Pool::Local => "# heavy-job slot free: starting",
-                                Pool::Host(_) => "# remote slot free: starting",
-                            },
-                        );
-                        self.launch_check(*waiting)?;
-                    }
-                    Queued::Paused(id) => {
-                        if let Some(live) = self.checks.live.get(&id) {
-                            live.gate.set(true);
-                        }
-                    }
-                }
-            }
+        // The light queue has no slots (`start_light_checks` above).
+        for pool in pools.iter().filter(|pool| **pool != Pool::Light) {
+            seqs.extend(self.grant_slots(pool, max)?);
         }
-        self.checks.queue_changed();
-        // Still waiting: name the holder as it is now.
-        for pool in &pools {
-            let ids: Vec<String> = self
-                .checks
-                .pools
-                .get(pool)
-                .map(|slots| {
-                    slots
-                        .waiting
-                        .iter()
-                        .map(|queued| queued.id().to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if ids.is_empty() {
+        Ok(seqs)
+    }
+
+    /// Give `pool`'s free slots to its queue (`queue_turns`): first come,
+    /// first served, a check that fits passing one that waits for memory
+    /// here until that one holds the reserve (`check_reserve_minutes`).
+    /// Every check still waiting names what it waits for: memory for
+    /// itself, a slot, or the reserve.
+    fn grant_slots(&mut self, pool: &Pool, max: u32) -> Result<Vec<u64>, DaemonError> {
+        let mut seqs = Vec::new();
+        let queue: Vec<(String, Option<bool>)> = self
+            .checks
+            .pools
+            .get(pool)
+            .map(|slots| {
+                slots
+                    .waiting
+                    .iter()
+                    .map(|queued| match queued {
+                        Queued::Lent { id, fits } => (id.clone(), Some(*fits)),
+                        queued => (queued.id().to_string(), None),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The reserve's check, kept while it is queued.
+        let blocked = self
+            .checks
+            .pools
+            .get(pool)
+            .and_then(|slots| slots.blocked.clone())
+            .filter(|blocked| queue.iter().any(|(id, _)| *id == blocked.id));
+        let reserve = self.reserve_now(blocked.as_ref())?;
+        let free = self.checks.free_slots(pool, max);
+        let always = self.reserve_after()?.is_zero();
+        let turns = queue_turns(
+            &queue,
+            free,
+            match &reserve {
+                _ if always => Reserve::Always,
+                Some(blocked) => Reserve::Of(&blocked.id),
+                None => Reserve::Off,
+            },
+            |id| {
+                // Only this PC's commands wait for memory.
+                if *pool != Pool::Local {
+                    return Ok(None);
+                }
+                let Some(check) = self.journal.check(id)? else {
+                    return Ok(None);
+                };
+                let estimate = self.checks.estimates.get(id).copied().flatten();
+                self.start_memory_hold(
+                    id,
+                    &check.run_id,
+                    check.attempt_id.as_deref(),
+                    "a check",
+                    estimate,
+                )
+            },
+        )?;
+        // The first check waiting for memory (here: its own, or lent).
+        let first = queue
+            .iter()
+            .zip(&turns)
+            .find(|(_, turn)| matches!(turn, Turn::Memory(_) | Turn::Lent))
+            .map(|((id, _), _)| id.clone());
+        let blocked = match (blocked, first) {
+            (Some(blocked), _) => Some(blocked),
+            (None, Some(id)) => Some(Blocked {
+                id,
+                since: self.checks.awake.now_ms(),
+                at: Self::now_millis(),
+            }),
+            (None, None) => None,
+        };
+        self.checks.pool(pool).blocked = blocked.clone();
+        let reserve = self.reserve_now(blocked.as_ref())?;
+        // Starts first: the reasons below name the holders as they are now.
+        let blocked_at = blocked
+            .as_ref()
+            .and_then(|blocked| queue.iter().position(|(id, _)| *id == blocked.id));
+        for (at, ((id, _), turn)) in queue.iter().zip(&turns).enumerate() {
+            if *turn != Turn::Start {
                 continue;
             }
-            let holder = self.slot_holder_text(pool)?;
-            for id in ids {
-                if memory_held.as_deref() == Some(id.as_str()) {
-                    continue;
-                }
-                let Some(mut check) = self.journal.check(&id)? else {
-                    continue;
-                };
-                if check.status == CheckState::Running
-                    && check.waiting_for.as_deref() != Some(holder.as_str())
-                {
-                    check.waiting_for = Some(holder.clone());
-                    seqs.push(self.journal.append(&Event::CheckStarted { check })?);
-                }
+            let waiting = &mut self.checks.pool(pool).waiting;
+            let Some(place) = waiting.iter().position(|queued| queued.id() == id) else {
+                continue;
+            };
+            let Some(queued) = waiting.remove(place) else {
+                continue;
+            };
+            // Backfill: it passes the check waiting for memory.
+            let passed = blocked
+                .as_ref()
+                .filter(|_| blocked_at.is_some_and(|blocked_at| blocked_at < at))
+                .map(|blocked| blocked.id.clone());
+            self.checks.pool(pool).holding.push(id.clone());
+            tracing::info!(check = %id, pool = ?pool, passed = ?passed, "check got a slot");
+            if let Some(mut check) = self.journal.check(id)? {
+                check.waiting_for = None;
+                seqs.push(self.journal.append(&Event::CheckStarted { check })?);
             }
+            match queued {
+                Queued::New(waiting) => {
+                    let line = match (pool, &passed) {
+                        (Pool::Local | Pool::Light, Some(head)) => format!(
+                            "# heavy-job slot free: starting ahead of {head}, which waits for memory (this check fits now)"
+                        ),
+                        (Pool::Local | Pool::Light, None) => {
+                            "# heavy-job slot free: starting".to_string()
+                        }
+                        (Pool::Host(_), _) => "# remote slot free: starting".to_string(),
+                    };
+                    append_log(&waiting.job.log_path, &line);
+                    self.launch_check(*waiting)?;
+                }
+                Queued::Paused(id) => {
+                    if let Some(live) = self.checks.live.get(&id) {
+                        live.gate.set(true);
+                    }
+                }
+                // Its thread asks for memory again, and runs once it fits.
+                Queued::Lent { .. } => {}
+            }
+        }
+        let holder = self.slot_holder_text(pool)?;
+        for ((id, _), turn) in queue.iter().zip(&turns) {
+            let reason = match turn {
+                Turn::Start | Turn::Lent => continue,
+                Turn::Memory(why) => match &reserve {
+                    Some(blocked) if blocked.id == *id => reserved_text(why, blocked.at),
+                    _ => why.clone(),
+                },
+                // The check waiting for memory, now behind a check that
+                // passed it: still its memory, with the reserve once held.
+                Turn::Slot if blocked.as_ref().is_some_and(|blocked| blocked.id == *id) => {
+                    let shown = self
+                        .journal
+                        .check(id)?
+                        .and_then(|check| check.waiting_for)
+                        .filter(|shown| shown.starts_with(START_MEMORY_WAIT));
+                    match shown {
+                        Some(shown) => {
+                            let why = shown
+                                .split_once("; reserved since ")
+                                .map_or(shown.as_str(), |(why, _)| why);
+                            match &reserve {
+                                Some(blocked) => reserved_text(why, blocked.at),
+                                None => why.to_string(),
+                            }
+                        }
+                        None => holder.clone(),
+                    }
+                }
+                Turn::Slot => holder.clone(),
+                Turn::Reserve => match blocked.as_ref() {
+                    Some(blocked) => reserve_text(&blocked.id, blocked.at),
+                    None => holder.clone(),
+                },
+            };
+            seqs.extend(self.show_waiting(id, &reason, true)?);
+        }
+        Ok(seqs)
+    }
+
+    /// `check_reserve_minutes`: how long a check may wait for memory while
+    /// others pass it.
+    fn reserve_after(&self) -> Result<Duration, DaemonError> {
+        let minutes = self
+            .journal
+            .global_settings()?
+            .check_reserve_minutes
+            .unwrap_or(DEFAULT_CHECK_RESERVE_MINUTES);
+        Ok(Duration::from_secs(u64::from(minutes) * 60))
+    }
+
+    /// `blocked` once it holds the reserve: it waited for memory for
+    /// `check_reserve_minutes` (awake time) or that setting is 0.
+    fn reserve_now(&self, blocked: Option<&Blocked>) -> Result<Option<Blocked>, DaemonError> {
+        let Some(blocked) = blocked else {
+            return Ok(None);
+        };
+        let after = self.reserve_after()?.as_millis() as u64;
+        let waited = self.checks.awake.now_ms().saturating_sub(blocked.since);
+        Ok((waited >= after).then(|| blocked.clone()))
+    }
+
+    /// The reserve of this PC's queue, when one holds now: no new check,
+    /// light ones included, starts until its check does.
+    fn local_reserve(&self) -> Result<Option<Blocked>, DaemonError> {
+        let blocked = self
+            .checks
+            .pools
+            .get(&Pool::Local)
+            .and_then(|slots| slots.blocked.as_ref())
+            .filter(|blocked| self.checks.is_waiting(&blocked.id));
+        self.reserve_now(blocked)
+    }
+
+    /// Show why queued check `id` waits (`Check::waiting_for`), and log a
+    /// memory or reserve wait once (`log`: its thread does not). A memory wait keeps its first numbers
+    /// (no event per round) until the reserve starts or ends.
+    fn show_waiting(&mut self, id: &str, reason: &str, log: bool) -> Result<Vec<u64>, DaemonError> {
+        let Some(mut check) = self.journal.check(id)? else {
+            return Ok(Vec::new());
+        };
+        if check.status != CheckState::Running {
+            return Ok(Vec::new());
+        }
+        let shown = check.waiting_for.as_deref().unwrap_or_default();
+        let memory = |text: &str| text.starts_with(START_MEMORY_WAIT);
+        let same = shown == reason
+            || (memory(shown)
+                && memory(reason)
+                && shown.ends_with(RESERVED) == reason.ends_with(RESERVED));
+        if same {
+            return Ok(Vec::new());
+        }
+        if log && (memory(reason) || reason.starts_with(RESERVE_WAIT)) {
+            append_log(Path::new(&check.log_path), &format!("\n# queued: {reason}"));
+        }
+        check.waiting_for = Some(reason.to_string());
+        Ok(vec![self.journal.append(&Event::CheckStarted { check })?])
+    }
+
+    /// Start each queued light check (`Pool::Light`) whose memory is free
+    /// (`start_light_memory_hold`): it takes no heavy-job slot, so it
+    /// neither waits for one nor holds one, and each starts on its own
+    /// memory, not in turn. One still short shows why in its `waiting_for`
+    /// and log (first numbers kept). A started one back from the check
+    /// host carries on at once: its thread asks for its next command's
+    /// memory (`answer_memory_asks`), as a started check, so a reserve does
+    /// not hold it.
+    fn start_light_checks(&mut self) -> Result<Vec<u64>, DaemonError> {
+        let mut seqs = Vec::new();
+        let queued: Vec<(String, bool)> = self
+            .checks
+            .pools
+            .get(&Pool::Light)
+            .map(|slots| {
+                slots
+                    .waiting
+                    .iter()
+                    .map(|queued| (queued.id().to_string(), matches!(queued, Queued::New(_))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, new) in &queued {
+            if *new {
+                continue;
+            }
+            let waiting = &mut self.checks.pool(&Pool::Light).waiting;
+            if let Some(at) = waiting.iter().position(|queued| queued.id() == id) {
+                waiting.remove(at);
+            }
+            self.checks.pool(&Pool::Light).holding.push(id.clone());
+            if let Some(live) = self.checks.live.get(id) {
+                live.gate.set(true);
+            }
+        }
+        let ids: Vec<String> = queued
+            .into_iter()
+            .filter(|(_, new)| *new)
+            .map(|(id, _)| id)
+            .collect();
+        // A reserve holds: light checks do not pass it either.
+        if let Some(blocked) = self.local_reserve()? {
+            let reason = reserve_text(&blocked.id, blocked.at);
+            for id in ids {
+                seqs.extend(self.show_waiting(&id, &reason, true)?);
+            }
+            return Ok(seqs);
+        }
+        for id in ids {
+            let Some(mut check) = self.journal.check(&id)? else {
+                continue;
+            };
+            let estimate = self.checks.estimates.get(&id).copied().flatten();
+            let held = self.start_light_memory_hold(
+                &id,
+                &check.run_id,
+                check.attempt_id.as_deref(),
+                "a light check",
+                estimate,
+            )?;
+            if let Some(wait) = held {
+                seqs.extend(self.show_waiting(&id, &wait, true)?);
+                continue;
+            }
+            let waiting = &mut self.checks.pool(&Pool::Light).waiting;
+            let Some(at) = waiting.iter().position(|queued| queued.id() == id) else {
+                continue;
+            };
+            let Some(Queued::New(waiting)) = waiting.remove(at) else {
+                continue;
+            };
+            self.checks.pool(&Pool::Light).holding.push(id.clone());
+            tracing::info!(check = %id, "light check starts without a heavy-job slot");
+            check.waiting_for = None;
+            seqs.push(self.journal.append(&Event::CheckStarted { check })?);
+            append_log(
+                &waiting.job.log_path,
+                "# memory free: starting (light commands only, no heavy-job slot)",
+            );
+            self.launch_check(*waiting)?;
         }
         Ok(seqs)
     }
@@ -2309,13 +3846,48 @@ impl Daemon {
             remote: None,
             record: None,
             pool: Pool::Local,
+            falls_back: false,
+            refused: None,
         };
         let Some(run) = run else {
-            return here;
+            return no_host(new, here, place, "the check has no plan, so no check host");
         };
+        self.place_on_host(run, purpose, place, new, here)
+    }
+
+    /// `place_check` without a check host: the public build has none
+    /// (a private-build part, build.rs).
+    #[cfg(not(sambl_check_host))]
+    fn place_on_host(
+        &mut self,
+        _run: &Run,
+        _purpose: CheckPurpose,
+        place: CheckWhere,
+        new: &mut NewCheck,
+        here: Placement,
+    ) -> Placement {
+        no_host(new, here, place, "this build of Sambl has no check host")
+    }
+
+    /// `place_check` with a plan: the workspace's check host, if any.
+    #[cfg(sambl_check_host)]
+    fn place_on_host(
+        &mut self,
+        run: &Run,
+        purpose: CheckPurpose,
+        place: CheckWhere,
+        new: &mut NewCheck,
+        here: Placement,
+    ) -> Placement {
+        let strict = place == CheckWhere::Remote;
         let settings = self.workspace_settings_of(run);
         let Some(target) = self.check_host_target(&settings) else {
-            return here;
+            return no_host(
+                new,
+                here,
+                place,
+                "this workspace uses no check host (sambl workspace check-host show)",
+            );
         };
         // The workspace's own parts: commands that stay here, setup
         // commands for the box.
@@ -2356,6 +3928,7 @@ impl Daemon {
         let mut remote_repos: Vec<String> = Vec::new();
         for step in &mut new.commands {
             if step.kind == CheckStepKind::Test
+                && step.unchanged_since.is_none()
                 && !check_host::runs_locally(&own.local_commands, &step.command)
                 && job.rel_dir(&step.dir).is_some()
             {
@@ -2365,8 +3938,53 @@ impl Daemon {
                 }
             }
         }
+        // --where remote: a setup step goes to the host with the check,
+        // even when its repo has no command there.
+        if strict {
+            for step in &new.commands {
+                if step.kind == CheckStepKind::Setup
+                    && step.unchanged_since.is_none()
+                    && job.rel_dir(&step.dir).is_some()
+                    && !remote_repos.contains(&step.repo)
+                {
+                    remote_repos.push(step.repo.clone());
+                }
+            }
+        }
+        // --where remote: a command that would run here is refused, and
+        // the check fails before running anything.
+        let refuse = |new: &NewCheck, job: &check_host::RemoteJob| {
+            let index = new.commands.iter().position(|step| {
+                step.kind != CheckStepKind::Merge && step.unchanged_since.is_none() && !step.remote
+            })?;
+            let step = &new.commands[index];
+            let why = match check_host::local_pattern(&own.local_commands, &step.command) {
+                Some(pattern) => format!(
+                    "it is on the workspace's local-only list (pattern `{pattern}`, sambl workspace check-host show): run it without --where remote, or take it off that list"
+                ),
+                None if job.rel_dir(&step.dir).is_none() => format!(
+                    "it runs in {}, outside the checkout the check host syncs",
+                    step.dir
+                ),
+                None => "it would run on this PC".to_string(),
+            };
+            let (index, reason) = refusal(new, index, &why);
+            Some(Placement {
+                record: Some(CheckRemote {
+                    host: job.target.destination.clone(),
+                    fallback: Some(reason.clone()),
+                }),
+                refused: Some((index, reason)),
+                remote: None,
+                pool: Pool::Local,
+                falls_back: false,
+            })
+        };
         if remote_repos.is_empty() {
-            return here;
+            return match refuse(new, &job) {
+                Some(refused) if strict => refused,
+                _ => here,
+            };
         }
         // Dependencies on the host: its setup command for the repo, else
         // the workspace's. A setup step the check has anyway goes there
@@ -2391,6 +4009,8 @@ impl Daemon {
                 .iter_mut()
                 .find(|step| step.kind == CheckStepKind::Setup && step.repo == *repo)
             {
+                // Its repo has commands that run: so does its setup.
+                step.unchanged_since = None;
                 job.local_setup
                     .insert(repo.clone(), Some(step.command.clone()));
                 if let Some(command) = host_setup(repo) {
@@ -2412,7 +4032,11 @@ impl Daemon {
                 dir: dir.to_string_lossy().into_owned(),
                 kind: CheckStepKind::Setup,
                 remote: true,
+                unchanged_since: None,
+                knowledge: None,
                 limits: CommandLimits::default(),
+                inputs: Vec::new(),
+                light: false,
             });
         }
         if !added.is_empty() {
@@ -2422,6 +4046,11 @@ impl Daemon {
                 .position(|step| step.kind != CheckStepKind::Merge)
                 .unwrap_or(new.commands.len());
             new.commands.splice(at..at, added);
+        }
+        if strict {
+            if let Some(refused) = refuse(new, &job) {
+                return refused;
+            }
         }
         let host_pool = Pool::Host(job.target.host_id.clone());
         {
@@ -2450,7 +4079,7 @@ impl Daemon {
         let first_remote = new
             .commands
             .iter()
-            .find(|step| step.kind != CheckStepKind::Merge)
+            .find(|step| step.kind != CheckStepKind::Merge && step.unchanged_since.is_none())
             .is_some_and(|step| step.remote);
         let pool = if first_remote && (known.is_none() || place == CheckWhere::Remote || job.wait) {
             host_pool
@@ -2468,8 +4097,10 @@ impl Daemon {
                 host: job.target.destination.clone(),
                 fallback: None,
             }),
+            falls_back: known.is_some() && place != CheckWhere::Remote && !job.wait,
             remote: Some(job),
             pool,
+            refused: None,
         }
     }
 
@@ -2488,6 +4119,252 @@ impl Daemon {
                 None => return Ok(seqs),
             }
         }
+    }
+
+    /// Tell the checks whose command just failed here whether the
+    /// machine's memory was the cause ([`crate::memory::env_oom`]): a hit
+    /// of the check's jobs read while the free commit was under the heavy
+    /// floor, or at a limit lowered below its cap. Such a check waits for
+    /// memory and runs the command again, held until the free commit
+    /// covered the heavy floor plus more than the limit it was refused at
+    /// for the retry's settle time (`hold_memory_retry`); its hit is used
+    /// up. Refused again (or out of retries), it fails for the
+    /// environment, with the numbers ([`crate::memory::env_failure`]).
+    fn answer_oom_asks(&mut self) -> Result<Vec<u64>, DaemonError> {
+        use crate::memory::OomAnswer;
+        let asks = std::mem::take(
+            &mut *self
+                .checks
+                .turns
+                .oom_asks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        if asks.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The hits the watch read meanwhile.
+        let seqs = self.report_memory_limits()?;
+        let floors = self.current_floors()?;
+        for (id, retries, step_retried) in asks {
+            let hit = self.memory.check_hit(&id);
+            let machine = crate::memory::env_oom(
+                hit.as_ref().map(|(hit, _, _)| hit),
+                hit.as_ref().map_or(0, |(_, cap, _)| *cap),
+                hit.as_ref().and_then(|(_, _, free)| *free),
+                &floors,
+            );
+            let answer = match &hit {
+                Some((hit, _, free)) if machine => {
+                    if step_retried || retries >= crate::memory::MAX_OOM_RETRIES {
+                        let why = crate::memory::env_failure(
+                            hit,
+                            *free,
+                            &floors,
+                            if step_retried { 2 } else { 1 },
+                        );
+                        tracing::warn!(
+                            check = %id,
+                            image = %hit.image,
+                            limit = hit.limit,
+                            free_at_hit = ?free,
+                            retries,
+                            memory = %self.memory.state(),
+                            "a check command ran out of memory near the commit floor again: failed for the environment"
+                        );
+                        OomAnswer::Environment(why)
+                    } else {
+                        let at_least = crate::memory::retry_estimate(hit.limit);
+                        tracing::warn!(
+                            check = %id,
+                            image = %hit.image,
+                            limit = hit.limit,
+                            free_at_hit = ?free,
+                            retries,
+                            at_least,
+                            memory = %self.memory.state(),
+                            "a check command ran out of memory near the commit floor: it waits for memory and runs again"
+                        );
+                        if let Some(check) = self.journal.check(&id)? {
+                            let reason = format!(
+                                "{}, held before retry {} of a command refused memory at {}",
+                                crate::memory::START_MEMORY_WAIT,
+                                retries + 1,
+                                crate::memory::size(hit.limit)
+                            );
+                            self.hold_memory_retry(&id, &check.run_id, retries + 1, &reason);
+                        }
+                        OomAnswer::Retry { at_least }
+                    }
+                }
+                _ => OomAnswer::Code,
+            };
+            if machine {
+                self.memory.clear_check_hit(&id);
+            }
+            self.checks
+                .turns
+                .oom_answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id, answer);
+        }
+        Ok(seqs)
+    }
+
+    /// Tell the checks about to run a command here whether it fits now
+    /// (`start_memory_hold` with that command's estimate, or what a retry
+    /// needs when more): `None`, or why it waits. The first wait shows in
+    /// the check's `waiting_for` (its first numbers kept), cleared once it
+    /// runs.
+    fn answer_memory_asks(&mut self) -> Result<Vec<u64>, DaemonError> {
+        let asks = std::mem::take(
+            &mut *self
+                .checks
+                .turns
+                .memory_asks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let mut seqs = Vec::new();
+        for (id, index, at_least) in asks {
+            let Some(mut check) = self.journal.check(&id)? else {
+                continue;
+            };
+            // A light command (`[sambl light]` or a small expected peak)
+            // waits only for the commit floor plus its estimate, whatever
+            // else the check runs.
+            let light = match check.commands.get(index) {
+                Some(step) => self
+                    .step_light(&check.run_id, step, check.memory_limit)?
+                    .map(|(_, estimate)| estimate),
+                None => None,
+            };
+            let estimate = match (light, check.commands.get(index)) {
+                (Some(estimate), _) => estimate,
+                (None, Some(step)) => self.command_estimate(
+                    &check.run_id,
+                    &step.command,
+                    check.purpose == CheckPurpose::FinalVerification,
+                    check.memory_limit,
+                )?,
+                (None, None) => None,
+            };
+            // A retry needs more than the limit it was refused at, even
+            // with the estimate setting at 0.
+            let estimate = match (estimate, at_least) {
+                (estimate, 0) => estimate,
+                (estimate, at_least) => Some(estimate.unwrap_or(0).max(at_least)),
+            };
+            let wait = if light.is_some() {
+                self.start_light_memory_hold(
+                    &id,
+                    &check.run_id,
+                    check.attempt_id.as_deref(),
+                    "a light check command",
+                    estimate,
+                )?
+            } else {
+                self.start_memory_hold(
+                    &id,
+                    &check.run_id,
+                    check.attempt_id.as_deref(),
+                    "a check command",
+                    estimate,
+                )?
+            };
+            let wait = self.lend_slot(&id, wait)?;
+            if wait.is_none() {
+                // Its job keeps its cap for a light command (never the
+                // share left at the heavy floor), a heavy share otherwise.
+                // A light check's remote command run here after a fallback
+                // is heavy.
+                let light = light.is_some()
+                    || (self.checks.light.contains(&id)
+                        && check.commands.get(index).is_some_and(|step| !step.remote));
+                self.memory.set_check_light(&id, light);
+                self.resize_heavy_jobs();
+            }
+            let shown = check
+                .waiting_for
+                .as_deref()
+                .is_some_and(|shown| shown.starts_with(START_MEMORY_WAIT));
+            match &wait {
+                // Its first numbers kept; the reserve's check says so.
+                Some(wait) if wait.starts_with(START_MEMORY_WAIT) => {
+                    let wait = match self.local_reserve()? {
+                        Some(blocked) if blocked.id == id => reserved_text(wait, blocked.at),
+                        _ => wait.clone(),
+                    };
+                    seqs.extend(self.show_waiting(&id, &wait, false)?);
+                }
+                // A lent check waiting for a slot: `grant_slots` shows it.
+                Some(_) => {}
+                None if shown && check.status == CheckState::Running => {
+                    check.waiting_for = None;
+                    seqs.push(self.journal.append(&Event::CheckStarted { check })?);
+                }
+                None => {}
+            }
+            self.checks
+                .turns
+                .memory_answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(id, wait);
+        }
+        Ok(seqs)
+    }
+
+    /// Lend or take back check `id`'s slot of this PC around the memory
+    /// wait of its next command (`wait`, the answer so far). Waiting, a
+    /// holder lends its slot (`Queued::Lent`, first in the queue): a check
+    /// that fits may run in it meanwhile (`grant_slots`). A lent check whose
+    /// memory fits waits for a slot again (the answer says so), which
+    /// `grant_slots` hands it ahead of every check that has not started.
+    fn lend_slot(&mut self, id: &str, wait: Option<String>) -> Result<Option<String>, DaemonError> {
+        let local = self.checks.pool(&Pool::Local);
+        let lent = local.waiting.iter_mut().find_map(|queued| match queued {
+            Queued::Lent { id: lent, fits } if lent.as_str() == id => Some(fits),
+            _ => None,
+        });
+        if let Some(fits) = lent {
+            *fits = wait.is_none();
+            if wait.is_some() {
+                return Ok(wait);
+            }
+            return Ok(Some(format!(
+                "waiting: a heavy-job slot (its memory fits): {}",
+                self.slot_holder_text(&Pool::Local)?
+            )));
+        }
+        let Some(wait) = wait else {
+            return Ok(None);
+        };
+        let Some(at) = local.holding.iter().position(|holder| holder == id) else {
+            return Ok(Some(wait));
+        };
+        local.holding.remove(at);
+        let first = local
+            .waiting
+            .iter()
+            .position(|queued| !matches!(queued, Queued::Lent { .. }))
+            .unwrap_or(local.waiting.len());
+        local.waiting.insert(
+            first,
+            Queued::Lent {
+                id: id.to_string(),
+                fits: false,
+            },
+        );
+        tracing::info!(check = %id, "check lends its heavy-job slot while its next command waits for memory");
+        if let Some(check) = self.journal.check(id)? {
+            append_log(
+                Path::new(&check.log_path),
+                "\n# its next command waits for memory: it lends its heavy-job slot meanwhile (a check that fits now may run in it) and gets the next slot once its own memory fits",
+            );
+        }
+        Ok(Some(wait))
     }
 
     /// Record the checks whose threads ended; `None` when none had.
@@ -2511,22 +4388,44 @@ impl Daemon {
                 pool.holding.retain(|holder| *holder != id);
             }
             let hit = self.memory.forget_check(&id);
+            self.checks.estimates.remove(&id);
+            self.checks.light.remove(&id);
+            self.forget_memory_hold(&id);
+            // Its share goes to the heavy jobs still running.
+            self.resize_heavy_jobs();
             let Some(check) = self.journal.check(&id)? else {
                 continue;
             };
+            // What each command committed: its next estimate.
+            for result in &outcome.results {
+                if let (Some(peak), Some(step)) = (
+                    result.peak_commit,
+                    check.commands.get(result.index as usize),
+                ) {
+                    self.record_command_peak(&check.run_id, &step.command, peak);
+                }
+            }
             if check.status.finished() {
                 continue;
             }
-            let memory_limit_hit = outcome.memory_hit.clone().or(hit.map(|hit| {
+            let memory_limit_hit = outcome.memory_hit.clone().or(hit.map(|(hit, cap)| {
                 let image = if hit.image.is_empty() {
                     "a process".to_string()
                 } else {
                     format!("`{}`", hit.image)
                 };
+                // Below its own cap: lowered to keep the commit floor free.
+                let which = if cap == 0 || hit.limit < cap {
+                    format!(
+                        "the check's {} memory limit, lowered because the machine was near its commit floor,",
+                        crate::memory::size(hit.limit)
+                    )
+                } else {
+                    format!("the check's {} memory cap", crate::memory::size(hit.limit))
+                };
                 format!(
-                    "{image} (pid {}) hit the check's {} memory cap (peak commit {}); Windows refused the allocation, so that command probably failed with an out-of-memory error",
+                    "{image} (pid {}) hit {which} (peak commit {}); Windows refused the allocation, so that command probably failed with an out-of-memory error",
                     hit.pid,
-                    crate::memory::size(hit.limit),
                     crate::memory::size(hit.peak_commit)
                 )
             }));
@@ -2544,6 +4443,7 @@ impl Daemon {
                 log_path: check.log_path.clone(),
                 memory_limit_hit,
                 checkout_changes: outcome.checkout,
+                not_reusable: outcome.not_reusable,
                 results: outcome.results,
                 remote: outcome.remote,
             };
@@ -2553,6 +4453,7 @@ impl Daemon {
             })?);
             let mut done = check;
             done.finish(&finish);
+            self.record_passes(&done);
             seqs.extend(self.after_check(&done)?);
         }
         Ok(Some(seqs))
@@ -2616,12 +4517,43 @@ impl Daemon {
     pub(crate) fn interrupt_checks(&mut self) -> Result<(), DaemonError> {
         let now = Self::now_millis();
         let mut on_hosts = Vec::new();
+        // The commands' last peaks, for their estimates (`memory`).
+        let workspaces: HashMap<RunId, String> = self
+            .journal
+            .runs()?
+            .into_iter()
+            .map(|run| (run.id.clone(), workspace_key(&run.root, &run.id)))
+            .collect();
         for check in self.journal.checks()? {
+            if let Some(workspace) = workspaces.get(&check.run_id) {
+                for result in &check.results {
+                    if let (Some(peak), Some(step)) = (
+                        result.peak_commit,
+                        check.commands.get(result.index as usize),
+                    ) {
+                        self.memory.record_peak(workspace, &step.command, peak);
+                    }
+                }
+            }
             if check.status != CheckState::Running {
                 continue;
             }
             if check.commands.iter().any(|step| step.remote) {
                 on_hosts.push(check.run_id.clone());
+            }
+            // Why it ends here, in its log and its last lines: else the log
+            // stops mid-command (check-394486, -394540 and -394674 at one
+            // restart).
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&check.log_path)
+            {
+                let _ = writeln!(
+                    file,
+                    "\n# interrupted: the daemon running this check stopped (a restart, a crash or this PC shutting down); the new one started at {}. Its commands stopped with it, on the check host too. Run it again: sambl check rerun --check {}",
+                    crate::restart_notice::clock_time(now),
+                    check.id
+                );
             }
             let finish = CheckFinish {
                 check_id: check.id.clone(),
@@ -2634,6 +4566,7 @@ impl Daemon {
                 log_path: check.log_path.clone(),
                 memory_limit_hit: None,
                 checkout_changes: None,
+                not_reusable: None,
                 results: Vec::new(),
                 remote: None,
             };
@@ -2688,7 +4621,7 @@ impl Daemon {
 
     /// A message from the daemon, delivered like any other.
     #[allow(clippy::too_many_arguments)]
-    fn check_message(
+    pub(crate) fn check_message(
         &mut self,
         run_id: &RunId,
         to: String,
@@ -2740,8 +4673,11 @@ impl Daemon {
         timeout_secs: Option<u64>,
         place: CheckWhere,
         limits: CommandLimits,
+        no_reuse: bool,
     ) -> Result<(String, bool, Vec<u64>), DaemonError> {
         let reject = DaemonError::Rejected;
+        // Hashed outside the lock for this request, if it came that way.
+        let staged = self.checks.staged_trees.take();
         if !limits.is_unset() && given.iter().all(|command| command.trim().is_empty()) {
             return Err(reject(
                 "--no-output-minutes and --command-limit-minutes apply to --commands; give a test-commands entry's command its own with a leading [sambl no-output=<minutes> command-limit=<minutes>]".into(),
@@ -2761,19 +4697,9 @@ impl Daemon {
                 .map(|level| level.level)
                 .unwrap_or_else(|| AttemptTestLevel::of(&stage, &testing).level)
         });
-        let (root, repos): (PathBuf, Vec<(String, PathBuf)>) = match &attempt.worktree {
-            Some(checkout) => (
-                PathBuf::from(&checkout.path),
-                checkout
-                    .repos
-                    .iter()
-                    .map(|repo| (repo.repo.clone(), PathBuf::from(&repo.path)))
-                    .collect(),
-            ),
-            None => (PathBuf::from(self.cwd_for_run(run_id)), Vec::new()),
-        };
+        let (root, repos) = self.attempt_check_checkout(run_id, &attempt);
         let mut skipped = Vec::new();
-        let commands: Vec<CheckCommand> = if !given.is_empty() {
+        let mut commands: Vec<CheckCommand> = if !given.is_empty() {
             let given: Vec<String> = given
                 .iter()
                 .map(|command| command.trim().to_string())
@@ -2796,11 +4722,14 @@ impl Daemon {
                 )));
             }
             // A command's own `[sambl ...]` limits beat the flags'.
-            let given: Vec<(CommandLimits, String)> = given
+            let given: Vec<(CommandAnnotation, String)> = given
                 .iter()
                 .map(|command| {
-                    split_command_limits(command)
-                        .map(|(own, bare)| (own.or(limits), bare.to_string()))
+                    parse_command_annotation(command)
+                        .map(|(marks, bare)| {
+                            let limits = marks.limits.or(limits);
+                            (CommandAnnotation { limits, ..marks }, bare.to_string())
+                        })
                         .map_err(|error| reject(format!("`{command}`: {error}")))
                 })
                 .collect::<Result<_, _>>()?;
@@ -2812,15 +4741,34 @@ impl Daemon {
                     "`{command}` still has the placeholder {name}; fill it in"
                 )));
             }
+            let entries = self.test_command_sets(&run, None)?;
             given
                 .into_iter()
-                .map(|(own, command)| CheckCommand {
-                    repo: String::new(),
-                    command,
-                    dir: root.to_string_lossy().into_owned(),
-                    kind: CheckStepKind::Test,
-                    remote: false,
-                    limits: own,
+                .map(|(own, command)| {
+                    let listing = knowledge_listing(&entries, &command);
+                    // Its own inputs, else those of the entry that lists it;
+                    // light when either marks it.
+                    let declared = match (&listing, own.inputs.is_empty()) {
+                        (Some((_, listed)), true) => listed.inputs.clone(),
+                        _ => own.inputs,
+                    };
+                    let light =
+                        own.light || listing.as_ref().is_some_and(|(_, listed)| listed.light);
+                    CheckCommand {
+                        repo: String::new(),
+                        knowledge: listing.map(|(version, _)| version),
+                        command,
+                        dir: root.to_string_lossy().into_owned(),
+                        kind: CheckStepKind::Test,
+                        remote: false,
+                        unchanged_since: None,
+                        limits: own.limits,
+                        inputs: check_inputs::resolve_inputs(
+                            &declared,
+                            &root.join(check_inputs::AREAS_FILE),
+                        ),
+                        light,
+                    }
                 })
                 .collect()
         } else if final_verification {
@@ -2884,6 +4832,55 @@ impl Daemon {
                 other.id, other.id, other.id
             )));
         }
+        // Commands an earlier pass at these trees stands for are not run.
+        let dirs = Self::check_tree_dirs(&run, &root, &repos);
+        let mut now_repos = match staged {
+            Some(staged) if staged.attempt_id == attempt_id && staged.dirs == dirs => staged.repos,
+            _ => work_trees(
+                &dirs,
+                &format!("start-{attempt_id}"),
+                &self.check_tree_scratch(),
+            ),
+        };
+        // Commands that declare inputs key on their ids (listed outside the
+        // lock when it came that way; a no-op then).
+        if check_inputs::wanted(&commands) {
+            check_inputs::list_repos(&mut now_repos, &dirs);
+        }
+        check_inputs::fill_inputs(&mut commands, &now_repos);
+        let full = if no_reuse {
+            Some("sambl check run --no-reuse".to_string())
+        } else if final_verification
+            && testing.final_verification_scope.value == FinalVerificationScope::Full
+        {
+            Some(format!(
+                "incremental verification is off (final_verification_scope full, {})",
+                testing.final_verification_scope.source.as_str()
+            ))
+        } else {
+            None
+        };
+        self.load_pass_index()?;
+        let workspace = workspace_key(&run.root, &run.id);
+        let releases = self.release_evidence(&workspace)?;
+        let decided = verify_reuse::decide(
+            &mut commands,
+            &now_repos,
+            &verify_reuse::Reuse {
+                index: &self.checks.passes,
+                workspace: &workspace,
+                level: if final_verification {
+                    TestLevel::Full
+                } else {
+                    level
+                },
+                now: Self::now_millis(),
+                full: full.as_deref(),
+                verify: None,
+                releases: &releases,
+            },
+        );
+        let preamble = reuse_preamble(&decided.trees, &commands);
         let budget = Self::check_timeout(&testing, (!final_verification).then_some(level));
         let timeout = match timeout_secs {
             Some(0) => return Err(reject("the time limit must be at least 1 second".into())),
@@ -2906,16 +4903,20 @@ impl Daemon {
             skipped,
             commit,
             repo_commits,
+            trees: decided.trees,
+            full_requested: false,
             timeout,
             started_by: agent_id.0.clone(),
             done: Vec::new(),
-            preamble: String::new(),
+            preamble,
             failed: None,
             cleanup: Vec::new(),
             place,
             root,
             repos,
             bases,
+            evidence: decided.evidence,
+            recheck: dirs,
         })?;
         // A worker that runs checks is working.
         let mut seqs = seqs;
@@ -2924,15 +4925,18 @@ impl Daemon {
     }
 
     /// The intake check of a cloud attempt whose result was merged into
-    /// `plan` (ADR-009 section 2): the workspace's test commands at the
+    /// `plans` (ADR-009 section 2): the workspace's test commands at the
     /// stage's testing level, in the plan checkout, started by the daemon
     /// as a check of the attempt (same slot, memory cap and log as a
     /// worker's `sambl check run`). Commands with placeholders only a
-    /// worker fills in are skipped; none left starts nothing.
+    /// worker fills in are skipped; none left starts nothing. A multi-repo
+    /// attempt's (amendment A6) is one check over its repos' plan
+    /// checkouts, rooted where the plan's checkouts are, as for a local
+    /// multi-repo attempt.
     pub(crate) fn start_cloud_intake_check(
         &mut self,
         attempt: &StageAttempt,
-        plan: &PlanRepoBranch,
+        plans: &[PlanRepoBranch],
     ) -> Result<IntakeCheck, DaemonError> {
         let run = self
             .run_by_id(&attempt.run_id)
@@ -2944,11 +4948,19 @@ impl Daemon {
             .as_ref()
             .map(|level| level.level)
             .unwrap_or_else(|| AttemptTestLevel::of(&stage, &testing).level);
-        let root = PathBuf::from(&plan.worktree);
-        let repos: Vec<(String, PathBuf)> = if plan.repo.is_empty() {
-            Vec::new()
-        } else {
-            vec![(plan.repo.clone(), root.clone())]
+        // One repo of a multi-repo workspace is rooted at the plan root too,
+        // with the repo a folder below it, as a worker's checkout: a check
+        // host mirrors it at that folder and runs its commands there, not
+        // in the remote checkout's root.
+        let (root, repos): (PathBuf, Vec<(String, PathBuf)>) = match plans {
+            [plan] if plan.repo.is_empty() => (PathBuf::from(&plan.worktree), Vec::new()),
+            _ => (
+                self.plan_worktree_path(&attempt.run_id),
+                plans
+                    .iter()
+                    .map(|plan| (plan.repo.clone(), PathBuf::from(&plan.worktree)))
+                    .collect(),
+            ),
         };
         let stage_repos = (run.workspace_repos.is_some() && !stage.repos.is_empty())
             .then_some(stage.repos.as_slice());
@@ -2979,6 +4991,8 @@ impl Daemon {
             skipped: planned.skipped.clone(),
             commit,
             repo_commits,
+            trees: Vec::new(),
+            full_requested: false,
             timeout: Self::check_timeout(&testing, Some(level)),
             started_by: "daemon".into(),
             done: Vec::new(),
@@ -2989,6 +5003,8 @@ impl Daemon {
             root,
             repos,
             bases,
+            evidence: HashMap::new(),
+            recheck: Vec::new(),
         })?;
         Ok(IntakeCheck {
             check_id: Some(id),
@@ -3150,6 +5166,7 @@ impl Daemon {
                     log_path: check.log_path.clone(),
                     memory_limit_hit: None,
                     checkout_changes: None,
+                    not_reusable: None,
                     results: Vec::new(),
                     remote: None,
                 };
@@ -3176,20 +5193,27 @@ impl Daemon {
     /// The Verify plan stage's spec.
     fn verify_stage_spec(testing: &EffectiveTesting) -> String {
         format!(
-            "Sambl runs this stage itself, with no agent: it merges the base branch into the plan branch in the plan worktree, then runs the workspace's test commands for the plan's final verification ({}) one after another, each in a memory-capped job, within {} minutes (the final verification budget times the over-budget multiple). When every check passes, the stage is done. When the merge conflicts or a check fails, Sambl starts an agent with the failing check and its log. Remove this stage to skip the final verification of this plan; it is not added again.",
+            "Sambl runs this stage itself, with no agent: it merges the base branch into the plan branch in the plan worktree, then runs the workspace's test commands for the plan's final verification ({}) one after another, each in a memory-capped job, within {} minutes (the final verification budget times the over-budget multiple). When it runs again after a pass, a repo whose tree is the one that pass tested keeps it: its commands are not run again (incremental; `sambl plan testing --run <id> --final-verification-scope full` turns that off, `sambl check rerun --check <id> --full` runs one verification in full). When every check passes, the stage is done. When the merge conflicts or a check fails, Sambl starts an agent with the failing check and its log. Only the user skips it: `sambl plan remove --run <id> --stage <this stage> --reason '<why>'` records the skip on the plan and its landing, and it is not added again; removed without a recorded skip, it is added again and Land waits for it.",
             testing.final_verification_mode.value.as_str(),
             u64::from(testing.budgets.final_verification.value)
                 * u64::from(testing.over_budget_multiple.value),
         )
     }
 
-    /// Add the Verify plan stage at the end of `run_id` when its final
-    /// verification runs before landing, its workspace has test commands for
-    /// it, it has unfinished stages, and none was ever added (a removed one
-    /// stays removed).
-    pub(crate) fn ensure_verify_stage(&mut self, run: &Run) -> Result<Vec<u64>, DaemonError> {
+    /// The testing of `run` when Sambl's Verify plan stage is due: its final
+    /// verification runs before landing, its workspace has test commands
+    /// for it in the plan's repos, it has none, no removal of one recorded
+    /// the user's skip (`StageRemoved::verify_skip`; a Verify removed
+    /// without one is added again), and it has unfinished stages, or
+    /// (`finished_too`, at Land) all its stages are done but its branches
+    /// never landed.
+    pub(crate) fn verify_stage_due(
+        &self,
+        run: &Run,
+        finished_too: bool,
+    ) -> Result<Option<EffectiveTesting>, DaemonError> {
         if run.is_session() || run.archived || run.pipeline.stages.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let stages = self.journal.stages_of_run(&run.id)?;
         let pipeline: Vec<&Stage> = run
@@ -3198,24 +5222,73 @@ impl Daemon {
             .iter()
             .filter_map(|id| stages.iter().find(|stage| stage.id == *id))
             .collect();
-        if pipeline.iter().any(|stage| Self::is_auto_verify(stage))
-            || !pipeline
-                .iter()
-                .any(|stage| !matches!(stage.status, StageStatus::Done | StageStatus::Skipped))
-        {
-            return Ok(Vec::new());
+        if pipeline.iter().any(|stage| Self::is_auto_verify(stage)) {
+            return Ok(None);
+        }
+        let unfinished = pipeline
+            .iter()
+            .any(|stage| !matches!(stage.status, StageStatus::Done | StageStatus::Skipped));
+        let unlanded =
+            !run.branches.is_empty() && run.branches.iter().all(|branch| branch.landed.is_none());
+        if !(unfinished || finished_too && unlanded) {
+            return Ok(None);
         }
         let testing = self.effective_testing_of(run)?;
         if testing.final_verification_mode.value == FinalVerificationMode::None
             || testing.final_verification_when.value != FinalVerificationWhen::BeforeLanding
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let root = PathBuf::from(&run.root);
-        let planned = self.final_commands(run, &testing, &root, &[])?;
-        if planned.commands.is_empty() || self.journal.auto_stage_added(&run.id)? {
-            return Ok(Vec::new());
+        // The plan's repos, as its checks will run them: test commands
+        // scoped to a repo need its checkout. Before a multi-repo plan has
+        // a branch only unscoped commands count; the next dispatch looks
+        // again.
+        let (root, repos) = self.verify_places(run);
+        let planned = self.final_commands(run, &testing, &root, &repos)?;
+        if planned.commands.is_empty() || self.journal.verify_skip_recorded(&run.id)?.is_some() {
+            return Ok(None);
         }
+        Ok(Some(testing))
+    }
+
+    /// The hint an agent or role gets when it adds a Verify stage of its
+    /// own (`plan add --kind verify`, or a plan edit to that kind) on a plan
+    /// whose Verify plan stage exists or is due: the add goes through, but
+    /// only Sambl's own stage counts for Land. `None` for the user's adds
+    /// (`by` unset) and for plans with no Verify plan stage to come.
+    pub(crate) fn hand_made_verify_hint(
+        &self,
+        run_id: &RunId,
+        stage_id: &StageId,
+        by: Option<&AgentId>,
+    ) -> Option<&'static str> {
+        by?;
+        let stage = self.journal.stage(run_id, stage_id).ok()??;
+        if stage.kind != StageKind::Verify || Self::is_auto_verify(&stage) {
+            return None;
+        }
+        let run = self.journal.run(run_id).ok()??;
+        let exists = self
+            .journal
+            .stages_of_run(run_id)
+            .ok()?
+            .iter()
+            .any(|other| run.pipeline.stages.contains(&other.id) && Self::is_auto_verify(other));
+        (exists || self.verify_stage_due(&run, true).ok()?.is_some()).then_some(
+            "This stage will not count for Land: only Sambl's own Verify plan stage does. To check something extra before landing, use `sambl check run --final --commands '...'`, or let the auto Verify run.",
+        )
+    }
+
+    /// Add the Verify plan stage at the end of `run` when it is due
+    /// ([`Self::verify_stage_due`]).
+    pub(crate) fn ensure_verify_stage(
+        &mut self,
+        run: &Run,
+        finished_too: bool,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let Some(testing) = self.verify_stage_due(run, finished_too)? else {
+            return Ok(Vec::new());
+        };
         let stage = Stage {
             id: StageId(self.fresh_id("stage")),
             kind: StageKind::Verify,
@@ -3238,6 +5311,8 @@ impl Daemon {
             risk_accepted: None,
             auto_added: true,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         };
         tracing::info!(run = %run.id.0, stage = %stage.id.0, "verify plan stage added");
         Ok(vec![self.journal.append(&Event::StageAdded {
@@ -3245,6 +5320,98 @@ impl Daemon {
             stage,
             after: None,
         })?])
+    }
+
+    /// Why landing `run` waits on its stages, plan-wide: Sambl's Verify plan
+    /// stage (by kind and `auto_added`, never by title) that has not passed
+    /// while the final verification runs before landing, and each failed
+    /// stage. `running_check` = its Verify checks run now, which say so
+    /// themselves. Returns (the Verify reason, the failed stages' reasons).
+    pub(crate) fn landing_stage_gates(
+        &self,
+        run: &Run,
+        stages: &[Stage],
+        running_check: bool,
+    ) -> Result<(Option<String>, Vec<String>), DaemonError> {
+        if run.is_session() {
+            return Ok((None, Vec::new()));
+        }
+        let pipeline: Vec<&Stage> = run
+            .pipeline
+            .stages
+            .iter()
+            .filter_map(|id| stages.iter().find(|stage| stage.id == *id))
+            .collect();
+        let mut verify = None;
+        if self.verify_stage_due(run, true)?.is_some() {
+            verify = Some(format!(
+                "plan {}: Sambl's Verify plan has not run (the final verification runs before landing); Land adds its stage and starts it. Land once it passes, or (the user only) land past it with `sambl plan land --run {} --skip-verify --reason '<why>'`{}",
+                run.id.0, run.id.0, Self::only_own_verify_counts(&pipeline)
+            ));
+        } else if let Some(stage) = pipeline.iter().find(|stage| Self::is_auto_verify(stage)) {
+            let testing = self.effective_testing_of(run)?;
+            let before_landing = testing.final_verification_mode.value
+                != FinalVerificationMode::None
+                && testing.final_verification_when.value == FinalVerificationWhen::BeforeLanding;
+            if before_landing && stage.status != StageStatus::Done && !running_check {
+                let last = self
+                    .journal
+                    .checks_of_run(&run.id)?
+                    .into_iter()
+                    .rev()
+                    .find(|check| {
+                        check.purpose == CheckPurpose::FinalVerification
+                            && check.stage_id.as_ref() == Some(&stage.id)
+                    });
+                let state = match stage.status {
+                    StageStatus::Queued => "queued, not run yet".to_string(),
+                    StageStatus::Running => "running (its agent works on a failure)".to_string(),
+                    other => format!("{other:?}").to_lowercase(),
+                };
+                let check = last
+                    .map(|check| match check.status {
+                        // Queued again: the plan branch moved past it.
+                        CheckState::Pass => {
+                            format!("; the plan branch moved on since its pass ({})", check.id)
+                        }
+                        status => format!("; its latest check, {}, {}", check.id, status.as_str()),
+                    })
+                    .unwrap_or_default();
+                verify = Some(format!(
+                    "plan {}: Sambl's Verify plan stage ({}) has not passed: it is {state}{check}. Land once it passes, or (the user only) land past it with `sambl plan land --run {} --skip-verify --reason '<why>'`{}",
+                    run.id.0, stage.id.0, run.id.0, Self::only_own_verify_counts(&pipeline)
+                ));
+            }
+        }
+        let failed = pipeline
+            .iter()
+            .filter(|stage| stage.status == StageStatus::Failed && !Self::is_auto_verify(stage))
+            .map(|stage| {
+                format!(
+                    "plan {}: stage {} \"{}\" failed; retry, finish or remove it, or land past it with `sambl plan land --run {} --allow-failed --reason '<why>'`",
+                    run.id.0, stage.id.0, stage.title, run.id.0
+                )
+            })
+            .collect();
+        Ok((verify, failed))
+    }
+
+    /// What the Verify refusal adds when `pipeline` has a verify stage added
+    /// by hand: it is an agent's stage like any other, and only Sambl's own
+    /// Verify plan stage (kind and `auto_added`) is the landing gate.
+    fn only_own_verify_counts(pipeline: &[&Stage]) -> String {
+        let by_hand: Vec<&str> = pipeline
+            .iter()
+            .filter(|stage| stage.kind == StageKind::Verify && !stage.auto_added)
+            .map(|stage| stage.id.0.as_str())
+            .collect();
+        if by_hand.is_empty() {
+            return String::new();
+        }
+        format!(
+            ". Only Sambl's own Verify plan stage counts here: a verify stage added by hand ({}) is an agent's stage like any other",
+            by_hand.join(", ")
+        )
     }
 
     /// Where `PlanAddStage` puts a stage given no position: before a Verify
@@ -3290,7 +5457,13 @@ impl Daemon {
         if running {
             return Ok(Some(Vec::new()));
         }
-        self.begin_verification(run_id, stage).map(Some)
+        // A workspace with --verify-in-cloud: merged here, then the normal
+        // path holds it as a cloud stage (`cloud_verify`).
+        let (mut seqs, cloud) = self.begin_cloud_verification(run_id, stage)?;
+        if !cloud {
+            seqs.extend(self.begin_verification(run_id, stage)?);
+        }
+        Ok(Some(seqs))
     }
 
     /// Merge the base into the plan branch, then start the final checks.
@@ -3322,12 +5495,197 @@ impl Daemon {
             done_items: 0,
             total_items: 0,
         })?];
-        // Where the checks run: the plan worktree(s), else the plan root.
+        let (root, repos) = self.verify_places(&run);
+        let multi = !repos.is_empty();
+        let VerifyMerges {
+            mut steps,
+            done,
+            mut preamble,
+            failed,
+            merged_from,
+        } = Self::verification_merges(&run);
+        let planned = self.final_commands(&run, &testing, &root, &repos)?;
+        if planned.commands.is_empty() && failed.is_none() {
+            seqs.extend(self.skip_verify_stage(
+                run_id,
+                stage,
+                "this workspace has no test commands for the final verification any more",
+            )?);
+            return Ok(seqs);
+        }
+        let mut commands = self.setup_steps(&run, &root, &repos);
+        commands.extend(planned.commands);
+        // Incremental: commands an earlier pass at these trees stands for
+        // are not run.
+        let mut trees = Vec::new();
+        let mut evidence = HashMap::new();
+        let mut recheck = Vec::new();
+        let mut full_requested = false;
+        if failed.is_none() {
+            full_requested = self.checks.full_requested.remove(run_id)
+                || self.full_run_pending(run_id, &stage.id)?;
+            let full = if testing.final_verification_scope.value == FinalVerificationScope::Full {
+                Some(format!(
+                    "incremental verification is off (final_verification_scope full, {})",
+                    testing.final_verification_scope.source.as_str()
+                ))
+            } else if full_requested {
+                Some("the user asked for one".to_string())
+            } else {
+                None
+            };
+            let mut now: Vec<verify_reuse::RepoNow> = run
+                .branches
+                .iter()
+                .map(|plan| {
+                    let tree = worktrees::tree_of(Path::new(&plan.worktree), "HEAD").ok();
+                    let merged = merged_from
+                        .get(&plan.repo)
+                        .is_some_and(|before| before.is_none() || *before != tree)
+                        .then(|| plan.base_branch.clone());
+                    verify_reuse::RepoNow {
+                        repo: plan.repo.clone(),
+                        tree,
+                        merged,
+                        entries: None,
+                    }
+                })
+                .collect();
+            let mut listed: Vec<(String, PathBuf)> = run
+                .branches
+                .iter()
+                .map(|plan| (plan.repo.clone(), PathBuf::from(&plan.worktree)))
+                .collect();
+            // The other repos of a multi-repo root are the user's checkouts,
+            // linked into the plan root: a command at the root reads them
+            // as they are, uncommitted changes included. Hashed only when
+            // such a command could be reused (Git under the lock).
+            if multi {
+                let others: Vec<(String, PathBuf)> = run
+                    .workspace_repos
+                    .iter()
+                    .flatten()
+                    .filter(|repo| !now.iter().any(|known| known.repo == **repo))
+                    .map(|repo| (repo.clone(), multirepo::join_rel(&root, repo)))
+                    .collect();
+                let at_root = commands
+                    .iter()
+                    .any(|step| step.kind == CheckStepKind::Test && step.repo.is_empty());
+                if full.is_none() && at_root {
+                    now.extend(work_trees(
+                        &others,
+                        &format!("verify-{}", run_id.0),
+                        &self.check_tree_scratch(),
+                    ));
+                    listed.extend(others.iter().cloned());
+                    recheck = others;
+                } else {
+                    now.extend(others.into_iter().map(|(repo, _)| verify_reuse::RepoNow {
+                        repo,
+                        tree: None,
+                        merged: None,
+                        entries: None,
+                    }));
+                }
+            }
+            now.sort_by(|a, b| a.repo.cmp(&b.repo));
+            // Commands that declare inputs key on their ids, even in a full
+            // run (so its passes count later). Git under the lock, as the
+            // trees above.
+            if check_inputs::wanted(&commands) {
+                check_inputs::list_repos(&mut now, &listed);
+            }
+            check_inputs::fill_inputs(&mut commands, &now);
+            let previous = self.last_verify_pass(run_id)?;
+            self.load_pass_index()?;
+            let workspace = workspace_key(&run.root, &run.id);
+            let releases = self.release_evidence(&workspace)?;
+            let decided = verify_reuse::decide(
+                &mut commands,
+                &now,
+                &verify_reuse::Reuse {
+                    index: &self.checks.passes,
+                    workspace: &workspace,
+                    level: TestLevel::Full,
+                    now: Self::now_millis(),
+                    full: full.as_deref(),
+                    verify: Some(previous.as_ref()),
+                    releases: &releases,
+                },
+            );
+            trees = decided.trees;
+            evidence = decided.evidence;
+            if !trees.is_empty() {
+                preamble
+                    .push_str("\n# which repos' commands run (incremental final verification):\n");
+                for tree in &trees {
+                    let name = if tree.repo.is_empty() {
+                        "the plan"
+                    } else {
+                        &tree.repo
+                    };
+                    let kept_by_inputs = commands.iter().any(|step| {
+                        step.unchanged_since.is_some()
+                            && check_inputs::by_inputs(step)
+                            && (step.repo == tree.repo || step.repo.is_empty())
+                    });
+                    let what = if tree.unchanged_since.is_some() {
+                        "its commands that passed then are not run"
+                    } else if kept_by_inputs {
+                        "its other commands run"
+                    } else {
+                        "its commands run"
+                    };
+                    preamble.push_str(&format!("#   {name}: {}; {what}\n", tree.reason));
+                }
+                preamble.push_str(&inputs_unread(&commands));
+            }
+        }
+        steps.extend(commands);
+        // What it verifies: the plan tips after the merge. A later commit
+        // on a plan branch makes it stale (`requeue_stale_verification`).
+        let (commit, repo_commits) = commits_at(&root, &repos);
+        let bases = self.check_bases(&run, &root, &repos);
+        let id = self.fresh_id("check");
+        seqs.extend(self.start_check(NewCheck {
+            id,
+            run_id: run_id.clone(),
+            purpose: CheckPurpose::FinalVerification,
+            stage_id: Some(stage.id.clone()),
+            attempt_id: None,
+            agent: None,
+            level: None,
+            mode: Some(mode),
+            commands: steps,
+            skipped: planned.skipped,
+            commit,
+            repo_commits,
+            trees,
+            full_requested,
+            timeout: Self::check_timeout(&testing, None),
+            started_by: "daemon".into(),
+            done,
+            preamble,
+            failed,
+            cleanup: Vec::new(),
+            place: CheckWhere::Auto,
+            root,
+            repos,
+            bases,
+            evidence,
+            recheck,
+        })?);
+        Ok(seqs)
+    }
+
+    /// Where Verify plan's checks run: the plan worktree(s), else the plan
+    /// root; and the plan repos (rel, worktree; empty for a single repo).
+    pub(crate) fn verify_places(&self, run: &Run) -> (PathBuf, Vec<(String, PathBuf)>) {
         let multi = run.branches.iter().any(|plan| !plan.repo.is_empty());
         let root = if run.branches.is_empty() {
             PathBuf::from(&run.root)
         } else if multi {
-            self.plan_worktree_path(run_id)
+            self.plan_worktree_path(&run.id)
         } else {
             PathBuf::from(&run.branches[0].worktree)
         };
@@ -3337,10 +5695,19 @@ impl Daemon {
             .filter(|plan| !plan.repo.is_empty())
             .map(|plan| (plan.repo.clone(), PathBuf::from(&plan.worktree)))
             .collect();
+        (root, repos)
+    }
+
+    /// Merge the base branch into each plan branch of `run` in its plan
+    /// worktree, as Verify plan does before its checks (Git under the
+    /// lock); a failed merge stops at that repo.
+    pub(crate) fn verification_merges(run: &Run) -> VerifyMerges {
         let mut steps = Vec::new();
         let mut done = Vec::new();
         let mut preamble = String::new();
         let mut failed: Option<String> = None;
+        // Each plan repo's tree before the merge, when the merge ran.
+        let mut merged_from: HashMap<String, Option<String>> = HashMap::new();
         for plan in &run.branches {
             let started = Instant::now();
             let (base, plan_branch) = (&plan.base_branch, &plan.plan_branch);
@@ -3351,10 +5718,14 @@ impl Daemon {
                 dir: plan.worktree.clone(),
                 kind: CheckStepKind::Merge,
                 remote: false,
+                unchanged_since: None,
+                knowledge: None,
                 limits: CommandLimits::default(),
+                inputs: Vec::new(),
+                light: false,
             };
             let merged: Result<String, String> = (|| {
-                let repo = Self::repo_dir(&run, &plan.repo)
+                let repo = Self::repo_dir(run, &plan.repo)
                     .ok_or_else(|| format!("the checkout of {} is gone", plan.repo))?;
                 if !worktree.exists() {
                     Self::attach_plan_worktree(&repo, plan)?;
@@ -3367,6 +5738,10 @@ impl Daemon {
                 if worktrees::is_merged_into(&repo, &base_sha, plan_branch) {
                     return Ok(format!("{base} at {base_sha} is already in {plan_branch}"));
                 }
+                merged_from.insert(
+                    plan.repo.clone(),
+                    worktrees::tree_of(&worktree, "HEAD").ok(),
+                );
                 match worktrees::merge_rev_into(
                     &worktree,
                     &base_sha,
@@ -3398,6 +5773,7 @@ impl Daemon {
                 duration_ms: started.elapsed().as_millis() as u64,
                 detail: Some(detail.lines().next().unwrap_or_default().to_string()),
                 host: None,
+                peak_commit: None,
             });
             steps.push(step);
             if status != CheckState::Pass {
@@ -3405,51 +5781,17 @@ impl Daemon {
                 break;
             }
         }
-        let planned = self.final_commands(&run, &testing, &root, &repos)?;
-        if planned.commands.is_empty() && failed.is_none() {
-            seqs.extend(self.skip_verify_stage(
-                run_id,
-                stage,
-                "this workspace has no test commands for the final verification any more",
-            )?);
-            return Ok(seqs);
-        }
-        steps.extend(self.setup_steps(&run, &root, &repos));
-        steps.extend(planned.commands);
-        // What it verifies: the plan tips after the merge. A later commit
-        // on a plan branch makes it stale (`requeue_stale_verification`).
-        let (commit, repo_commits) = commits_at(&root, &repos);
-        let bases = self.check_bases(&run, &root, &repos);
-        let id = self.fresh_id("check");
-        seqs.extend(self.start_check(NewCheck {
-            id,
-            run_id: run_id.clone(),
-            purpose: CheckPurpose::FinalVerification,
-            stage_id: Some(stage.id.clone()),
-            attempt_id: None,
-            agent: None,
-            level: None,
-            mode: Some(mode),
-            commands: steps,
-            skipped: planned.skipped,
-            commit,
-            repo_commits,
-            timeout: Self::check_timeout(&testing, None),
-            started_by: "daemon".into(),
+        VerifyMerges {
+            steps,
             done,
             preamble,
             failed,
-            cleanup: Vec::new(),
-            place: CheckWhere::Auto,
-            root,
-            repos,
-            bases,
-        })?);
-        Ok(seqs)
+            merged_from,
+        }
     }
 
     /// Skip the Verify plan stage, and say why.
-    fn skip_verify_stage(
+    pub(crate) fn skip_verify_stage(
         &mut self,
         run_id: &RunId,
         stage: &Stage,
@@ -3501,22 +5843,47 @@ impl Daemon {
                     done_items: stage.total_items,
                     total_items: stage.total_items,
                 })?);
+                let unchanged = check.unchanged_commands();
                 let tests = check
                     .commands
                     .iter()
                     .filter(|step| step.kind == CheckStepKind::Test)
-                    .count();
+                    .count()
+                    - unchanged;
+                let kept = if unchanged == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "; {unchanged} more not run, their repos unchanged since a passing verification (Repos below; `sambl check rerun --check {} --full` runs every command)",
+                        check.id
+                    )
+                };
+                let body = match crate::cloud_verify::cloud_session_of(check) {
+                    Some(attempt) => format!(
+                        "The final verification ran as cloud session {attempt} (this workspace verifies in the cloud: the session's reported checks are the gate; {}). The plan can be landed.\n{}",
+                        if tests == 0 {
+                            "nothing was deferred to this PC or the check host".to_string()
+                        } else {
+                            format!(
+                                "{tests} deferred commands passed here in {}",
+                                human_ms(check.duration_ms.unwrap_or(0))
+                            )
+                        },
+                        report(check)
+                    ),
+                    None => format!(
+                        "Sambl ran the final verification itself ({}): {tests} commands passed in {} with no agent{kept}. The plan can be landed.\n{}",
+                        check.id,
+                        human_ms(check.duration_ms.unwrap_or(0)),
+                        report(check)
+                    ),
+                };
                 seqs.extend(self.check_message(
                     run_id,
                     "orchestrator".into(),
                     "verify_passed",
                     format!("{} passed", stage.title),
-                    format!(
-                        "Sambl ran the final verification itself ({}): {tests} commands passed in {} with no agent. The plan can be landed.\n{}",
-                        check.id,
-                        human_ms(check.duration_ms.unwrap_or(0)),
-                        report(check)
-                    ),
+                    body,
                     Some(stage_id.clone()),
                     None,
                 )?);
@@ -3701,6 +6068,41 @@ impl Daemon {
             .find(|check| self.verifies_plan(check)))
     }
 
+    /// The latest passing Verify plan check of `run_id`: the evidence an
+    /// incremental verification compares its trees with. A worker's
+    /// `sambl check run --final` is not: its checkout may hold uncommitted
+    /// changes.
+    fn last_verify_pass(&self, run_id: &RunId) -> Result<Option<Check>, DaemonError> {
+        Ok(self
+            .journal
+            .checks_of_run(run_id)?
+            .into_iter()
+            .rev()
+            .find(|check| {
+                check.purpose == CheckPurpose::FinalVerification && check.status == CheckState::Pass
+            }))
+    }
+
+    /// Whether the user's request for a full verification of `stage_id`
+    /// still stands: the latest of its checks that was asked to run in
+    /// full did not pass, and none passed since.
+    fn full_run_pending(&self, run_id: &RunId, stage_id: &StageId) -> Result<bool, DaemonError> {
+        for check in self.journal.checks_of_run(run_id)?.into_iter().rev() {
+            if check.purpose != CheckPurpose::FinalVerification
+                || check.stage_id.as_ref() != Some(stage_id)
+            {
+                continue;
+            }
+            if check.status == CheckState::Pass {
+                return Ok(false);
+            }
+            if check.full_requested {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The plan branches of `run` that moved past what `check` verified:
     /// (repo, verified commit, commits since). A repo whose tip has the
     /// verified tree, or whose new commits are all on its base (a landing
@@ -3865,7 +6267,7 @@ impl Daemon {
             "land_unverified",
             "Landed past the final verification".into(),
             format!(
-                "The plan was landed with commits its latest passing final verification did not check ({check_id}: {text}). Landing does not wait for the Verify plan stage; the user decided."
+                "The plan was landed with commits its latest passing final verification did not check ({check_id}: {text}). A passed Verify plan that went stale does not hold Land; the user decided."
             ),
             None,
             None,
@@ -3883,6 +6285,18 @@ impl Daemon {
         &mut self,
         run_id: &RunId,
         since: u64,
+    ) -> Result<Vec<u64>, DaemonError> {
+        self.after_landing_check(run_id, since, false)
+    }
+
+    /// [`Daemon::check_after_landing`]; `here`: run it on this PC or the
+    /// check host even in a workspace that verifies in the cloud (`plan
+    /// verify-locally`), where it is held otherwise.
+    pub(crate) fn after_landing_check(
+        &mut self,
+        run_id: &RunId,
+        since: u64,
+        here: bool,
     ) -> Result<Vec<u64>, DaemonError> {
         let Some(run) = self.run_by_id(run_id) else {
             return Ok(Vec::new());
@@ -3924,18 +6338,55 @@ impl Daemon {
         if landed.is_empty() {
             return Ok(Vec::new());
         }
+        // A workspace that verifies in the cloud checks it in a cloud
+        // session (`cloud_verify`).
+        if !here {
+            if let Some(seqs) = self.after_landing_in_cloud(&run, &testing, &landed)? {
+                return Ok(seqs);
+            }
+        }
         self.start_after_landing_check(&run, &testing, &landed)
+    }
+
+    /// What `run` landed, per repo, from its plan branches' landing records.
+    pub(crate) fn landed_of(run: &Run) -> Vec<Landed> {
+        run.branches
+            .iter()
+            .filter_map(|plan| {
+                let landing = plan.landed.as_ref()?;
+                Some(Landed {
+                    repo: plan.repo.clone(),
+                    base: plan.base_branch.clone(),
+                    from: landing.from.clone(),
+                    tip: landing.to.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Check out each landed repo's tip detached under
     /// `<worktree base>/sambl-checks/<journal id>/<check id>` and run the
     /// final verification there.
-    fn start_after_landing_check(
+    pub(crate) fn start_after_landing_check(
         &mut self,
         run: &Run,
         testing: &EffectiveTesting,
         landed: &[Landed],
     ) -> Result<Vec<u64>, DaemonError> {
+        self.start_after_landing_check_of(run, testing, landed, None)
+            .map(|(seqs, _)| seqs)
+    }
+
+    /// [`Daemon::start_after_landing_check`]; `remainder`: only the commands
+    /// a cloud session left (`(_, false)`: none of them is planned here, so
+    /// nothing started).
+    pub(crate) fn start_after_landing_check_of(
+        &mut self,
+        run: &Run,
+        testing: &EffectiveTesting,
+        landed: &[Landed],
+        remainder: Option<AfterLandingRemainder>,
+    ) -> Result<(Vec<u64>, bool), DaemonError> {
         let id = self.fresh_id("check");
         let root = self
             .worktree_base_of(run)
@@ -3989,20 +6440,28 @@ impl Daemon {
             }
         }
         if cleanup.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
-        let planned = self.final_commands(run, testing, &root, &repos)?;
+        let mut planned = self.final_commands(run, testing, &root, &repos)?;
+        let mut started_by = "daemon".to_string();
+        if let Some(remainder) = remainder {
+            planned
+                .commands
+                .retain(|step| remainder.only.contains(&step.command.trim().to_string()));
+            preamble = format!("{}{preamble}", remainder.preamble);
+            started_by = remainder.started_by;
+        }
         if planned.commands.is_empty() {
             for (repo, path) in &cleanup {
                 let _ = worktrees::prune_checkout(Some(repo), path);
             }
             let _ = std::fs::remove_dir(&root);
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let mut steps = self.setup_steps(run, &root, &repos);
         steps.extend(planned.commands);
         skipped.extend(planned.skipped);
-        self.start_check(NewCheck {
+        let seqs = self.start_check(NewCheck {
             id,
             run_id: run.id.clone(),
             purpose: CheckPurpose::AfterLanding,
@@ -4027,8 +6486,10 @@ impl Daemon {
             } else {
                 Vec::new()
             },
+            trees: Vec::new(),
+            full_requested: false,
             timeout: Self::check_timeout(testing, None),
-            started_by: "daemon".into(),
+            started_by,
             done: Vec::new(),
             preamble,
             failed: None,
@@ -4037,7 +6498,10 @@ impl Daemon {
             root,
             repos,
             bases,
-        })
+            evidence: HashMap::new(),
+            recheck: Vec::new(),
+        })?;
+        Ok((seqs, true))
     }
 
     /// An after-landing check ended: a failure raises the plan's
@@ -4185,6 +6649,8 @@ impl Daemon {
             test_level_reason: None,
             by: None,
             runs_on: None,
+            cloud_primary: None,
+            local_reason: None,
         })?);
         let stage_id = self
             .journal
@@ -4216,8 +6682,13 @@ impl Daemon {
         Ok((target_run, stage_id, seqs))
     }
 
-    /// `CheckRerun`: start a finished check again the way it first ran.
-    pub(crate) fn rerun_check(&mut self, check_id: &str) -> Result<Vec<u64>, DaemonError> {
+    /// `CheckRerun`: start a finished check again the way it first ran;
+    /// `full`: a Verify plan check skips no unchanged repo.
+    pub(crate) fn rerun_check(
+        &mut self,
+        check_id: &str,
+        full: bool,
+    ) -> Result<Vec<u64>, DaemonError> {
         let reject = DaemonError::Rejected;
         let check = self
             .journal
@@ -4242,31 +6713,35 @@ impl Daemon {
                         stage.title
                     )));
                 }
-                // Retry the stage: its dispatch runs the checks again.
-                self.execute(Command::PlanUpdateStage {
+                // Retry the stage: its dispatch runs the checks again. A
+                // passed one is queued again first (as when it goes stale).
+                let mut seqs = Vec::new();
+                if stage.status == StageStatus::Done {
+                    seqs.push(self.journal.append(&Event::StageUpdated {
+                        run_id: run.id.clone(),
+                        stage_id: stage_id.clone(),
+                        status: StageStatus::Queued,
+                        progress: 0.0,
+                        done_items: 0,
+                        total_items: 0,
+                    })?);
+                }
+                if full {
+                    self.checks.full_requested.insert(run.id.clone());
+                }
+                seqs.extend(self.execute(Command::PlanUpdateStage {
                     run_id: run.id.clone(),
                     stage_id,
                     status: StageStatus::Running,
                     progress: 0.0,
                     done_items: 0,
                     total_items: 0,
-                })
+                })?);
+                Ok(seqs)
             }
             CheckPurpose::AfterLanding => {
                 let testing = self.effective_testing_of(&run)?;
-                let landed: Vec<Landed> = run
-                    .branches
-                    .iter()
-                    .filter_map(|plan| {
-                        let landing = plan.landed.as_ref()?;
-                        Some(Landed {
-                            repo: plan.repo.clone(),
-                            base: plan.base_branch.clone(),
-                            from: landing.from.clone(),
-                            tip: landing.to.clone(),
-                        })
-                    })
-                    .collect();
+                let landed = Self::landed_of(&run);
                 if landed.is_empty() {
                     return Err(reject(format!("{} has not landed", run.title)));
                 }

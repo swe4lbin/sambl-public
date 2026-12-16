@@ -76,6 +76,8 @@ fn profile(skip: Option<bool>, mode: Option<ClaudePermissionMode>) -> AgentProfi
         skip_permissions: skip,
         permission_mode: mode,
         allowed_tools: Vec::new(),
+        claude_account: None,
+        claude_fork_from: None,
     }
 }
 
@@ -206,13 +208,13 @@ fn plan_mode_beats_global_and_changes_apply_to_later_launches_and_resumes() {
             "{role:?}"
         );
     }
-    let settings = f.daemon.snapshot().unwrap().runs[0].settings;
+    let settings = f.daemon.snapshot().unwrap().runs[0].settings.clone();
     f.daemon
         .execute(Command::RunSetSettings {
             run_id: run.clone(),
             settings: PlanSettings {
                 claude_permission_mode: DEFAULT,
-                ..settings
+                ..settings.clone()
             },
         })
         .unwrap();

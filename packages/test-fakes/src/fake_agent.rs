@@ -6,7 +6,8 @@
 //! on its own after `SAMBL_FAKE_AGENT_SECS` (default 600) in case nothing
 //! reaps it. `--version` prints a version and exits. `--alloc-mb <n>`
 //! commits and touches n MiB, prints whether it fit, and exits 0, or 3 when
-//! an allocation was refused (memory-limit tests).
+//! an allocation was refused (memory-limit tests); `--after-ms <ms>` after
+//! it waits that long first (for the watch to move a heavy process).
 //! `--spawn-grandchild <file>` first starts a copy of itself with
 //! `--hold <file>`, which writes its process id to the file and idles
 //! until it is killed (or `SAMBL_FAKE_AGENT_SECS` passes), and waits for
@@ -90,6 +91,10 @@
 //! `claude` draws its input box in a layout the daemon's detection does not
 //! know (`▌` before each row, no rules), as a future Claude Code might:
 //! nothing is typed into it until the user says to type anyway.
+//!
+//! When its working folder holds `sambl-fake-args.txt`, each launch
+//! appends its arguments to `sambl-fake-args-seen.txt`: one line,
+//! tab-separated, LF written as `\n`.
 //!
 //! Named `claude` with `--cloud`, it plays Claude Code's cloud start and
 //! follow-ups instead (`fake_cloud.rs`), never touching the network.
@@ -684,6 +689,10 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--alloc-mb") {
         let mb = args.get(1).and_then(|mb| mb.parse().ok()).unwrap_or(0);
+        if args.get(2).map(String::as_str) == Some("--after-ms") {
+            let ms = args.get(3).and_then(|ms| ms.parse().ok()).unwrap_or(0);
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         std::process::exit(allocate(mb));
     }
     let hold = args.first().map(String::as_str) == Some("--hold");
@@ -742,6 +751,30 @@ fn main() {
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
+        // Which Claude config folder it was given: one line per launch, for
+        // tests of the pane's Claude account.
+        if cwd.join("sambl-fake-config-dir.txt").is_file() {
+            let dir = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_else(|_| "<unset>".into());
+            if let Ok(mut out) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(cwd.join("sambl-fake-config-dir-seen.txt"))
+            {
+                let _ = writeln!(out, "{dir}");
+            }
+        }
+        // Its arguments: one line per launch, tab-separated (LF as `\n`),
+        // for tests of the argv a pane is relaunched with.
+        if cwd.join("sambl-fake-args.txt").is_file() {
+            if let Ok(mut out) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(cwd.join("sambl-fake-args-seen.txt"))
+            {
+                let line: Vec<String> = args.iter().map(|arg| arg.replace('\n', "\\n")).collect();
+                let _ = writeln!(out, "{}", line.join("\t"));
+            }
+        }
         if let Ok(mode) = std::fs::read_to_string(cwd.join("sambl-fake-trust.txt")) {
             trust_prompt(&mode, &cwd, &cwd.join("sambl-fake-trust-keys.txt"));
         }

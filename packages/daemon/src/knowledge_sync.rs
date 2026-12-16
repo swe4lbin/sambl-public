@@ -418,7 +418,16 @@ impl Daemon {
     /// `KnowledgeEntryWritten` per settled entry and tells live
     /// orchestrators.
     pub(crate) fn sync_knowledge_origins(&mut self) -> Result<Vec<u64>, DaemonError> {
-        let snapshot = sync_snapshot(&self.journal)?;
+        self.sync_knowledge_origins_of(None)
+    }
+
+    /// [`Self::sync_knowledge_origins`], of the entries of `only`'s plans
+    /// when given ([`OriginSync::only`]).
+    fn sync_knowledge_origins_of(
+        &mut self,
+        only: Option<Vec<RunId>>,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let snapshot = sync_snapshot(&self.journal, only.as_deref())?;
         let written = origin_sync(&snapshot, &Self::now_millis().to_string());
         self.write_synced_knowledge(written.into_iter().map(|(_, entry)| entry).collect())
     }
@@ -513,7 +522,7 @@ impl Daemon {
             return Ok(None);
         }
         match self.journal.reader()? {
-            Some(reader) => Ok(Some(OriginSync { reader })),
+            Some(reader) => Ok(Some(OriginSync { reader, only: None })),
             None => {
                 self.sync_knowledge_origins()?;
                 Ok(None)
@@ -529,15 +538,28 @@ impl Daemon {
     pub(crate) fn sync_knowledge_origins_stepwise<A: crate::prepare::Access>(
         d: &mut A,
     ) -> Result<Vec<u64>, DaemonError> {
+        Self::sync_knowledge_origins_stepwise_of(d, None)
+    }
+
+    /// [`Self::sync_knowledge_origins_stepwise`] of the entries scoped to
+    /// or proposed in `plans` (and their subplans) only, when given: what
+    /// archiving them settles. The others wait for the periodic sync; their
+    /// Git (a branch check per entry pending landing) took most of the
+    /// 10 s an archive took in a busy workspace.
+    pub(crate) fn sync_knowledge_origins_stepwise_of<A: crate::prepare::Access>(
+        d: &mut A,
+        plans: Option<&[RunId]>,
+    ) -> Result<Vec<u64>, DaemonError> {
+        let only = plans.map(<[RunId]>::to_vec);
         if !d.outside_lock() {
-            return d.with(|d| d.sync_knowledge_origins());
+            return d.with(|d| d.sync_knowledge_origins_of(only));
         }
         match d.with(|d| d.journal.reader())? {
             Some(reader) => {
-                let settled = OriginSync { reader }.run()?;
+                let settled = OriginSync { reader, only }.run()?;
                 d.with(|d| d.apply_origin_sync(settled))
             }
-            None => d.with(|d| d.sync_knowledge_origins()),
+            None => d.with(|d| d.sync_knowledge_origins_of(only)),
         }
     }
 
@@ -563,23 +585,53 @@ impl Daemon {
 /// A periodic origin sync's own journal reader ([`Daemon::take_origin_sync`]).
 pub(crate) struct OriginSync {
     reader: sambl_journal::Journal,
+    /// Settle only the entries scoped to or proposed in these plans and
+    /// their subplans (an archive's); `None`: every entry.
+    only: Option<Vec<RunId>>,
 }
 
 impl OriginSync {
     /// Snapshot and Git, without the daemon lock: each settled entry as the
     /// snapshot had it, and its new version.
     pub(crate) fn run(self) -> Result<Vec<(KnowledgeEntry, KnowledgeEntry)>, DaemonError> {
-        let snapshot = sync_snapshot(&self.reader)?;
+        let snapshot = sync_snapshot(&self.reader, self.only.as_deref())?;
         Ok(origin_sync(&snapshot, &Daemon::now_millis().to_string()))
     }
 }
 
-/// `journal`'s lean snapshot for an origin sync, with the plan branch
-/// records archiving drops after a landing put back from the journal's
-/// landings: a plan archived after it landed stays landed, so its scoped
-/// entries are not taken for a plan that closed unlanded.
-fn sync_snapshot(journal: &sambl_journal::Journal) -> Result<Snapshot, DaemonError> {
-    let mut snapshot = journal.lean_snapshot()?;
+/// `journal`'s plans and knowledge for an origin sync (all it reads), with
+/// the plan branch records archiving drops after a landing put back from
+/// the journal's landings: a plan archived after it landed stays landed,
+/// so its scoped entries are not taken for a plan that closed unlanded.
+/// With `only`, the knowledge of those plans and their subplans alone.
+fn sync_snapshot(
+    journal: &sambl_journal::Journal,
+    only: Option<&[RunId]>,
+) -> Result<Snapshot, DaemonError> {
+    let mut snapshot = journal.knowledge_snapshot()?;
+    if let Some(plans) = only {
+        let mut family: Vec<RunId> = plans.to_vec();
+        let mut at = 0;
+        while at < family.len() {
+            let children = crate::family::children_of(&snapshot.runs, &family[at]);
+            for child in children {
+                if !family.contains(&child.id) {
+                    family.push(child.id.clone());
+                }
+            }
+            at += 1;
+        }
+        snapshot.knowledge.retain(|entry| {
+            entry
+                .scope
+                .as_ref()
+                .is_some_and(|scope| family.contains(&scope.run_id))
+                || entry
+                    .origin
+                    .as_ref()
+                    .is_some_and(|origin| family.contains(&origin.run_id))
+        });
+    }
     for landing in journal.run_landings()? {
         let Some(run) = snapshot
             .runs
@@ -601,6 +653,7 @@ fn sync_snapshot(journal: &sambl_journal::Journal) -> Result<Snapshot, DaemonErr
                 from: String::new(),
                 to: landing.to,
                 at: landing.at,
+                overrides: Vec::new(),
             }),
             unchanged: false,
         });
@@ -614,6 +667,7 @@ fn sync_snapshot(journal: &sambl_journal::Journal) -> Result<Snapshot, DaemonErr
 pub(crate) fn origin_sync(snapshot: &Snapshot, now: &str) -> Vec<(KnowledgeEntry, KnowledgeEntry)> {
     let now = now.to_string();
     let mut written: Vec<(KnowledgeEntry, KnowledgeEntry)> = Vec::new();
+    let mut branches = HashMap::new();
     // Plan-scoped entries whose plan ended expire; the retirement holds
     // for every plan, like the user's.
     let retired = |entry: &KnowledgeEntry, reason: String| KnowledgeEntry {
@@ -699,7 +753,7 @@ pub(crate) fn origin_sync(snapshot: &Snapshot, now: &str) -> Vec<(KnowledgeEntry
                 continue;
             }
         }
-        let orphan = orphan_reason(run, origin);
+        let orphan = orphan_reason(run, origin, &mut branches);
         // Archived unlanded with its branch kept: it may still land, so it
         // stays pending landing, but the Coordinator may release it now.
         let archived = run
@@ -732,7 +786,7 @@ pub(crate) fn origin_sync(snapshot: &Snapshot, now: &str) -> Vec<(KnowledgeEntry
                 candidate.id != origin.run_id
                     && !candidate.archived
                     && !candidate.is_session()
-                    && orphan_reason(Some(candidate), origin).is_none()
+                    && orphan_reason(Some(candidate), origin, &mut branches).is_none()
                     && fork_carries(&snapshot.runs, candidate, origin, &mut contains, 0)
             })
         });
@@ -825,8 +879,14 @@ fn release_step(entry: &KnowledgeEntry, run_id: &RunId, why: &str, now: &str) ->
 }
 
 /// Why an unlanded origin can never land: its plan is gone or discarded, or
-/// its plan branch was deleted. `None` while it still can.
-fn orphan_reason(run: Option<&Run>, origin: &KnowledgeOrigin) -> Option<String> {
+/// its plan branch was deleted. `None` while it still can. `branches`
+/// remembers each branch looked up in Git during one sync: many entries
+/// share a plan, and each lookup is a git process.
+fn orphan_reason(
+    run: Option<&Run>,
+    origin: &KnowledgeOrigin,
+    branches: &mut HashMap<(PathBuf, String), bool>,
+) -> Option<String> {
     let Some(run) = run else {
         return Some(format!(
             "plan {} is gone and never landed the commit it was proposed on",
@@ -847,8 +907,16 @@ fn orphan_reason(run: Option<&Run>, origin: &KnowledgeOrigin) -> Option<String> 
     let gone = match branch {
         None => true,
         Some(plan) => Daemon::repo_dir(run, &plan.repo).is_some_and(|repo| {
-            !worktrees::branch_exists(&repo, &plan.plan_branch)
-                && !Path::new(&plan.worktree).exists()
+            let key = (repo, plan.plan_branch.clone());
+            let exists = match branches.get(&key) {
+                Some(known) => *known,
+                None => {
+                    let found = worktrees::branch_exists(&key.0, &key.1);
+                    branches.insert(key, found);
+                    found
+                }
+            };
+            !exists && !Path::new(&plan.worktree).exists()
         }),
     };
     gone.then(|| {

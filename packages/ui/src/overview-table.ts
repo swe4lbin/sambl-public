@@ -182,6 +182,19 @@ export function nowCell(input: NowInput): NowCell {
   };
 }
 
+/**
+ * Every step that waits on the user or runs, each as its own Now cell
+ * (needing steps first, in plan order): the phone's plan screen lists them
+ * all where the table's Now names one and counts the others. Without one,
+ * the plan's Now cell (why nothing runs).
+ */
+export function currentStepCells(input: NowInput): NowCell[] {
+  const needing = input.segments.filter((segment) => segment.status === 'needs' || segment.status === 'failed');
+  const running = input.status === 'paused' ? [] : input.segments.filter((segment) => segment.status === 'running');
+  const cells = [...needing, ...running].map((segment) => ({ ...nowCell({ ...input, segments: [segment] }), others: 0 }));
+  return cells.length ? cells : [nowCell(input)];
+}
+
 /* ------------------------------------------------------------------ */
 /* Filters and sort                                                    */
 /* ------------------------------------------------------------------ */

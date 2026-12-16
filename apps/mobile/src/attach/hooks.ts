@@ -2,7 +2,7 @@
  * The composer's pending attachments: picked files waiting for Send, with the computer's size cap
  * applied as they are picked (a file over it is not added; the notice says why).
  */
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 
 import { MAX_ATTACHMENTS, refusal, type PickedFile } from './model';
 import { pickFiles, type PickSource } from './pick';
@@ -34,6 +34,9 @@ export function addPicked(pending: readonly PendingFile[], picked: readonly Pick
 export function usePendingAttachments(maxMb: number | null | undefined, pick: typeof pickFiles = pickFiles) {
   const [pending, setPending] = useState<PendingFile[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+  // The files as of the last render, emptied at once by `take` (one Send takes them once).
+  const latest = useRef(pending);
+  latest.current = pending;
   const add = useCallback(
     async (source: PickSource) => {
       setNotice(null);
@@ -54,5 +57,12 @@ export function usePendingAttachments(maxMb: number | null | undefined, pick: ty
     setPending([]);
     setNotice(null);
   }, []);
-  return { pending, notice, add, remove, clear };
+  /** The pending files, taken for a message: a second call before the next render gets none. */
+  const take = useCallback(() => {
+    const taken = latest.current;
+    latest.current = [];
+    clear();
+    return taken;
+  }, [clear]);
+  return { pending, notice, add, remove, clear, take };
 }

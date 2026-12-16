@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Stage } from './pipeline-model';
-import { byRecent, moveRow, moveStep, nowCell, rowPasses, segmentSlots, shortAge, stepPanes, stepSegments, type StepSegment } from './overview-table';
+import { byRecent, currentStepCells, moveRow, moveStep, nowCell, rowPasses, segmentSlots, shortAge, stepPanes, stepSegments, type StepSegment } from './overview-table';
 
 const stage = (id: string, status: Stage['status'], extra: Partial<Stage> = {}): Stage => ({
   id, kind: 'implementor', title: `Step ${id}`, spec: '', status, done: 0, total: 0, owner: 'omp', accepted: true, ...extra,
@@ -132,5 +132,26 @@ describe('keyboard moves', () => {
     expect(moveStep(ids, 's3', true)).toBe('s3');
     expect(moveStep(ids, 's2', false)).toBe('s1');
     expect(moveStep([], null, true)).toBeNull();
+  });
+});
+
+describe('currentStepCells', () => {
+  it('lists every step that waits on the user or runs, needing ones first, each with its own meta', () => {
+    const segments = [segment('a', 'done', { n: 1 }), segment('b', 'running', { n: 2, paneId: 'pane-b' }), segment('c', 'needs', { n: 3 }), segment('d', 'running', { n: 4 })];
+    const cells = currentStepCells({
+      ...quiet, status: 'running', segments,
+      needOf: (id) => (id === 'c' ? { kind: 'question', at: NOW - 5 * 60_000 } : undefined),
+      agentOf: (id) => (id === 'b' ? { state: 'running', startedAt: NOW - 17 * 60_000 } : id === 'd' ? { state: 'stalled', startedAt: NOW - 14 * 60_000 } : undefined),
+    });
+    expect(cells.map((cell) => `${cell.kind}:${cell.n}:${cell.meta}:${cell.others}:${cell.paneId}`)).toEqual([
+      'need:3:asks 5m:0:orch', 'run:2:17m:0:pane-b', 'run:4:stalled 14m:0:orch',
+    ]);
+  });
+
+  it('falls back to the plan Now cell when nothing runs, and a paused plan lists no running steps', () => {
+    expect(currentStepCells({ ...quiet, status: 'waiting', segments: [segment('q', 'queued')], doing: 'Waiting for Admin API' }))
+      .toEqual([expect.objectContaining({ kind: 'quiet', glyph: 'wait', label: 'Waiting for Admin API' })]);
+    expect(currentStepCells({ ...quiet, status: 'paused', segments: [segment('r', 'running')], doing: 'Paused' }))
+      .toEqual([expect.objectContaining({ kind: 'quiet', glyph: 'paused' })]);
   });
 });

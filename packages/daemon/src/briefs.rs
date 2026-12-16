@@ -903,6 +903,7 @@ impl Daemon {
             by_id,
             at: at.clone(),
         })?];
+        seqs.extend(self.note_brief_answer(brief.run_id.as_ref(), by)?);
         // The user's answer is a decision for the Coordinator.
         seqs.extend(self.record_brief_decision(&brief, &decided.0, by, decided.1.as_deref())?);
         seqs.extend(self.after_resolve(&brief)?);

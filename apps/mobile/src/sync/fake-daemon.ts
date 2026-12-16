@@ -98,10 +98,14 @@ export class FakeDaemon {
   briefs: Brief[] = [];
   conversations: { run_id: string; title: string; kind: string; workspace_id: string; recipient?: string; agent_id?: string | null }[] = [];
   plans: { run_id: string; title: string; kind: string; status: string; stages_done: number; stages_total: number; attempts_running: number; needs_you: number; workspace_id: string }[] = [];
-  agents: { agent_id: string; pane_id: string; run_id: string; run_title: string; role: string; title: string; cols?: number; rows?: number; sleeping?: boolean; cli?: string }[] = [];
+  agents: { agent_id: string; pane_id: string; run_id: string; run_title: string; role: string; title: string; cols?: number; rows?: number; sleeping?: boolean; cli?: string; claude_account?: string }[] = [];
   messages = new Map<string, AppChatLine[]>();
   /** `GET /app/plans/<run>` bodies by run id (without `cursor`); an unknown run answers 404. */
   planDetails = new Map<string, Record<string, unknown>>();
+  /** The plans read's `usage` (Claude usage per account); null leaves it out, as before the first reading. */
+  usage: unknown = null;
+  /** The `usage` command's answer for its `window`; null answers the default `{ seqs: [] }`. */
+  usageReport: ((window: string) => unknown) | null = null;
   /** `GET /app/checks` cards; null answers 404, as a daemon without `app-checks` does. */
   checks: unknown[] | null = null;
   /**
@@ -120,6 +124,11 @@ export class FakeDaemon {
   down = false;
   /** The next `/cmd` is applied but its answer is lost on the way back. */
   loseNextAnswer = false;
+  /**
+   * The next this many resends of an applied request (same request id) are answered "still
+   * running" (STILL_RUNNING_CODE), as replay.rs does while the first try has not finished.
+   */
+  stillRunning = 0;
   /** `/cmd` refuses this command kind with a JSON-RPC error. */
   refuse: string | null = null;
   /** The refusal's message, as the daemon words it ("rejected: brief b1 was already answered …"). */
@@ -341,7 +350,7 @@ export class FakeDaemon {
     let body: Record<string, unknown>;
     if (path === 'inbox') body = { briefs: this.briefs, attention: [] };
     else if (path === 'conversations') body = { conversations: this.conversations };
-    else if (path === 'plans') body = { plans: this.plans };
+    else if (path === 'plans') body = this.usage ? { plans: this.plans, usage: this.usage } : { plans: this.plans };
     else if (path === 'agents') body = { agents: this.agents };
     else if (path === 'checks' && this.checks) body = { checks: this.checks };
     else if (path.startsWith('plans/') && this.planDetails.has(decodeURIComponent(path.slice('plans/'.length)))) body = this.planDetails.get(decodeURIComponent(path.slice('plans/'.length)))!;
@@ -366,6 +375,10 @@ export class FakeDaemon {
 
   private cmd(rpc: { id: number; params: Record<string, unknown>; request_id?: string }): Response {
     const requestId = rpc.request_id ?? null;
+    if (requestId && this.replays.has(requestId) && this.stillRunning > 0) {
+      this.stillRunning -= 1;
+      return json(200, { jsonrpc: '2.0', id: rpc.id, error: { code: -32001, message: `request ${requestId} is still running; ask again with the same request id` } });
+    }
     if (requestId && this.replays.has(requestId)) return json(200, { jsonrpc: '2.0', id: rpc.id, result: this.replays.get(requestId) });
     const kind = String(rpc.params.kind);
     if (this.refuse === kind) return json(200, { jsonrpc: '2.0', id: rpc.id, error: { code: -32000, message: this.refuseWith ?? `refused: ${kind}` } });
@@ -393,6 +406,8 @@ export class FakeDaemon {
       const id = String(rpc.params.brief_id);
       this.briefs = this.briefs.filter((b) => b.id !== id);
       result = { seqs: [this.event('brief-dismissed', 'inbox', { id })] };
+    } else if (kind === 'usage' && this.usageReport) {
+      result = this.usageReport(String(rpc.params.window ?? '5h'));
     } else if (/^(plan|run|session|check|pane)-/.test(kind)) {
       const extra = this.onCommand?.(rpc.params) ?? {};
       const runId = typeof rpc.params.run_id === 'string' ? rpc.params.run_id : typeof extra.run_id === 'string' ? extra.run_id : null;

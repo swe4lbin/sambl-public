@@ -1,23 +1,26 @@
-import { useEffect, useId, useState } from 'react';
+import { useState } from 'react';
 import { usePool } from './store';
 import { workspaceKey } from './runs-model';
 import { parseTime } from './plan-status';
 import { CLOUD_WAIT } from './RunsOnChip';
 import {
-  CLAUDE_GITHUB_APP_URL, CLOUD_STATE_LABEL, DEFAULT_CLOUD_MAX_PARALLEL, DEFAULT_CLOUD_POLL_SECONDS,
-  attemptAsking, cloudBranches, cloudState, cloudWorkersOn, githubBranchUrl, parseDenyPaths, pushApproval,
+  CLOUD_STATE_LABEL,
+  REPO_APPROVED, RUN_LOCALLY, SESSION_CHECKS_LABEL, attachedRepos, attemptAsking, cloudRepoBranches, cloudState, cloudWorkersOn,
+  githubBranchUrl, repoApprovalOf, sessionCheckLine, sessionChecksLogUrl,
 } from './cloud-model';
-import type { RunsOn, StageAttempt } from './wire/snapshot';
+import type { CloudSessionChecks, RunsOn, StageAttempt } from './wire/snapshot';
 
 /*
  * Cloud workers in the UI (docs/adr/009-cloud-workers.md): the Local/Cloud
- * choice of a step being added or edited (only where cloud workers are on),
- * the cloud attempt card the step view shows instead of a terminal, and the
- * settings: the machine's switch and caps, and a workspace's own switch,
- * push approval and extra secret paths.
+ * choice of a step being added or edited (only where cloud workers are on)
+ * and the cloud attempt card the step view shows instead of a terminal. The
+ * settings (the machine's switch and caps, a workspace's own switch, push
+ * approval and extra secret paths) are in CloudWorkersSettings.tsx, which
+ * only the private build has (private-parts.ts).
  */
 
-const clock = (ms: number | undefined) => (ms === undefined ? '' : new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
+/** A short local date and time, or "" for none. */
+export const clock = (ms: number | undefined) => (ms === undefined ? '' : new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
 
 /** Whether the plan's workspace offers cloud workers (its own choice, else Settings). */
 export function useCloudWorkersOn(runId: string | null): boolean {
@@ -39,7 +42,7 @@ export function RunsOnPicker({ value, onChange, disabled }: { value: RunsOn; onC
     <button type="button" className={'plevel prun' + (cloud ? ' own' : '')} data-runs-on={value} data-runs-on-picker="" disabled={disabled}
       aria-label={`Runs on: ${label}. Switch to ${cloud ? 'Local' : 'Cloud'}`}
       title={cloud
-        ? 'Runs as a Claude Code cloud session: Sambl pushes a sambl/cloud/* branch to GitHub and lands the result here. Click to run it in a terminal on this PC.'
+        ? 'Runs as a Claude Code cloud session: Sambl pushes a sambl/cloud/* branch to GitHub (one per repo of the step) and lands the result here. Click to run it in a terminal on this PC.'
         : 'Runs in a terminal on this PC. Click to run it as a Claude Code cloud session.'}
       onClick={() => onChange(cloud ? 'local' : 'cloud')}>{label}</button>
   );
@@ -48,18 +51,21 @@ export function RunsOnPicker({ value, onChange, disabled }: { value: RunsOn; onC
 /**
  * A cloud attempt, where a local one shows its terminal: the session link,
  * what it is doing (its mailbox and intake), its last status note, the
- * branches Sambl left on GitHub, and the way to run the step here or (after
- * a usage limit) start it again.
+ * branches left on GitHub per repo (stray claude/* ones too), the approval
+ * a multi-repo session waits for on claude.ai, and the way to run the step
+ * here or (after a usage limit) start it again.
  */
 export function CloudAttemptCard({ runId, stageId, attempt }: { runId: string; stageId: string; attempt: StageAttempt }) {
   const asking = usePool((s) => attemptAsking(s.briefs, attempt.id));
+  const approval = usePool((s) => repoApprovalOf(s.briefs, attempt.id));
+  const answerBrief = usePool((s) => s.answerBrief);
   const runLocally = usePool((s) => s.stageRunLocally);
   const startAgain = usePool((s) => s.cloudStartRetry);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const cloud = attempt.cloud;
   const held = !cloud && attempt.status === 'created' && !!attempt.exit_reason?.startsWith(CLOUD_WAIT);
-  const state = cloud ? cloudState(attempt, asking) : undefined;
+  const state = cloud ? cloudState(attempt, asking, !!approval) : undefined;
   const run = (action: string, command: () => Promise<string | null>) => {
     if (pending) return;
     setPending(action);
@@ -70,7 +76,14 @@ export function CloudAttemptCard({ runId, stageId, attempt }: { runId: string; s
     });
   };
   const waits = attempt.status === 'created' || attempt.status === 'failed';
-  const branches = cloud ? cloudBranches(cloud) : [];
+  const repos = cloud ? cloudRepoBranches(cloud) : [];
+  const multi = repos.length > 1;
+  const attaching = cloud ? attachedRepos(cloud) : [];
+  const answer = (action: string) => {
+    if (!approval) return;
+    run(action, () => answerBrief(approval.id, { action }).then((ok) => (ok ? null
+      : usePool.getState().briefErrors[approval.id] ?? 'The answer did not reach Sambl; answer it under Needs you.')));
+  };
   const noteAt = parseTime(cloud?.status_at);
   return (
     <section className="sv-term sv-cloud-card" aria-label="Cloud worker" data-attempt={attempt.id} data-cloud-state={state ?? (held ? 'waiting' : 'none')}>
@@ -96,7 +109,26 @@ export function CloudAttemptCard({ runId, stageId, attempt }: { runId: string; s
           </p>
         )}
         {cloud?.intake?.returned && <p className="sv-cloud-reason">Sent back: {cloud.intake.returned}</p>}
-        {(waits || cloud?.start_held) && attempt.status !== 'running' && (
+        {cloud?.intake?.session_checks && <SessionChecks origin={cloud.origin} checks={cloud.intake.session_checks} />}
+        {approval && (
+          <div className="sv-cloud-approval" data-cloud-approval={approval.id} role="status">
+            <p>
+              Waiting for your approval on claude.ai{attaching.length > 0 && <>: <span className="mono">{attaching.join(', ')}</span></>}.
+              {' '}Open {cloud?.url
+                ? <a href={cloud.url} target="_blank" rel="noreferrer" data-cloud-approval-link="">the session</a>
+                : 'the session on claude.ai/code'} and allow add_repo for each repo: one tap per repo. Then tap Approved on claude.ai here or under Needs you.
+            </p>
+            <small className="faint">The session waits until you do. Sambl sends it nothing meanwhile (a message would close the prompt) and never runs the step locally on its own.</small>
+            <div className="sv-cloud-actions" role="group" aria-label="Repo approval">
+              <button type="button" className="btn sm p" disabled={!!pending} data-cloud-action="approved"
+                onClick={() => answer(REPO_APPROVED)}>{pending === REPO_APPROVED ? 'Sending…' : 'Approved on claude.ai'}</button>
+              <button type="button" className="btn sm" disabled={!!pending} data-cloud-action="approval-run-locally"
+                title="Stop the session and run this step's worker in a terminal on this PC"
+                onClick={() => answer(RUN_LOCALLY)}>{pending === RUN_LOCALLY ? 'Switching…' : 'Run locally'}</button>
+            </div>
+          </div>
+        )}
+        {(((waits || cloud?.start_held) && attempt.status !== 'running') || state === 'checks-failed') && (
           <div className="sv-cloud-actions" role="group" aria-label="Cloud worker actions">
             {cloud?.start_held && (
               <button type="button" className="btn sm" disabled={!!pending} data-cloud-action="start-again"
@@ -109,16 +141,24 @@ export function CloudAttemptCard({ runId, stageId, attempt }: { runId: string; s
           </div>
         )}
         {error && <p className="p-command-error" role="alert" title={error}>{error}</p>}
-        {branches.length > 0 && (
+        {repos.some((entry) => entry.branches.length > 0 || entry.stray.length > 0) && (
           <div className="sv-cloud-branches" aria-label="Branches on GitHub">
             <div className="sv-sub">Branches on GitHub</div>
-            <ul>
-              {branches.map((branch) => {
-                const url = cloud ? githubBranchUrl(cloud.origin, branch) : undefined;
-                return <li key={branch} data-cloud-branch={branch}>{url ? <a href={url} target="_blank" rel="noreferrer" className="mono">{branch}</a> : <span className="mono">{branch}</span>}</li>;
-              })}
-            </ul>
-            <small className="faint">Sambl never deletes them. Delete them on GitHub (the repo's Branches page) once the step has landed, or with <code>git push origin --delete &lt;branch&gt;</code>.</small>
+            {repos.map((entry) => (
+              <div key={entry.repo} className="sv-cloud-repo" data-cloud-repo={entry.repo}>
+                {multi && (
+                  <div className="sv-cloud-repo-name">
+                    <span className="mono">{entry.repo}</span>
+                    {entry.primary && <span className="faint"> · the session starts and reports here</span>}
+                  </div>
+                )}
+                <ul>
+                  {entry.branches.map((branch) => <BranchItem key={branch} origin={entry.origin} branch={branch} />)}
+                  {entry.stray.map((branch) => <BranchItem key={branch} origin={entry.origin} branch={branch} stray />)}
+                </ul>
+              </div>
+            ))}
+            <small className="faint">Sambl never deletes them{repos.some((entry) => entry.stray.length > 0) ? ' (a claude/* one was pushed by the session on its own and is never landed)' : ''}. Delete them on GitHub (each repo's Branches page) once the step has landed, or with <code>git push origin --delete &lt;branch&gt;</code> in each repo.</small>
           </div>
         )}
       </div>
@@ -126,141 +166,45 @@ export function CloudAttemptCard({ runId, stageId, attempt }: { runId: string; s
   );
 }
 
-/** The machine's cloud worker switch, cap and poll interval (Settings). */
-export function CloudWorkersSettings({ live, demo }: { live: boolean; demo: boolean }) {
-  const cloud = usePool((s) => s.globalSettings.cloud_workers);
-  const headingId = useId();
-  const enabled = cloud?.enabled ?? false;
-  const maxParallel = cloud?.max_parallel ?? DEFAULT_CLOUD_MAX_PARALLEL;
-  const pollSeconds = cloud?.poll_seconds ?? DEFAULT_CLOUD_POLL_SECONDS;
-  const disabled = !live && !demo;
-  const save = (change: { enabled?: boolean; max_parallel?: number; poll_seconds?: number }) => {
-    usePool.getState().setGlobalSettings({ cloud_workers: { enabled, max_parallel: maxParallel, poll_seconds: pollSeconds, ...change } });
-  };
+/**
+ * The step checks the session ran in its VM, as its done reported them:
+ * self-reported and advisory (Verify plan is the trusted gate), per command,
+ * with the full log on GitHub. No file or an unreadable one reads "not run".
+ */
+function SessionChecks({ origin, checks }: { origin: string; checks: CloudSessionChecks }) {
+  const url = sessionChecksLogUrl(origin, checks);
+  const commands = checks.commands ?? [];
   return (
-    <section className="settings-section" aria-labelledby={headingId} data-cloud-settings="global">
-      <div className="settings-section-head">
-        <span className="eyebrow">All workspaces</span>
-        <h3 id={headingId}>Cloud workers</h3>
+    <div className="sv-cloud-checks" aria-label="Checks run in the cloud session" data-session-checks={checks.state}>
+      <div className="sv-sub">
+        Checks run in the cloud session (self-reported): <b>{SESSION_CHECKS_LABEL[checks.state]}</b>
+        {checks.note && <span className="faint"> · {checks.note}</span>}
       </div>
-      <div className="skip-field">
-        <span className="settings-label switch-row">
-          <span id={`${headingId}-label`}>Run chosen steps as Claude Code cloud sessions</span>
-          <button type="button" role="switch" className="switch" aria-checked={enabled} aria-labelledby={`${headingId}-label`} disabled={disabled}
-            onClick={() => save({ enabled: !enabled })}>
-            <span className="switch-track" aria-hidden="true" />
-            <span className="switch-text">{enabled ? 'On' : 'Off'}</span>
-          </button>
-        </span>
-        <small>Off by default. A step chosen to run in the cloud then gets its own sambl/cloud/* branch pushed to GitHub, runs as a session on claude.ai/code and lands its result here, where its checks run. Workspaces may override it below.</small>
-      </div>
-      <label>
-        <span>Cloud sessions at once</span>
-        <select className="ps-select" aria-label="Cloud sessions at once" value={maxParallel} disabled={disabled}
-          onChange={(event) => save({ max_parallel: Number(event.target.value) })}>
-          {[1, 2, 3, 4, 6, 8].concat([1, 2, 3, 4, 6, 8].includes(maxParallel) ? [] : [maxParallel]).sort((a, b) => a - b)
-            .map((n) => <option key={n} value={n}>{n}</option>)}
-        </select>
-        <small>Across all plans: usage limits are per account. Further cloud steps wait for a cloud slot; they never take a plan's local worker slots.</small>
-      </label>
-      <label>
-        <span>Look at cloud status every</span>
-        <select className="ps-select" aria-label="Look at cloud status every" value={pollSeconds} disabled={disabled}
-          onChange={(event) => save({ poll_seconds: Number(event.target.value) })}>
-          {[30, 60, 120, 300].concat([30, 60, 120, 300].includes(pollSeconds) ? [] : [pollSeconds]).sort((a, b) => a - b)
-            .map((n) => <option key={n} value={n}>{n < 60 ? `${n} s` : `${n / 60} min`}</option>)}
-        </select>
-        <small>How often Sambl reads the status branches of running cloud sessions (one git ls-remote, no usage).</small>
-      </label>
-    </section>
+      {commands.length > 0 && (
+        <ul>
+          {commands.map((check, at) => (
+            <li key={at} data-session-check={check.exit_code === 0 ? 'passed' : typeof check.exit_code === 'number' ? 'failed' : 'not-run'}>
+              <code className="mono">{check.command}</code>
+              {check.repo && <span className="faint"> in {check.repo}</span>}: {sessionCheckLine(check)}
+            </li>
+          ))}
+        </ul>
+      )}
+      {url
+        ? <a href={url} target="_blank" rel="noreferrer" data-session-checks-log="">Full log</a>
+        : checks.log && checks.commit && <small className="faint">Full log: <code className="mono">git show {checks.commit.slice(0, 10)}:{checks.log}</code> in the workspace repo</small>}
+      <small className="faint">Advisory only: Verify plan (or the after-landing check) runs the trusted checks on this PC or the check host.</small>
+    </div>
   );
 }
 
-const CLOUD_CHOICES = [
-  { value: 'follow', label: 'Follow Settings' },
-  { value: 'on', label: 'On' },
-  { value: 'off', label: 'Off' },
-] as const;
-
-/**
- * A workspace's cloud workers: on, off or following Settings; its push
- * approval (with Ask again after a "Not now"); and its own secret paths
- * the preflight refuses.
- */
-export function WorkspaceCloudSettings({ workspaceId, live }: { workspaceId: string; live: boolean }) {
-  const own = usePool((s) => s.workspaceCloudWorkers[workspaceId]);
-  const global = usePool((s) => s.globalSettings.cloud_workers?.enabled ?? false);
-  const briefs = usePool((s) => s.briefs);
-  const demo = usePool((s) => s.conn === 'demo');
-  const id = useId();
-  const [pending, setPending] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [saved, setSaved] = useState(false);
-  const current = own?.enabled == null ? 'follow' : own.enabled ? 'on' : 'off';
-  const [choice, setChoice] = useState<string | null>(null);
-  const shown = choice ?? current;
-  const storedPaths = (own?.deny_paths ?? []).join('\n');
-  const [paths, setPaths] = useState(storedPaths);
-  useEffect(() => setPaths(storedPaths), [storedPaths]);
-  const approval = pushApproval(workspaceId, own, briefs);
-  const canEdit = live || demo;
-  const act = (action: string, command: () => Promise<string | null>, done?: () => void) => {
-    if (!canEdit || pending) return;
-    setPending(action);
-    setError(null);
-    setSaved(false);
-    void command().then((refusal) => {
-      setPending(null);
-      if (refusal) setError(refusal);
-      else done?.();
-    });
-  };
-  const choose = (value: string) => {
-    if (value === shown) return;
-    setChoice(value);
-    act('switch', () => usePool.getState().setWorkspaceCloudWorkers(workspaceId, value === 'follow' ? null : value === 'on'));
-  };
-  useEffect(() => { if (pending !== 'switch') setChoice(null); }, [pending, current]);
-  const pathsDirty = parseDenyPaths(paths).join('\n') !== storedPaths;
-  const on = cloudWorkersOn({ enabled: global }, own);
+/** One branch on GitHub, linked to its page; `stray` marks a claude/* branch a session's harness pushed. */
+function BranchItem({ origin, branch, stray = false }: { origin: string; branch: string; stray?: boolean }) {
+  const url = githubBranchUrl(origin, branch);
   return (
-    <div className="settings-field cloud-ws" data-cloud-settings="workspace">
-      <label htmlFor={`${id}-on`} className="settings-label">Cloud workers</label>
-      <select id={`${id}-on`} className="ps-select" value={shown} disabled={!canEdit || !!pending} onChange={(event) => choose(event.target.value)}>
-        {CLOUD_CHOICES.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.value === 'follow' ? `${option.label} (${global ? 'on' : 'off'})` : option.label}
-          </option>
-        ))}
-      </select>
-      <small>{on
-        ? 'Steps of this workspace may be chosen to run as Claude Code cloud sessions (the Local/Cloud chip when adding or editing a step).'
-        : 'Steps of this workspace run in terminals on this PC; a step chosen for the cloud waits.'}</small>
-      <p className="cloud-approval" data-push-approval={approval.state} role="status">
-        <b>Push approval: </b>
-        {approval.state === 'approved' && <>approved for <span className="mono">{approval.origin}</span>{approval.at !== undefined ? ` on ${clock(approval.at)}` : ''}.</>}
-        {approval.state === 'waiting' && <>waiting for your answer to the approval brief ({approval.briefId}) under Needs you.</>}
-        {approval.state === 'declined' && <>you said Not now{approval.at !== undefined ? ` on ${clock(approval.at)}` : ''}; cloud steps wait. </>}
-        {approval.state === 'not-asked' && <>not asked yet: the first cloud step asks you once.</>}
-        {approval.state === 'declined' && (
-          <button type="button" className="btn sm" disabled={!live || !!pending} data-cloud-action="ask-again"
-            onClick={() => act('ask', () => usePool.getState().cloudPushAskAgain(workspaceId))}>{pending === 'ask' ? 'Asking…' : 'Ask again'}</button>
-        )}
-      </p>
-      <small>Sambl pushes only sambl/cloud/* branches (the plan's tip plus the step's brief) to the repo's GitHub origin, never forced, and deletes none: delete them on GitHub when the step has landed. The repo needs the Claude GitHub App ({CLAUDE_GITHUB_APP_URL}, Only select repositories). Before each push Sambl refuses secret files, credential-looking text and workflows that may deploy.</small>
-      <form className="cloud-deny" onSubmit={(event) => { event.preventDefault(); if (pathsDirty) act('paths', () => usePool.getState().setWorkspaceCloudDenyPaths(workspaceId, parseDenyPaths(paths)), () => setSaved(true)); }}>
-        <span className="settings-label">
-          <label htmlFor={`${id}-deny`}>Extra secret paths</label>
-          <span className="ps-saved" role="status">{saved ? 'Saved' : pending === 'paths' ? 'Saving…' : ''}</span>
-        </span>
-        <textarea id={`${id}-deny`} className="ps-input" rows={3} value={paths} spellCheck={false} disabled={!canEdit || !!pending}
-          placeholder={'config/prod.yml\n*.secret\nprivate/'} onChange={(event) => { setPaths(event.target.value); setSaved(false); }} />
-        <small>One per line, relative to the repo: a file, a glob or a folder ending in /. A cloud step whose commit holds one is refused before anything is pushed, as are secrets.env, *.pem, keys and tokens.</small>
-        <div className="pform-actions">
-          <button className="btn sm p" type="submit" disabled={!canEdit || !!pending || !pathsDirty}>Save paths</button>
-        </div>
-      </form>
-      {error && <small className="settings-error" role="alert">Not applied: {error}</small>}
-    </div>
+    <li data-cloud-branch={branch} data-cloud-stray={stray ? '' : undefined}>
+      {url ? <a href={url} target="_blank" rel="noreferrer" className="mono">{branch}</a> : <span className="mono">{branch}</span>}
+      {stray && <span className="faint"> · pushed by the session, not landed</span>}
+    </li>
   );
 }
